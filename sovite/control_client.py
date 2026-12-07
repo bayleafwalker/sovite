@@ -205,15 +205,16 @@ def compile_command(path: str | None = None, *, env=None, transport: httpx.BaseT
     )
 
 
-def activate_command(generation: str, *, env=None, transport: httpx.BaseTransport | None = None) -> dict:
+def activate_command(generation: str, *, expected_current: str | None = None, env=None, transport: httpx.BaseTransport | None = None) -> dict:
     """Activate one compiled generation as the activator role through the control API."""
     env = os.environ if env is None else env
     target = target_from_env(env)
     token = role_token(env, ACTIVATOR_TOKEN_ENV)
     requested = validated_generation(generation)
+    suffix = "/activate" if expected_current is None else "/activate-if-current/" + validated_generation(expected_current)
     return _post(
         operation="Activation",
-        url=target.origin + "/api/bundles/" + requested + "/activate",
+        url=target.origin + "/api/bundles/" + requested + suffix,
         token=token,
         body=b"",
         target=target,

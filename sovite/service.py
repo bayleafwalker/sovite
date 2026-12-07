@@ -41,13 +41,15 @@ class Platform:
         self.db = Database(settings.database_url, schema=settings.database_schema)
         self.store = ArtifactStore(settings)
 
-    def initialize(self):
+    def initialize(self, *, bootstrap: bool = True):
         validate_issuers(self.settings)
         self.db.initialize(self.settings.database_migrate)
         with self.db.sessions() as session:
             active = session.get(MetadataRow, "active_generation")
         # API replicas do not silently revert a revision loaded through the CLI.
         if active is None and not self.settings.hosting_envelope_path:
+            if not bootstrap:
+                raise PlatformError("configuration_changed", "No active reviewed baseline exists", 409)
             self.reload(self.settings.bundle_path, initial=True)
         elif not self.settings.require_qualification:
             bundle, _ = self.active()
@@ -79,7 +81,8 @@ class Platform:
                 session.add(BundleRevision(generation=generation, bundle=bundle))
         return self.activate(generation, role, initial)
 
-    def activate(self, generation: str, role: str = "operator", initial: bool = False) -> str:
+    def activate(self, generation: str, role: str = "operator", initial: bool = False,
+                 *, expected_current: str | None = None) -> str:
         self.policy_role(role, "activator")
         with self.db.sessions() as session:
             revision = session.get(BundleRevision, generation)
@@ -92,10 +95,13 @@ class Platform:
             raise PlatformError("qualification_cannot_be_disabled", "Enforced deployments require trusted qualification", 400)
         with self.db.sessions.begin() as session:
             self.db.authority_lock(session)
-            self.activate_bundle(session, bundle, generation, role=role, initial=initial)
+            self.activate_bundle(session, bundle, generation, role=role, initial=initial,
+                                 expected_current=expected_current)
         return generation
 
-    def activate_bundle(self, session, bundle: dict, generation: str, *, role: str = "operator", initial: bool = False):
+    def activate_bundle(self, session, bundle: dict, generation: str, *,
+                        role: str = "operator", initial: bool = False,
+                        expected_current: str | None = None):
         """Activate a validated bundle while holding the database authority lock."""
         self.policy_role(role, "activator")
         bundle, expected = compile_bundle(bundle, load_envelope(self.settings.hosting_envelope_path))
@@ -103,14 +109,16 @@ class Platform:
             raise PlatformError("hosting_changed", "Recompile against the current hosting envelope", 409)
         if bundle.get("mode") == "enforced" and not self.settings.require_qualification:
             raise PlatformError("qualification_cannot_be_disabled", "Enforced deployments require trusted qualification", 400)
+        row = session.get(MetadataRow, "active_generation")
+        old = row.value.get("generation") if row else None
+        # The comparison and mutation share the existing authority lock.
+        if expected_current is not None and old != expected_current:
+            raise PlatformError("configuration_changed", "The active generation differs from the reviewed baseline", 409)
         if session.get(BundleRevision, generation) is None:
             session.add(BundleRevision(generation=generation, bundle=bundle))
-        row = session.get(MetadataRow, "active_generation")
         if row:
-            old = row.value.get("generation")
             row.value = {"generation": generation}
         else:
-            old = None
             session.add(MetadataRow(key="active_generation", value={"generation": generation}))
         for grant in bundle.get("grants", []):
             if session.get(GrantState, grant["id"]) is None:
@@ -120,7 +128,10 @@ class Platform:
             # into a new route or resurrect authorization removed in another revision.
             session.execute(update(Job).where(Job.status.in_(["queued", "retry_wait"]), Job.generation != generation).values(status="blocked", error_code="revision_superseded", finished_at=time.time(), updated_at=time.time()))
             session.execute(update(Job).where(Job.status == "running", Job.generation != generation).values(cancel_requested=True))
-        self.db.audit(session, role, "configuration.initialized" if initial else "configuration.activated", generation, {"previous_generation": old, "mode": bundle.get("mode", "development")})
+        detail = {"previous_generation": old, "mode": bundle.get("mode", "development")}
+        if expected_current is not None:
+            detail["expected_current"] = expected_current
+        self.db.audit(session, role, "configuration.initialized" if initial else "configuration.activated", generation, detail)
 
     def active(self, session=None) -> tuple[dict, str]:
         if session is None:
