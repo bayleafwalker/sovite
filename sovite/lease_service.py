@@ -20,6 +20,7 @@ from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
 from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
 from .service import Platform, PlatformError, TERMINAL
+from .policy import native_codex_responses_external
 
 
 class _HandBackOwnerUnavailable(RuntimeError):
@@ -96,6 +97,8 @@ def replay_safe(resolved: dict) -> bool:
     if resolved.get("repository_run") is not None:
         return False
     harness = resolved["harness"]
+    if native_codex_responses_external(resolved):
+        return False  # Native dispatch can have effects; generic idempotent is not evidence.
     return harness["kind"] in {"demo", "tool-agent"} and all(t.get("read_only", t["kind"] == "kubernetes-read") for t in resolved.get("tools", [])) or harness.get("idempotent", False)
 
 
@@ -2089,7 +2092,20 @@ class LeaseService:
                                                              probe["generation"], probe["grant_id"],
                                                              getattr(self.platform.settings, "hosting_envelope_path", None))
 
-                    if unresolved_work or explicit_uncertainty:
+                    # A started native lease has no durable proof of non-dispatch
+                    # after loss of its worker; caller cancellation cannot settle it.
+                    native_maybe_dispatched = (
+                        not unresolved_work and not explicit_uncertainty
+                        and (legacy_no_lease or lease.phase == "started")
+                        and native_codex_responses_external(row.resolved))
+                    if native_maybe_dispatched:
+                        # The extra native classification must not turn an
+                        # invalid stored recipe into a retired owner. Validate
+                        # the exact recorded recipe/generation before making
+                        # the conservative terminal decision. Reserved rows
+                        # keep their existing pre-start path below.
+                        validate_retry()
+                    if unresolved_work or explicit_uncertainty or native_maybe_dispatched:
                         row.status, row.error_code = "blocked", "execution_uncertain"
                     elif row.cancel_requested:
                         row.status, row.error_code = "cancelled", "cancelled"

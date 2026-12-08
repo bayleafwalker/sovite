@@ -68,6 +68,25 @@ def native_harness_kind(harness: dict) -> str | None:
     return next(iter(matches), None)
 
 
+def native_codex_responses_external(resolved: dict) -> bool:
+    """Recognize the fixed profile, without validating or repairing stored recipes.
+
+    Recovery also probes potentially malformed stored JSON. Return false for
+    shapes that cannot establish this profile; its existing owner/recipe
+    validators remain responsible for holding malformed rows.
+    """
+    if type(resolved) is not dict or resolved.get("repository_run") is not None:
+        return False
+    harness, model = resolved.get("harness"), resolved.get("model")
+    if type(harness) is not dict or type(model) is not dict:
+        return False
+    capabilities = harness.get("capabilities")
+    return (harness.get("kind") == "agent-http" and model.get("adapter") == "openai-compatible"
+            and model.get("wire_api") == "responses" and type(capabilities) is list
+            and all(type(capability) is str for capability in capabilities)
+            and NATIVE_HARNESSES.intersection(capabilities) == {"native-codex"})
+
+
 def obj(required: list[str], properties: dict) -> dict:
     return {"type": "object", "required": required, "properties": properties,
             "additionalProperties": False}

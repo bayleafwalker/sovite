@@ -467,6 +467,318 @@ def test_native_service_fixed_binding_and_durable_idempotency(monkeypatch, tmp_p
     assert len(executions) == 1
 
 
+@pytest.mark.parametrize("failure", ["protocol", "capture", "cancel"])
+def test_native_receipt_uncertainty_remains_nonreplayable(monkeypatch, tmp_path, setup, failure):
+    import sqlite3
+    from sovite.native_event_receipt import CLI_VERSION
+
+    invokes = []
+    async def fake_identity(self, *args, **kwargs):
+        return {}
+    async def fake_process(self, command, *, cwd, env, prompt):
+        if command[-1] == "--version":
+            return CLI_VERSION.encode() + b"\n"
+        invokes.append("launched")
+        if failure == "capture":
+            raise RuntimeFailure("native_result_too_large")
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        Path(command[command.index("--output-last-message") + 1]).write_text("synthetic answer")
+        return b"invalid-json\n"
+    monkeypatch.setattr(AdapterRunner, "verify_model_identity", fake_identity)
+    monkeypatch.setattr(AdapterRunner, "native_process", fake_process)
+    app, generation = native_test_app(monkeypatch, tmp_path)
+    control_recipe = {"harness": {"kind": "agent-http", "capabilities": ["native-codex"],
+        "idempotent": True, "endpoint": "http://native-harness:8090/run", "api_key_env": "SOVITE_HARNESS_TOKEN"},
+        "model": {"id": "native-reasoner", "adapter": "openai-compatible", "wire_api": "responses"},
+        "agent": {"id": "code-review"}, "generation": generation, "grant": {"timeout_seconds": 30}}
+    _, platform, _ = setup
+    job = platform.submit("incident-forensics", "task", "cloud-codex", "native-receipt-uncertainty")
+    native_client = AdapterRunner(httpx.ASGITransport(app=app))
+
+    class BoundHarness:
+        authorization_check = None
+        async def run(self, resolved, task, job_id):
+            return await native_client.agent_http(control_recipe, task, job_id)
+
+    asyncio.run(Worker(platform, BoundHarness()).run_once())
+    row = platform.get_job(job.id)
+    assert (row.status, row.error_code, row.attempts) == ("blocked", "execution_uncertain", 1)
+    assert Worker(platform).claim() is None
+    with sqlite3.connect(tmp_path / "native" / "tasks.sqlite3") as ledger:
+        assert ledger.execute("SELECT state,code,result FROM tasks").fetchall() == [
+            ("uncertain", "execution_uncertain", None)]
+    # Explicit same bound call after restart is still uncertainty, not a rerun
+    # or a generic failed/rejected control result, even with idempotent=true.
+    restarted, _ = native_test_app(monkeypatch, tmp_path)
+    with pytest.raises(RuntimeFailure) as refused:
+        asyncio.run(AdapterRunner(httpx.ASGITransport(app=restarted)).agent_http(control_recipe, "task", job.id))
+    assert (refused.value.code, refused.value.retryable) == ("external_execution_uncertain", False)
+    assert invokes == ["launched"]
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "deadline", "shutdown", "predispatch_cancel"])
+def test_actual_worker_native_dispatch_interruptions_are_uncertain(monkeypatch, tmp_path, setup, interrupt):
+    import sqlite3
+    from sovite.native_event_receipt import CLI_VERSION
+
+    settings, platform, _ = setup
+    # Use the actual matching fixed native bundle for both control and harness.
+    platform.reload(str(ROOT / "config/platform.ollama.yaml"))
+    settings.lease_seconds = 1
+    if interrupt == "deadline":
+        settings.job_timeout_seconds = 1
+    app, _ = native_test_app(monkeypatch, tmp_path)
+    invoked = []
+    async def fake_identity(self, *args, **kwargs):
+        return {}
+    async def scenario():
+        entered = asyncio.Event()
+        async def fake_process(self, command, *, cwd, env, prompt):
+            if command[-1] == "--version":
+                return CLI_VERSION.encode() + b"\n"
+            invoked.append("dispatched")
+            entered.set()
+            await asyncio.Event().wait()
+        monkeypatch.setattr(AdapterRunner, "verify_model_identity", fake_identity)
+        monkeypatch.setattr(AdapterRunner, "native_process", fake_process)
+        # create_app constructs AdapterRunner once; class patch applies to it.
+        job = platform.submit("native-code-review", "task", "cloud-codex", interrupt, input_class="C0")
+        worker = Worker(platform, AdapterRunner(httpx.ASGITransport(app=app)))
+        claimed = worker.claim()
+        assert claimed.id == job.id
+        if interrupt == "predispatch_cancel":
+            platform.cancel(job.id)
+        operation = asyncio.create_task(worker.execute(claimed))
+        if interrupt != "predispatch_cancel":
+            await asyncio.wait_for(entered.wait(), 2)
+            if interrupt == "cancel":
+                platform.cancel(job.id)
+            elif interrupt == "shutdown":
+                worker.stop.set()
+        await asyncio.wait_for(operation, 5)
+        # If deadline/fence is already expired, only fenced owner recovery
+        # can finalize. Recovery must not treat cancel_requested as known.
+        Worker(platform).recover_expired()
+        row = platform.get_job(job.id)
+        if interrupt == "predispatch_cancel":
+            assert (row.status, row.error_code) == ("cancelled", "cancelled")
+            assert not invoked
+        else:
+            assert (row.status, row.error_code, row.attempts) == ("blocked", "execution_uncertain", 1)
+            assert not row.released_at and invoked == ["dispatched"]
+        assert Worker(platform).claim() is None
+        with sqlite3.connect(tmp_path / "native" / "tasks.sqlite3") as ledger:
+            assert ledger.execute("SELECT state,code,result FROM tasks").fetchall() == (
+                [] if interrupt == "predispatch_cancel" else [("uncertain", "execution_uncertain", None)])
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["409", "502", "200-json", "200-list", "200-size", "disconnect"])
+@pytest.mark.parametrize("idempotent", [False, True])
+def test_native_dispatched_transport_result_failures_never_retry(case, idempotent):
+    def response(request):
+        if case == "disconnect":
+            raise httpx.RemoteProtocolError("synthetic disconnect", request=request)
+        if case in {"409", "502", "200-json"}:
+            return httpx.Response(200 if case == "200-json" else int(case), content=b'{"code":')
+        if case == "200-list":
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, content=b"x" * (4 * 1024 * 1024 + 1))
+    recipe = {"harness": {"kind": "agent-http", "capabilities": ["native-codex"],
+        "idempotent": idempotent, "endpoint": "http://test.invalid/run"},
+        "model": {"id": "native-reasoner", "adapter": "openai-compatible", "wire_api": "responses"},
+        "agent": {"id": "code-review"}, "generation": "fixture", "grant": {"timeout_seconds": 30}}
+    runner = AdapterRunner(httpx.MockTransport(response))
+    with pytest.raises(RuntimeFailure) as outcome:
+        asyncio.run(runner.agent_http(recipe, "task", "job"))
+    assert (outcome.value.code, outcome.value.retryable) == ("external_execution_uncertain", False)
+
+
+@pytest.mark.parametrize("status,code,retryable", [(409, "upstream_rejected", False), (502, "upstream_unavailable", True)])
+def test_other_idempotent_http_harness_retains_existing_transport_policy(status, code, retryable):
+    recipe = {"harness": {"kind": "agent-http", "idempotent": True, "endpoint": "http://test.invalid/run"},
+        "agent": {"id": "generic"}, "generation": "fixture", "grant": {"timeout_seconds": 30}}
+    runner = AdapterRunner(httpx.MockTransport(lambda request: httpx.Response(status, content=b"invalid")))
+    with pytest.raises(RuntimeFailure) as outcome:
+        asyncio.run(runner.agent_http(recipe, "task", "job"))
+    assert (outcome.value.code, outcome.value.retryable) == (code, retryable)
+
+
+@pytest.mark.parametrize("profile", ["subscription", "chat", "repository"])
+def test_other_native_profiles_keep_existing_retry_boundary(profile):
+    from sovite.lease_service import replay_safe
+    recipe = {"harness": {"kind": "agent-http", "capabilities": ["native-codex"], "idempotent": True,
+        "endpoint": "http://test.invalid/run"}, "agent": {"id": "code-review"},
+        "model": {"id": "native-reasoner", "adapter": "openai-compatible", "wire_api": "responses"},
+        "generation": "fixture", "grant": {"timeout_seconds": 30}}
+    if profile == "subscription":
+        recipe["model"]["adapter"] = "codex-subscription"
+    elif profile == "chat":
+        recipe["model"]["wire_api"] = "chat"
+    else:
+        recipe["repository_run"] = {}
+    assert not policy.native_codex_responses_external(recipe)
+    assert replay_safe(recipe) == (profile != "repository")
+    runner = AdapterRunner(httpx.MockTransport(lambda req: httpx.Response(502, content=b"opaque")))
+    with pytest.raises(RuntimeFailure) as outcome:
+        asyncio.run(runner.agent_http(recipe, "task", "job"))
+    assert (outcome.value.code, outcome.value.retryable) == ("upstream_unavailable", True)
+
+
+@pytest.mark.parametrize("defect", [None, "empty", "uncertain", "kind", "agent_id", "model_id",
+    "generation", "isolation", "blank", "nonstring", "extra", "surrogate", "missing", "duplicate", "utf16"])
+def test_native_success_envelope_exact_binding(defect):
+    recipe = {"harness": {"kind": "agent-http", "capabilities": ["native-codex"], "idempotent": True,
+        "endpoint": "http://test.invalid/run"}, "agent": {"id": "code-review"},
+        "model": {"id": "native-reasoner", "adapter": "openai-compatible", "wire_api": "responses"},
+        "generation": "fixture", "grant": {"timeout_seconds": 30}}
+    assert policy.native_codex_responses_external(recipe)
+    result = {"kind": "native-codex-result", "agent_id": "code-review", "model_id": "native-reasoner",
+        "generation": "fixture", "isolation": "separate harness service", "answer": "Synthetic result"}
+    if defect == "empty":
+        result = {}
+    elif defect == "uncertain":
+        result = {"code": "execution_uncertain"}
+    elif defect == "blank":
+        result["answer"] = "   "
+    elif defect == "nonstring":
+        result["answer"] = {"wrong": "shape"}
+    elif defect == "extra":
+        result["unexpected"] = True
+    elif defect == "surrogate":
+        result["answer"] = chr(0xd800)
+    elif defect == "missing":
+        result.pop("model_id")
+    elif defect and defect not in {"duplicate", "utf16"}:
+        result[defect] = "other"
+    raw = json.dumps(result).encode("utf-16" if defect == "utf16" else "ascii")
+    if defect == "duplicate":
+        raw = b'{"kind":"wrong",' + raw[1:]
+    runner = AdapterRunner(httpx.MockTransport(lambda req: httpx.Response(200, content=raw)))
+    if defect is None:
+        answer = asyncio.run(runner.agent_http(recipe, "task", "job"))
+        assert answer == {"kind": "external-agent-result", "agent_id": "code-review",
+                          "generation": "fixture", "result": result}
+    else:
+        with pytest.raises(RuntimeFailure) as outcome:
+            asyncio.run(runner.agent_http(recipe, "task", "job"))
+        assert (outcome.value.code, outcome.value.retryable) == ("external_execution_uncertain", False)
+
+
+def test_concurrent_native_calls_do_not_reset_each_others_dispatch():
+    async def scenario():
+        entered = asyncio.Event()
+        async def peer(request):
+            entered.set()
+            await asyncio.Event().wait()
+        runner = AdapterRunner(httpx.MockTransport(peer))
+        recipe = {"harness": {"kind": "agent-http", "capabilities": ["native-codex"],
+            "idempotent": True, "endpoint": "http://test.invalid/run"},
+            "model": {"id": "native-reasoner", "adapter": "openai-compatible", "wire_api": "responses"},
+            "agent": {"id": "code-review"}, "generation": "fixture", "grant": {"timeout_seconds": 30}}
+        dispatched = asyncio.create_task(runner.agent_http(recipe, "task", "one"))
+        await asyncio.wait_for(entered.wait(), 2)
+        incomplete = copy.deepcopy(recipe)
+        incomplete["harness"].pop("endpoint")
+        with pytest.raises(RuntimeFailure, match="agent_endpoint_missing"):
+            await runner.agent_http(incomplete, "task", "two")
+        dispatched.cancel()
+        with pytest.raises(RuntimeFailure) as outcome:
+            await dispatched
+        assert (outcome.value.code, outcome.value.retryable) == ("external_execution_uncertain", False)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["cancel", "generation_superseded"])
+def test_started_native_lease_loss_with_cancel_requested_remains_uncertain(setup, tmp_path, reason):
+    settings, platform, _ = setup
+    bundle = yaml.safe_load((ROOT / "config/platform.ollama.yaml").read_text())
+    bundle["harnesses"][1]["idempotent"] = True
+    path = tmp_path / "native-lease-bundle.yaml"
+    path.write_text(yaml.safe_dump(bundle))
+    platform.reload(str(path))
+    settings.lease_seconds = 1
+    job = platform.submit("native-code-review", "task", "cloud-codex", "native-worker-lost", input_class="C0")
+    owner = Worker(platform)
+    assert owner.claim().id == job.id
+    if reason == "cancel":
+        platform.cancel(job.id)
+    else:
+        # Old generation remains valid historical evidence, even though the
+        # current desired generation disables its grant and cancels execution.
+        grant = next(g for g in bundle["grants"] if g["id"] == "native-code-review")
+        grant["enabled"] = False
+        path.write_text(yaml.safe_dump(bundle))
+        assert platform.reload(str(path)) != job.generation
+        assert platform.get_job(job.id).cancel_requested is True
+    # Only the lost worker could have known whether its started lease dispatched;
+    # no new lease/fence or fabricated cancellation evidence may settle it.
+    time.sleep(1.1)
+    recovery = Worker(platform)
+    recovery.recover_expired()
+    row = platform.get_job(job.id)
+    assert (row.status, row.error_code, row.attempts) == ("blocked", "execution_uncertain", 1)
+    assert recovery.claim() is None
+
+
+@pytest.mark.parametrize("shape", [None, "scalar", [], {"harness": None}, {"model": "scalar"},
+    {"harness": {"kind": "agent-http", "capabilities": ["native-codex", "native-claude"]},
+     "model": {"adapter": "openai-compatible", "wire_api": "responses"}},
+    {"harness": {"kind": "agent-http", "capabilities": [{"bad": "shape"}]},
+     "model": {"adapter": "openai-compatible", "wire_api": "responses"}}])
+def test_native_profile_recognition_is_total_on_malformed_stored_values(shape):
+    assert policy.native_codex_responses_external(shape) is False
+
+
+@pytest.mark.parametrize("malformed", ["harness", "model", "capabilities", "idempotent", "grant", "tools", "model_id"])
+def test_malformed_started_native_recipe_stays_held_and_later_claim_progresses(setup, tmp_path, malformed):
+    from sovite.db import WorkerExecutionLease
+
+    settings, platform, _ = setup
+    bundle = yaml.safe_load((ROOT / "config/platform.ollama.yaml").read_text())
+    bundle["harnesses"][1]["idempotent"] = True
+    path = tmp_path / "native-malformed-recovery.yaml"
+    path.write_text(yaml.safe_dump(bundle))
+    platform.reload(str(path))
+    job = platform.submit("native-code-review", "task", "cloud-codex", "malformed-owner", input_class="C0")
+    owner = Worker(platform)
+    assert owner.claim().id == job.id
+    later = platform.submit("native-code-review", "task", "cloud-codex", "later-valid", input_class="C0")
+    # Even cancellation cannot settle a recognized native started row when a
+    # corrupt pinned recipe precludes the new conservative classification.
+    if malformed in {"idempotent", "grant", "tools", "model_id"}:
+        platform.cancel(job.id)
+    expiry = time.time() - 1
+    with platform.db.sessions.begin() as session:
+        row = session.get(Job, job.id)
+        resolved = copy.deepcopy(row.resolved)
+        if malformed in {"harness", "model", "grant"}:
+            resolved[malformed] = None
+        elif malformed == "capabilities":
+            resolved["harness"]["capabilities"] = [{"bad": "shape"}]
+        elif malformed == "idempotent":
+            resolved["harness"]["idempotent"] = "truthy"
+        elif malformed == "tools":
+            resolved["tools"] = "scalar"
+        else:
+            resolved["model"]["id"] = "other-model"
+        row.resolved = resolved
+        lease = session.get(WorkerExecutionLease, job.id)
+        assert lease.phase == "started"
+        row.lease_until = lease.lease_until = expiry
+        row.updated_at = lease.updated_at = expiry
+        old_fence = lease.fence
+    recovery = Worker(platform)
+    assert recovery.claim().id == later.id
+    with platform.db.sessions() as session:
+        row = session.get(Job, job.id)
+        lease = session.get(WorkerExecutionLease, job.id)
+        assert (row.status, row.lease_until, row.resolved) == ("running", expiry, resolved)
+        assert (lease.phase, lease.fence, lease.lease_until) == ("started", old_fence, expiry)
+        assert row.artifact_key is None and row.released_at is None
+
+
 def test_native_service_cancels_running_and_queued_execution(monkeypatch, tmp_path):
     async def scenario():
         entered = asyncio.Event()
