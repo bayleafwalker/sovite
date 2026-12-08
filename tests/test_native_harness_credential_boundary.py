@@ -40,3 +40,47 @@ def test_own_token_provider_and_hosting_settings_reach_normal_configuration(monk
     monkeypatch.setattr(harness_api, 'load_bundle', configuration)
     with pytest.raises(ConfigurationReached):
         harness_api.create_app()
+
+
+@pytest.mark.parametrize("variant", ["disabled", "missing", "ambiguous"])
+def test_native_binding_requires_unique_enabled_grant_before_state(monkeypatch, tmp_path, variant):
+    """The synthetic configured binding is denied before any durable effect."""
+    import copy
+    from pathlib import Path
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    bundle = yaml.safe_load((root / "config/platform.ollama.yaml").read_text())
+    native = next(grant for grant in bundle["grants"] if grant["agent"] == "code-review")
+    if variant == "disabled":
+        native["enabled"] = False
+    elif variant == "missing":
+        bundle["grants"].remove(native)
+    else:
+        duplicate = copy.deepcopy(native)
+        duplicate["id"] = "ambiguous-native-grant"
+        bundle["grants"].append(duplicate)
+    bundle_path = tmp_path / "bundle.yaml"
+    bundle_path.write_text(yaml.safe_dump(bundle))
+    state_path = tmp_path / "native-state"
+    monkeypatch.setenv("SOVITE_BUNDLE_PATH", str(bundle_path))
+    monkeypatch.setenv("SOVITE_HARNESS_AGENT_ID", "code-review")
+    monkeypatch.setenv("SOVITE_HARNESS_TOKEN", "synthetic-dedicated-harness-token")
+    monkeypatch.setenv("SOVITE_HARNESS_STATE_PATH", str(state_path))
+    with pytest.raises(ValueError, match="requires exactly one enabled grant"):
+        harness_api.create_app()
+    assert not state_path.exists()
+
+
+def test_unique_enabled_native_binding_is_admitted_to_state_initialization(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("SOVITE_BUNDLE_PATH", str(root / "config/platform.ollama.yaml"))
+    monkeypatch.setenv("SOVITE_HARNESS_AGENT_ID", "code-review")
+    monkeypatch.setenv("SOVITE_HARNESS_TOKEN", "synthetic-dedicated-harness-token")
+    state_path = tmp_path / "native-state"
+    monkeypatch.setenv("SOVITE_HARNESS_STATE_PATH", str(state_path))
+    app = harness_api.create_app()
+    assert app is not None
+    assert (state_path / "tasks.sqlite3").is_file()
