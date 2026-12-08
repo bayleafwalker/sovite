@@ -36,8 +36,12 @@ def create_app() -> FastAPI:
     if len(token) < 24:
         raise ValueError("SOVITE_HARNESS_TOKEN must contain at least 24 characters")
     grants = [grant for grant in bundle["grants"] if grant["agent"] == agent_id]
-    if not grants:
-        raise ValueError("Configured native harness agent has no grant")
+    # The fixed native request identity names the agent, not a grant. Refuse
+    # missing, disabled or ambiguous bindings before any ledger or runner is
+    # created. The configured token and generation checks at ingress still
+    # apply; they are not substitutes for this desired-grant authorization.
+    if len(grants) != 1 or not grants[0].get("enabled", True):
+        raise ValueError("Configured native harness agent requires exactly one enabled grant")
     recipe = resolve_recipe(bundle, grants[0]["id"])
     recipe["generation"] = generation
     native_kind = native_harness_kind(recipe["harness"])
