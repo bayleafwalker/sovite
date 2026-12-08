@@ -261,7 +261,8 @@ def test_rollback_qualification_is_rechecked_while_held(tmp_path, change):
         assert session.get(GrantState, "incident-forensics").inhibited
 
 
-def test_recovery_hold_preserves_running_cancellation(setup):
+@pytest.mark.parametrize("finish_kind", ["cancelled", "result"])
+def test_recovery_hold_preserves_running_cancellation(setup, finish_kind):
     _, platform, original = setup
     target = platform.active()[1]
     running = platform.submit("incident-forensics", "synthetic work", "cloud-codex", "running")
@@ -276,7 +277,11 @@ def test_recovery_hold_preserves_running_cancellation(setup):
     platform.recovery_lock("Review recovery", include_generation=target)
     platform.activate(target, expected_current=current)
     assert platform.get_job(running.id).cancel_requested
-    worker.finish(running.id, cancelled=True, fence=claimed.execution_fence)
+    if finish_kind == "cancelled":
+        worker.finish(running.id, cancelled=True, fence=claimed.execution_fence)
+    else:
+        artifact = platform.store.put(running.id, {"private": "synthetic result"})
+        worker.finish(running.id, artifact=artifact, fence=claimed.execution_fence)
     assert platform.get_job(running.id).status in {"blocked", "cancelled"}
     assert platform.get_job(running.id).released_at is None
 
