@@ -17,9 +17,10 @@ from sqlalchemy import select, text
 
 from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
-from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
+from .db import BundleRevision, ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
 from .service import Platform, PlatformError, TERMINAL
-from .policy import native_codex_responses_external
+from .policy import native_codex_responses_external, resolve_recipe
+from .hosting import hosted_generation, load_envelope
 
 # Arbitrary constant naming the PostgreSQL advisory lock that serializes claims.
 CLAIM_LOCK = 0x50617669746531
@@ -555,6 +556,28 @@ class LeaseService:
             else:
                 row.updated_at, row.job_id = time.time(), job_id
 
+    def _native_recovery_binding_matches(self, session, row: Job) -> bool:
+        """Prove the schema-6 recorded base recipe, not active grant authority.
+
+        The old owner sweep has no complete malformed-owner/cursor validator.
+        This check is only for the new recognized native terminal decision;
+        an unavailable or mismatched historical binding leaves that row held.
+        """
+        revision = session.get(BundleRevision, row.generation)
+        if revision is None or type(revision.bundle) is not dict:
+            return False
+        try:
+            envelope = load_envelope(self.platform.settings.hosting_envelope_path)
+            if hosted_generation(revision.bundle, envelope) != row.generation:
+                return False
+            producer = resolve_recipe(revision.bundle, row.grant_id)
+            producer["generation"] = row.generation
+            return (native_codex_responses_external(producer)
+                    and _canonical_bytes({key: row.resolved[key] for key in producer})
+                    == _canonical_bytes(producer))
+        except (KeyError, TypeError, AttributeError, ValueError, OSError, RecursionError):
+            return False
+
     def recover_expired(self):
         now = time.time()
         with self.platform.db.sessions.begin() as session:
@@ -573,9 +596,13 @@ class LeaseService:
                     continue
                 # A started native lease has no durable proof of non-dispatch
                 # after loss of its worker; caller cancellation cannot settle it.
-                native_maybe_dispatched = native_codex_responses_external(row.resolved) and (
-                    lease is None or lease.phase == "started")
+                native_maybe_dispatched = ((lease is None or lease.phase == "started")
+                    and native_codex_responses_external(row.resolved))
                 if native_maybe_dispatched:
+                    if not self._native_recovery_binding_matches(session, row):
+                        # No proven native historical owner: preserve the
+                        # exact row and lease in this legacy sweep.
+                        continue
                     row.status, row.error_code = "blocked", "execution_uncertain"
                 elif row.cancel_requested:
                     row.status, row.error_code = "cancelled", "cancelled"
