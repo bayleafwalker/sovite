@@ -690,7 +690,8 @@ def test_concurrent_native_calls_do_not_reset_each_others_dispatch():
     asyncio.run(scenario())
 
 
-def test_started_native_lease_loss_with_cancel_requested_remains_uncertain(setup, tmp_path):
+@pytest.mark.parametrize("reason", ["cancel", "generation_superseded"])
+def test_started_native_lease_loss_with_cancel_requested_remains_uncertain(setup, tmp_path, reason):
     settings, platform, _ = setup
     bundle = yaml.safe_load((ROOT / "config/platform.ollama.yaml").read_text())
     bundle["harnesses"][1]["idempotent"] = True
@@ -701,7 +702,16 @@ def test_started_native_lease_loss_with_cancel_requested_remains_uncertain(setup
     job = platform.submit("native-code-review", "task", "cloud-codex", "native-worker-lost", input_class="C0")
     owner = Worker(platform)
     assert owner.claim().id == job.id
-    platform.cancel(job.id)
+    if reason == "cancel":
+        platform.cancel(job.id)
+    else:
+        # Old generation remains valid historical evidence, even though the
+        # current desired generation disables its grant and cancels execution.
+        grant = next(g for g in bundle["grants"] if g["id"] == "native-code-review")
+        grant["enabled"] = False
+        path.write_text(yaml.safe_dump(bundle))
+        assert platform.reload(str(path)) != job.generation
+        assert platform.get_job(job.id).cancel_requested is True
     # Only the lost worker could have known whether its started lease dispatched;
     # no new lease/fence or fabricated cancellation evidence may settle it.
     time.sleep(1.1)
@@ -710,6 +720,63 @@ def test_started_native_lease_loss_with_cancel_requested_remains_uncertain(setup
     row = platform.get_job(job.id)
     assert (row.status, row.error_code, row.attempts) == ("blocked", "execution_uncertain", 1)
     assert recovery.claim() is None
+
+
+@pytest.mark.parametrize("shape", [None, "scalar", [], {"harness": None}, {"model": "scalar"},
+    {"harness": {"kind": "agent-http", "capabilities": ["native-codex", "native-claude"]},
+     "model": {"adapter": "openai-compatible", "wire_api": "responses"}},
+    {"harness": {"kind": "agent-http", "capabilities": [{"bad": "shape"}]},
+     "model": {"adapter": "openai-compatible", "wire_api": "responses"}}])
+def test_native_profile_recognition_is_total_on_malformed_stored_values(shape):
+    assert policy.native_codex_responses_external(shape) is False
+
+
+@pytest.mark.parametrize("malformed", ["harness", "model", "capabilities", "idempotent", "grant", "tools", "model_id"])
+def test_malformed_started_native_recipe_stays_held_and_later_claim_progresses(setup, tmp_path, malformed):
+    from sovite.db import WorkerExecutionLease
+
+    settings, platform, _ = setup
+    bundle = yaml.safe_load((ROOT / "config/platform.ollama.yaml").read_text())
+    bundle["harnesses"][1]["idempotent"] = True
+    path = tmp_path / "native-malformed-recovery.yaml"
+    path.write_text(yaml.safe_dump(bundle))
+    platform.reload(str(path))
+    job = platform.submit("native-code-review", "task", "cloud-codex", "malformed-owner", input_class="C0")
+    owner = Worker(platform)
+    assert owner.claim().id == job.id
+    later = platform.submit("native-code-review", "task", "cloud-codex", "later-valid", input_class="C0")
+    # Even cancellation cannot settle a recognized native started row when a
+    # corrupt pinned recipe precludes the new conservative classification.
+    if malformed in {"idempotent", "grant", "tools", "model_id"}:
+        platform.cancel(job.id)
+    expiry = time.time() - 1
+    with platform.db.sessions.begin() as session:
+        row = session.get(Job, job.id)
+        resolved = copy.deepcopy(row.resolved)
+        if malformed in {"harness", "model", "grant"}:
+            resolved[malformed] = None
+        elif malformed == "capabilities":
+            resolved["harness"]["capabilities"] = [{"bad": "shape"}]
+        elif malformed == "idempotent":
+            resolved["harness"]["idempotent"] = "truthy"
+        elif malformed == "tools":
+            resolved["tools"] = "scalar"
+        else:
+            resolved["model"]["id"] = "other-model"
+        row.resolved = resolved
+        lease = session.get(WorkerExecutionLease, job.id)
+        assert lease.phase == "started"
+        row.lease_until = lease.lease_until = expiry
+        row.updated_at = lease.updated_at = expiry
+        old_fence = lease.fence
+    recovery = Worker(platform)
+    assert recovery.claim().id == later.id
+    with platform.db.sessions() as session:
+        row = session.get(Job, job.id)
+        lease = session.get(WorkerExecutionLease, job.id)
+        assert (row.status, row.lease_until, row.resolved) == ("running", expiry, resolved)
+        assert (lease.phase, lease.fence, lease.lease_until) == ("started", old_fence, expiry)
+        assert row.artifact_key is None and row.released_at is None
 
 
 def test_native_service_cancels_running_and_queued_execution(monkeypatch, tmp_path):

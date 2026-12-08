@@ -2094,8 +2094,17 @@ class LeaseService:
 
                     # A started native lease has no durable proof of non-dispatch
                     # after loss of its worker; caller cancellation cannot settle it.
-                    native_maybe_dispatched = native_codex_responses_external(row.resolved) and (
-                        legacy_no_lease or lease.phase == "started")
+                    native_maybe_dispatched = (
+                        not unresolved_work and not explicit_uncertainty
+                        and (legacy_no_lease or lease.phase == "started")
+                        and native_codex_responses_external(row.resolved))
+                    if native_maybe_dispatched:
+                        # The extra native classification must not turn an
+                        # invalid stored recipe into a retired owner. Validate
+                        # the exact recorded recipe/generation before making
+                        # the conservative terminal decision. Reserved rows
+                        # keep their existing pre-start path below.
+                        validate_retry()
                     if unresolved_work or explicit_uncertainty or native_maybe_dispatched:
                         row.status, row.error_code = "blocked", "execution_uncertain"
                     elif row.cancel_requested:
