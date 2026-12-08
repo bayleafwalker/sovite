@@ -1,0 +1,141 @@
+import asyncio
+import json
+import logging
+from pathlib import Path
+
+import pytest
+
+from sovite.adapters import AdapterRunner, RuntimeFailure
+from sovite.native_event_receipt import CLI_VERSION, MAX_BYTES, NativeEventProtocolError, parse_receipt
+
+ANSWER = "Synthetic arithmetic mismatch: expected 6, observed 7."
+USAGE = {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1,
+         "reasoning_output_tokens": 0, "cache_write_input_tokens": 0}
+START = [{"type": "thread.started", "thread_id": "private-thread"}, {"type": "turn.started"}]
+END = [{"type": "item.completed", "item": {"id": "private-message", "type": "agent_message", "text": ANSWER}},
+       {"type": "turn.completed", "usage": USAGE}]
+
+
+def events(*items):
+    return b"".join(json.dumps(e).encode() + b"\n" for e in (*START, *items, *END))
+
+
+def command_event(event, *, status="in_progress", code=None, command="cat demo.py", output=""):
+    # Merely a synthetic typed event fixture; nothing spawns this command.
+    return {"type": event, "item": {"id": "private-action", "type": "command_execution", "command": command,
+        "aggregated_output": output, "exit_code": code, "status": status}}
+
+
+@pytest.mark.parametrize("items,count", [([], 0), ([command_event("item.started"),
+    command_event("item.completed", status="completed", code=0, output="synthetic-private-output")], 1)])
+def test_observed_receipt(items, count):
+    result = parse_receipt(events(*items), ANSWER)
+    assert result == {"receipt_version": 1, "cli_version": CLI_VERSION, "turn_completed": True,
+        "answer_matches_event": True, "event_count": 4 + len(items), "agent_messages": 1,
+        "reasoning_items": 0, "todo_lists": 0, "command_completed": count,
+        "command_failed": 0, "command_declined": 0}
+    assert all(s not in json.dumps(result) for s in ("private", ANSWER, "cat demo.py"))
+
+
+@pytest.mark.parametrize("status,code", [("failed", 1), ("failed", None), ("declined", None)])
+def test_terminal_non_success_count(status, code):
+    result = parse_receipt(events(command_event("item.started"),
+        command_event("item.completed", status=status, code=code)), ANSWER)
+    assert result[f"command_{status}"] == 1
+    assert result["command_completed"] == 0
+
+
+def test_todo_and_reasoning_lifecycles():
+    def todo(event, completed):
+        return {"type": event, "item": {"type": "todo_list", "id": "private-todo",
+            "items": [{"text": "private-reasoning-step", "completed": completed}]}}
+    reasoning = {"type": "item.completed", "item": {"type": "reasoning", "id": "private-reasoning",
+        "text": "private-summary"}}
+    raw = events(todo("item.started", False), todo("item.updated", True), reasoning,
+                 todo("item.completed", True))
+    receipt = parse_receipt(raw, ANSWER)
+    assert receipt["todo_lists"] == receipt["reasoning_items"] == 1
+    assert receipt["command_completed"] == 0
+    assert "private" not in json.dumps(receipt)
+    with pytest.raises(NativeEventProtocolError):
+        parse_receipt(events(todo("item.updated", True)), ANSWER)
+
+
+@pytest.mark.parametrize("raw,answer", [
+    (b"x" * (MAX_BYTES + 1), ANSWER), (b"{\n", ANSWER),
+    (events()[:-1], ANSWER), (events().rsplit(b"\n", 2)[0] + b"\n", ANSWER),
+    (events(), "invented result"), (events() + b'{"type":"turn.started"}\n', ANSWER),
+    (events(command_event("item.started")), ANSWER),
+    (events(command_event("item.completed", status="completed", code=0)), ANSWER),
+    (events(command_event("item.started"), command_event("item.started")), ANSWER),
+    (events(command_event("item.started"), command_event("item.completed", status="completed", code=1)), ANSWER),
+    (events(command_event("item.started"), command_event("item.completed", status="completed", code=False)), ANSWER),
+    (events(command_event("item.started"), command_event("item.completed", status="completed", code=0, command="other")), ANSWER),
+    (events({"type": "item.completed", "item": {"id": "untrusted", "type": "future_action"}}), ANSWER),
+    (events({"type": "item.completed", "item": {"id": "untrusted", "type": "file_change"}}), ANSWER),
+    (events().replace(b'"type": "turn.started"', b'"type":"turn.started","type":"turn.started"'), ANSWER),
+    (events().replace(b'"input_tokens": 1', b'"input_tokens": NaN'), ANSWER),
+    (events().replace(b'"input_tokens": 1', b'"input_tokens": true'), ANSWER),
+    (events().replace(b'"input_tokens": 1', b'"input_tokens": 9223372036854775808'), ANSWER),
+    (events().replace(b', "cache_write_input_tokens": 0', b''), ANSWER),
+    (events().replace(b'"cache_write_input_tokens": 0', b'"cache_write_input_tokens": -1'), ANSWER),
+    (events().replace(b'"thread_id": "private-thread"', b'"thread_id": "\xff"'), ANSWER),
+    (events({"type": "error", "message": "untrusted-private-data"}), ANSWER),
+])
+def test_invalid_or_incomplete_receipts_fail_closed(raw, answer):
+    with pytest.raises(NativeEventProtocolError, match="^native_event_protocol_error$"):
+        parse_receipt(raw, answer)
+
+
+@pytest.fixture
+def recipe(monkeypatch):
+    monkeypatch.delenv("SOVITE_NATIVE_WORKSPACE", raising=False)
+    monkeypatch.delenv("SOVITE_NATIVE_HOME_ROOT", raising=False)
+    monkeypatch.setenv("SYNTHETIC_PROVIDER_KEY", "private-key-fixture")
+    return {"harness": {}, "model": {"adapter": "openai-compatible", "wire_api": "responses",
+        "api_key_env": "SYNTHETIC_PROVIDER_KEY", "endpoint": "https://provider.invalid/v1", "id": "m", "model": "m"},
+        "agent": {"id": "a"}, "generation": "private-generation", "mode": "development"}
+
+
+@pytest.mark.parametrize("failure", [None, "version", "protocol", "cancel", "capture", "missing_result"])
+def test_adapter_retains_only_aggregate_and_unchanged_result(monkeypatch, caplog, recipe, failure):
+    calls = []
+    runner = AdapterRunner()
+    async def identity(*args, **kwargs):
+        return {}
+    monkeypatch.setattr(runner, "verify_model_identity", identity)
+    async def process(command, *, cwd, env, prompt):
+        calls.append(command)
+        if command == ["codex", "--version"]:
+            assert "SYNTHETIC_PROVIDER_KEY" not in env and not prompt
+            return b"codex-cli 0.0.0\n" if failure == "version" else CLI_VERSION.encode() + b"\n"
+        assert command[:3] == ["codex", "exec", "--json"]
+        assert env["SYNTHETIC_PROVIDER_KEY"] == "private-key-fixture"
+        assert prompt.endswith("private-task-fixture")
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        if failure == "capture":
+            raise RuntimeFailure("native_result_too_large")
+        if failure != "missing_result":
+            Path(command[command.index("--output-last-message") + 1]).write_text(ANSWER)
+        return b"not-json\n" if failure == "protocol" else events()
+    monkeypatch.setattr(runner, "native_process", process)
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.sovite.native_event_receipt"):
+        if failure:
+            expected = "native_event_version_mismatch" if failure == "version" else "external_execution_uncertain"
+            with pytest.raises(RuntimeFailure, match=expected):
+                asyncio.run(runner.native_codex(recipe, "private-task-fixture", "private-job"))
+        else:
+            result = asyncio.run(runner.native_codex(recipe, "private-task-fixture", "private-job"))
+            assert set(result) == {"kind", "answer", "agent_id", "model_id", "generation", "isolation"}
+            assert result["answer"] == ANSWER
+    assert len(calls) == (1 if failure == "version" else 2)
+    if failure:
+        assert "native_event_receipt " not in caplog.text
+    else:
+        receipt_lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("native_event_receipt ")]
+        assert len(receipt_lines) == 1
+        receipt = json.loads(receipt_lines[0].removeprefix("native_event_receipt "))
+        assert receipt["turn_completed"] is True and receipt["command_completed"] == 0
+        assert len(receipt["configuration_digest"]) == 64
+        assert all(value not in caplog.text for value in ("private-", ANSWER))

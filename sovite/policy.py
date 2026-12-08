@@ -68,6 +68,15 @@ def native_harness_kind(harness: dict) -> str | None:
     return next(iter(matches), None)
 
 
+def native_codex_responses_external(resolved: dict) -> bool:
+    """Recognize only the fixed native Responses service receipt profile."""
+    if resolved.get("repository_run") is not None:
+        return False
+    harness, model = resolved.get("harness", {}), resolved.get("model", {})
+    return (harness.get("kind") == "agent-http" and model.get("adapter") == "openai-compatible"
+            and model.get("wire_api") == "responses" and native_harness_kind(harness) == "native-codex")
+
+
 def obj(required: list[str], properties: dict) -> dict:
     return {"type": "object", "required": required, "properties": properties,
             "additionalProperties": False}
