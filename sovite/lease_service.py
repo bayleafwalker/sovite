@@ -19,6 +19,7 @@ from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
 from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
 from .service import Platform, PlatformError, TERMINAL
+from .policy import native_codex_responses_external
 
 # Arbitrary constant naming the PostgreSQL advisory lock that serializes claims.
 CLAIM_LOCK = 0x50617669746531
@@ -31,6 +32,8 @@ def replay_safe(resolved: dict) -> bool:
     if resolved.get("repository_run") is not None:
         return False
     harness = resolved["harness"]
+    if native_codex_responses_external(resolved):
+        return False  # Native dispatch can have effects; generic idempotent is not evidence.
     return harness["kind"] in {"demo", "tool-agent"} and all(t.get("read_only", t["kind"] == "kubernetes-read") for t in resolved.get("tools", [])) or harness.get("idempotent", False)
 
 
@@ -568,7 +571,13 @@ class LeaseService:
                         _fail("owner_unavailable", 503, "Execution owner state is unavailable")
                 if row.resolved.get("compute", {}).get("id") != self.platform.settings.compute_id:
                     continue
-                if row.cancel_requested:
+                # A started native lease has no durable proof of non-dispatch
+                # after loss of its worker; caller cancellation cannot settle it.
+                native_maybe_dispatched = native_codex_responses_external(row.resolved) and (
+                    lease is None or lease.phase == "started")
+                if native_maybe_dispatched:
+                    row.status, row.error_code = "blocked", "execution_uncertain"
+                elif row.cancel_requested:
                     row.status, row.error_code = "cancelled", "cancelled"
                 elif lease is not None and lease.phase == "reserved":
                     # No execution started, so this reservation is free to retry.
@@ -734,7 +743,13 @@ class LeaseService:
                     return
             if artifact:
                 row.artifact_key, row.artifact_sha256 = artifact
-            if denied:
+            # Schema-6 authorizes existing jobs before finishing and reports
+            # revocation first. Preserve explicit native uncertainty under the
+            # same exact fence, without result or renewed effect authority.
+            if (error and error.code == "external_execution_uncertain" and artifact is None
+                    and native_codex_responses_external(row.resolved)):
+                row.status, row.error_code = "blocked", "execution_uncertain"
+            elif denied:
                 row.status, row.error_code = "blocked", denied
             elif error and error.code == "external_execution_uncertain":
                 # A cancelled mutable repository attempt may already have

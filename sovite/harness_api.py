@@ -123,8 +123,13 @@ def create_app() -> FastAPI:
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except (RuntimeFailure, asyncio.TimeoutError) as exc:
             code = exc.code if isinstance(exc, RuntimeFailure) else "execution_timeout"
+            # An explicit runtime uncertainty is not a known terminal failure.
+            # Preserve the existing non-replayable ledger state and code.
+            state = "uncertain" if code == "external_execution_uncertain" else "failed"
+            if state == "uncertain":
+                code = "execution_uncertain"
             with connect() as conn:
-                conn.execute("UPDATE tasks SET state='failed',code=? WHERE id=?", (code, task_id))
+                conn.execute("UPDATE tasks SET state=?,code=? WHERE id=?", (state, code, task_id))
             return JSONResponse({"code": code}, status_code=502)
         except asyncio.CancelledError:
             with connect() as conn:

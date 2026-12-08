@@ -3,25 +3,43 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fcntl
+import hashlib
 import json
+import logging
 import os
 import signal
 import stat
 import ssl
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import httpx
 
-from .policy import GO_ENDPOINT, native_harness_kind
+from .native_event_receipt import CLI_VERSION, NativeEventProtocolError, invalid_constant, parse_receipt, unique_object
+from .policy import GO_ENDPOINT, native_codex_responses_external, native_harness_kind
 
 
 class RuntimeFailure(Exception):
     def __init__(self, code: str, retryable: bool = False):
         super().__init__(code)
         self.code, self.retryable = code, retryable
+
+
+@dataclass
+class NativeDispatchWitness:
+    """Task-local in-memory evidence that admission cannot be disproved."""
+    job_id: str
+    dispatched: bool = False
+
+
+# Worker assigns a distinct witness to the context of one created task. Direct
+# callers get their own witness, so concurrent calls cannot reset one another.
+native_dispatch_scope: contextvars.ContextVar[NativeDispatchWitness | None] = contextvars.ContextVar(
+    "native_dispatch_scope", default=None)
 
 
 def endpoint_url(endpoint: str, suffix: str) -> str:
@@ -166,11 +184,16 @@ class AdapterRunner:
     def client(self, *, timeout=60, verify=True) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=httpx.Timeout(timeout), follow_redirects=False, trust_env=False, transport=self.transport, verify=verify)
 
-    async def request_json(self, method: str, url: str, *, payload=None, headers=None, timeout=60, verify=True) -> dict:
+    async def request_json(self, method: str, url: str, *, payload=None, headers=None, timeout=60, verify=True,
+                           native_dispatch: NativeDispatchWitness | None = None) -> dict:
         if self.authorization_check is not None:
             self.authorization_check()
         try:
             async with self.client(timeout=timeout, verify=verify) as client:
+                # Mark before entering the transport: from here, admission
+                # cannot be disproved if the response is lost or malformed.
+                if native_dispatch is not None:
+                    native_dispatch.dispatched = True
                 async with client.stream(method, url, json=payload, headers=headers or {}) as response:
                     if response.status_code in {408, 425, 429, 502, 503, 504}:
                         raise RuntimeFailure("upstream_unavailable", True)
@@ -181,7 +204,13 @@ class AdapterRunner:
                         data.extend(chunk)
                         if len(data) > 4 * 1024 * 1024:
                             raise RuntimeFailure("upstream_response_too_large")
-                    result = json.loads(data)
+                    # Only the fixed native response profile imposes strict
+                    # UTF-8, duplicate-key and non-JSON-constant rejection.
+                    if native_dispatch is not None:
+                        result = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                                            parse_constant=invalid_constant)
+                    else:
+                        result = json.loads(data)
                     if not isinstance(result, dict):
                         raise RuntimeFailure("upstream_protocol_error")
                     return result
@@ -271,18 +300,37 @@ class AdapterRunner:
     async def agent_http(self, recipe: dict, task: str, job_id: str) -> dict:
         self.require_model_adapter(recipe.get("model", {}))
         harness = recipe["harness"]
+        native_external = native_codex_responses_external(recipe)
+        witness = native_dispatch_scope.get() if native_external else None
+        if native_external and (witness is None or witness.job_id != job_id):
+            witness = NativeDispatchWitness(job_id)
         endpoint = harness.get("endpoint")
         if not endpoint:
             raise RuntimeFailure("agent_endpoint_missing")
         try:
-            result = await self.request_json("POST", endpoint, payload={"task_id": job_id, "agent_id": recipe["agent"]["id"], "configuration_revision": recipe["generation"], "input": {"task": task}}, headers={**token_headers(harness), "Idempotency-Key": job_id}, timeout=int(recipe["grant"].get("timeout_seconds", 300)))
+            result = await self.request_json("POST", endpoint, payload={"task_id": job_id, "agent_id": recipe["agent"]["id"], "configuration_revision": recipe["generation"], "input": {"task": task}}, headers={**token_headers(harness), "Idempotency-Key": job_id}, timeout=int(recipe["grant"].get("timeout_seconds", 300)),
+                native_dispatch=witness)
+            if native_external:
+                # Preserve the exact fixed Responses harness result contract;
+                # an arbitrary successful HTTP dictionary is not a completion.
+                expected = {"kind", "answer", "agent_id", "model_id", "generation", "isolation"}
+                if (set(result) != expected or result["kind"] != "native-codex-result"
+                        or result["agent_id"] != recipe["agent"]["id"]
+                        or result["model_id"] != recipe["model"]["id"]
+                        or result["generation"] != recipe["generation"]
+                        or result["isolation"] != "separate harness service"
+                        or not isinstance(result["answer"], str) or not result["answer"].strip()
+                        or len(result["answer"].encode("utf-8")) > 4 * 1024 * 1024):
+                    raise RuntimeFailure("native_result_invalid")
         except RuntimeFailure as exc:
-            if exc.retryable and not harness.get("idempotent", False):
+            if (witness is not None and witness.dispatched
+                    or exc.retryable and not harness.get("idempotent", False)):
                 raise RuntimeFailure("external_execution_uncertain", False) from None
             raise
         except asyncio.CancelledError:
             cancel_endpoint = harness.get("cancel_endpoint")
-            if cancel_endpoint:
+            dispatched = witness is not None and witness.dispatched
+            if cancel_endpoint and (not native_external or dispatched):
                 # This is best-effort remote cancellation. Release authorization is
                 # checked locally even when a disconnected runtime cannot be stopped.
                 try:
@@ -290,6 +338,12 @@ class AdapterRunner:
                         await client.post(cancel_endpoint, json={"task_id": job_id, "agent_id": recipe["agent"]["id"], "configuration_revision": recipe["generation"]}, headers=token_headers(harness))
                 except Exception:
                     pass
+            if dispatched:
+                raise RuntimeFailure("external_execution_uncertain") from None
+            raise
+        except Exception:
+            if witness is not None and witness.dispatched:
+                raise RuntimeFailure("external_execution_uncertain") from None
             raise
         return {"kind": "external-agent-result", "agent_id": recipe["agent"]["id"], "generation": recipe["generation"], "result": result}
 
@@ -657,14 +711,21 @@ class AdapterRunner:
             native_home = Path(separate_home) if separate_home else Path(work) / "home"
             native_home.mkdir(exist_ok=True)
             env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": str(native_home), "LANG": "C.UTF-8", "TMPDIR": work}
+            trust = model_trust_path(model)
+            if trust:
+                env["CODEX_CA_CERTIFICATE"] = str(trust)
+            executable = harness.get("executable", "codex")
+            # Check the stream protocol version before introducing any provider
+            # credential into the subprocess environment. This is a version
+            # compatibility guard, not binary attestation.
+            version = await self.native_process([executable, "--version"], cwd=work, env=env, prompt="")
+            if version.strip() != CLI_VERSION.encode("ascii"):
+                raise RuntimeFailure("native_event_version_mismatch")
             auth_env = model.get("api_key_env")
             if auth_env:
                 token_headers(model)  # Validate presence before launching.
                 env[auth_env] = os.environ[auth_env]
-            trust = model_trust_path(model)
-            if trust:
-                env["CODEX_CA_CERTIFICATE"] = str(trust)
-            command = [harness.get("executable", "codex"), "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "--output-last-message", result_path,
+            command = [executable, "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "--output-last-message", result_path,
                 "-c", 'model_provider="sovite"', "-c", "model=" + json.dumps(model["model"]),
                 "-c", 'model_providers.sovite.name="Sovite configured provider"',
                 "-c", "model_providers.sovite.base_url=" + json.dumps(model["endpoint"]),
@@ -678,28 +739,32 @@ class AdapterRunner:
                 command += ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort), "-c", "model_supports_reasoning_summaries=true"]
             command.append("-")
             try:
-                process = await asyncio.create_subprocess_exec(*command, cwd=source_workspace or work, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            except FileNotFoundError:
-                raise RuntimeFailure("native_runtime_unavailable") from None
-            try:
-                await process.communicate((recipe["agent"].get("instructions", "") + "\n\n" + task).encode())
-            except asyncio.CancelledError:
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), 3)
-                except asyncio.TimeoutError:
-                    process.kill()
-                    await process.wait()
-                raise
-            if process.returncode != 0:
-                raise RuntimeFailure("native_runtime_failed")
-            try:
-                path = Path(result_path)
-                if path.stat().st_size > 4 * 1024 * 1024:
+                raw = await self.native_process(command, cwd=source_workspace or work, env=env,
+                    prompt=recipe["agent"].get("instructions", "") + "\n\n" + task)
+                # Upstream writes exact message bytes, not a newline-framed
+                # record. Do not normalize CR/LF before comparing it to JSONL.
+                fd = os.open(result_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as result_file:
+                    st = os.fstat(result_file.fileno())
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+                        raise RuntimeFailure("native_result_invalid")
+                    result_bytes = result_file.read(4 * 1024 * 1024 + 1)
+                if len(result_bytes) > 4 * 1024 * 1024:
                     raise RuntimeFailure("native_result_too_large")
-                answer = path.read_text()
-            except OSError:
-                raise RuntimeFailure("native_result_missing") from None
-            if not answer.strip():
-                raise RuntimeFailure("native_empty_result")
+                answer = result_bytes.decode("utf-8")
+                if not answer.strip():
+                    raise RuntimeFailure("native_empty_result")
+                receipt = parse_receipt(raw, answer)
+            except (RuntimeFailure, NativeEventProtocolError, OSError, UnicodeDecodeError, asyncio.CancelledError):
+                # A launched subprocess may have had an effect even if its
+                # capture/result/cancellation cannot establish a valid receipt.
+                # A conservative terminal uncertainty is non-replayable; no
+                # raw parser, runtime or subprocess diagnostics leave this path.
+                raise RuntimeFailure("external_execution_uncertain") from None
+            # Existing service log transport; never attach events, commands,
+            # stdout, task IDs or content-bearing hashes to the public result.
+            # This supplies evidence of observed events, not a proof of effects.
+            receipt["configuration_digest"] = hashlib.sha256(recipe["generation"].encode()).hexdigest()
+            logging.getLogger("uvicorn.error.sovite.native_event_receipt").info(
+                "native_event_receipt %s", json.dumps(receipt, sort_keys=True))
             return {"kind": "native-codex-result", "answer": answer, "agent_id": recipe["agent"]["id"], "model_id": model["id"], "generation": recipe["generation"], "isolation": "separate harness service" if isolated else "development process boundary; not a production security isolation claim"}
