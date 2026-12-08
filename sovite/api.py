@@ -458,9 +458,18 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         except ValueError:
             raise PlatformError("invalid_bundle", "The bundle exceeds the current policy or hosting envelope", 422) from None
 
+    async def activate_reviewed_bundle(generation: str, expected_current: str, auth=Depends(activator)):
+        try:
+            return {"generation": platform.activate(generation, auth[1], expected_current=expected_current), "status": "activated"}
+        except ValueError:
+            raise PlatformError("invalid_bundle", "The bundle exceeds the current policy or hosting envelope", 422) from None
+
     if settings.hosting_envelope_path:
         app.post("/api/bundles", status_code=201)(compile_draft)
         app.post("/api/bundles/{generation}/activate")(activate_bundle)
+        # A distinct route fails closed on older servers; an ignored query
+        # parameter on the legacy route would silently drop the guard.
+        app.post("/api/bundles/{generation}/activate-if-current/{expected_current}")(activate_reviewed_bundle)
 
     from .setup_api import install_routes as install_setup_routes
     install_setup_routes(app, platform, operator)

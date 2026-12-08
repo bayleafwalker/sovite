@@ -29,7 +29,7 @@ from .worker import Worker, healthy_worker_count
 _COMMAND_GROUPS = (
     ("Start here", ("init",)),
     ("Daily operations", ("serve", "worker", "worker-health", "workflow")),
-    ("Inspect", ("validate", "runtime-binding", "assess", "audit")),
+    ("Inspect", ("validate", "provision-plan", "runtime-binding", "assess", "audit")),
     ("Change", ("compile", "reload", "activate", "qualify", "recovery-lock")),
     ("Maintain", ("qualification-export", "qualification-import")),
     ("Plumbing", ("db", "keys", "helper", "gateway")),
@@ -219,9 +219,16 @@ def _build_parser():
     workflow_compile.add_argument("--session-policy-ref", required=True, help="JSON revision reference, not dispatch authority")
     workflow_compile.add_argument("--input-class", help="Defaults to the most restrictive class in the bundle")
     workflow_compile.add_argument("--output", help="Write the immutable binding to a new JSON file")
+    provision = commands.add_parser("provision-plan", help="Review changes between two declared bundles",
+                                    description="Compare reviewed baseline and desired declarations offline; no server access or activation.")
+    provision.add_argument("--baseline", required=True, help="Previously reviewed bundle YAML")
+    provision.add_argument("--desired", required=True, help="Proposed bundle YAML")
+    provision.add_argument("--baseline-envelope", help="Optional baseline hosting envelope JSON")
+    provision.add_argument("--desired-envelope", help="Optional desired hosting envelope JSON")
     activate = commands.add_parser("activate", help="Activate a compiled configuration generation",
                                    description="Activate an already compiled configuration generation.")
     activate.add_argument("generation", metavar="GENERATION", help="Compiled generation identifier")
+    activate.add_argument("--expected-current", help="Refuse activation unless this reviewed baseline is still active")
     keys = commands.add_parser("keys", help="Initialize qualification signing keys",
                                description="Create the qualification signing key pair if it is not already initialized.")
     keys.add_argument("action", choices=["init"], metavar="{init}", help="init creates the signing keys")
@@ -250,8 +257,9 @@ def _build_parser():
                                 description="Verify the stored platform audit chain.")
     audit.add_argument("action", choices=["verify"], metavar="{verify}", help="verify checks the audit chain")
     recovery = commands.add_parser("recovery-lock", help="Inhibit all grants after recovery",
-                                   description="Inhibit every active grant and record the recovery lock in the audit chain.")
+                                   description="Inhibit every active grant and optionally the grants in a compiled recovery target.")
     recovery.add_argument("--reason", required=True, metavar="TEXT", help="Reason recorded with the recovery lock")
+    recovery.add_argument("--include-generation", help="Also inhibit grants in this compiled recovery target")
     return parser
 
 
@@ -262,6 +270,15 @@ def main():
         return
     args = parser.parse_args()
     try:
+        if args.command == "provision-plan":
+            from .provisioning import plan_bundle
+            emit(plan_bundle(
+                policy.load_bundle(args.baseline)[0],
+                policy.load_bundle(args.desired)[0],
+                baseline_envelope=load_envelope(args.baseline_envelope),
+                desired_envelope=load_envelope(args.desired_envelope),
+            ))
+            return
         if args.command == "workflow":
             from .workflows import compile_workflow, load_workflow
             definition, revision = load_workflow(args.path)
@@ -316,7 +333,7 @@ def main():
             if args.command == "compile":
                 emit(control_client.compile_command(args.path))
             elif args.command == "activate":
-                emit(control_client.activate_command(args.generation))
+                emit(control_client.activate_command(args.generation, expected_current=args.expected_current))
             else:
                 raise control_client.ControlError(
                     "Hosted mode does not support reload: compile the bundle with an author credential, "
@@ -355,7 +372,10 @@ def main():
             from .api import create_app
             uvicorn.run(create_app(settings, platform), host=args.host, port=args.port, access_log=False)
             return
-        platform.initialize()
+        if args.command == "activate" and args.expected_current is not None:
+            platform.initialize(bootstrap=False)
+        else:
+            platform.initialize()
         if args.command == "init":
             emit({"status": "awaiting_activation"} if settings.hosting_envelope_path else {"status": "initialized", "generation": platform.active()[1]})
         elif args.command == "compile":
@@ -370,7 +390,7 @@ def main():
         elif args.command == "activate":
             from .api import token_identity
             auth = token_identity(os.environ.get("SOVITE_ADMIN_TOKEN", ""), settings)
-            emit({"status": "activated", "generation": platform.activate(args.generation, role=auth[1] if auth else "operator")})
+            emit({"status": "activated", "generation": platform.activate(args.generation, role=auth[1] if auth else "operator", expected_current=args.expected_current)})
         elif args.command == "worker":
             logging.basicConfig(level=logging.INFO)
             async def run_worker():
@@ -407,17 +427,14 @@ def main():
             if not result["valid"]:
                 raise SystemExit(1)
         elif args.command == "recovery-lock":
-            bundle, generation = platform.active()
-            for grant in bundle["grants"]:
-                platform.inhibit(grant["id"], args.reason)
-            with platform.db.sessions.begin() as session:
-                platform.db.audit(session, "operator", "recovery.locked", generation, {"reason": args.reason[:500], "grants": len(bundle["grants"])})
-            emit({"status": "locked", "grants": len(bundle["grants"]), "generation": generation})
+            emit(platform.recovery_lock(args.reason, include_generation=args.include_generation))
     except Exception as exc:
         # Administrative diagnostics contain configuration validation details only.
         # Do not print upstream exception bodies or credentials.
         if isinstance(exc, DatabaseSchemaError):
             print(json.dumps({"code": exc.code, "message": str(exc)}), file=sys.stderr)
+        elif getattr(exc, "code", None) == "configuration_changed":
+            print(json.dumps({"code": exc.code, "message": exc.message}), file=sys.stderr)
         elif isinstance(exc, (ValueError, policy.PolicyError)):
             print(str(exc), file=sys.stderr)
         else:
