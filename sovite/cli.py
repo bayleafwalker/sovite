@@ -257,8 +257,9 @@ def _build_parser():
                                 description="Verify the stored platform audit chain.")
     audit.add_argument("action", choices=["verify"], metavar="{verify}", help="verify checks the audit chain")
     recovery = commands.add_parser("recovery-lock", help="Inhibit all grants after recovery",
-                                   description="Inhibit every active grant and record the recovery lock in the audit chain.")
+                                   description="Inhibit every active grant and optionally the grants in a compiled recovery target.")
     recovery.add_argument("--reason", required=True, metavar="TEXT", help="Reason recorded with the recovery lock")
+    recovery.add_argument("--include-generation", help="Also inhibit grants in this compiled recovery target")
     return parser
 
 
@@ -426,12 +427,7 @@ def main():
             if not result["valid"]:
                 raise SystemExit(1)
         elif args.command == "recovery-lock":
-            bundle, generation = platform.active()
-            for grant in bundle["grants"]:
-                platform.inhibit(grant["id"], args.reason)
-            with platform.db.sessions.begin() as session:
-                platform.db.audit(session, "operator", "recovery.locked", generation, {"reason": args.reason[:500], "grants": len(bundle["grants"])})
-            emit({"status": "locked", "grants": len(bundle["grants"]), "generation": generation})
+            emit(platform.recovery_lock(args.reason, include_generation=args.include_generation))
     except Exception as exc:
         # Administrative diagnostics contain configuration validation details only.
         # Do not print upstream exception bodies or credentials.

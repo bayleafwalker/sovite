@@ -29,7 +29,7 @@ new work owner. No live installation is asserted by this document.
    For hosted generation comparison supply the matching, separately retained
    hosting envelopes using `--baseline-envelope` and `--desired-envelope`.
    Omit these only when comparing non-hosted declarations. The plan exposes
-   changed resource IDs, order/top-level changes, and generation effects, not
+   changed resource IDs, relative order changes among retained IDs, top-level changes, and generation effects, not
    instruction text or resource values. Its baseline is a supplied declaration,
    not an observation of the active installation. Its output is private
    operational metadata, not a qualification or authority record.
@@ -76,15 +76,42 @@ new work owner. No live installation is asserted by this document.
 ## Failure and rollback
 
 Keep the previous bundle, hosting-envelope snapshot, rendered deployment
-binding and infrastructure version. Stop new work through the existing inhibit
-path while investigating ambiguous effects. An infrastructure rollback may
-restore deployment configuration, but cannot undo a provider effect, restore a
-revoked identity, settle work, or automatically recover deleted state. Apply
-the prior configuration only after reviewing the current generation and
-rechecking the previous bindings and qualification; do not assume older
-qualification or acceptance is currently applicable. Independently reconcile
-outstanding work through its owner, retaining original job/attempt and evidence
-identity. If authority or isolation cannot be established, hold admission.
+binding and infrastructure version. An infrastructure rollback cannot undo
+a provider effect, restore a revoked identity, settle work, or automatically
+recover deleted state.
+
+For rollback requiring fresh verification, coordinate an exclusive maintenance
+window with the activation and grant operators. Observe the current generation,
+review and compile the recovery target against the intended hosting envelope,
+and confirm the returned generation. Record existing grant holds and their
+reasons before establishing the recovery lock. From the installation's administrative
+CLI (with its database and operator settings), run:
+
+   ```sh
+   sovite recovery-lock --reason "Rollback review required" --include-generation "$TARGET_GENERATION"
+   sovite activate "$TARGET_GENERATION" --expected-current "$CURRENT_GENERATION"
+   ```
+
+The recovery lock holds the union of active and target grant IDs in one
+transaction, including grants absent from the active bundle. Verify the lock's
+reported active generation matches the reviewed baseline before activation.
+Keep other activation and resume operations suspended throughout maintenance.
+If restoring infrastructure requires changing the hosting envelope or database
+placement first, quiesce caller ingress and execution services before that
+change, keep them quiesced until the recovery lock is established, and verify
+the lock against the restored database. In hosted mode, use the authorized
+control endpoint for compilation and activation and the installation-side
+operator CLI for the recovery lock.
+
+Observe the restored generation, runtime bindings, current qualification,
+and inhibited grant states. Existing qualification records are bound to
+configuration and runtime identity and can become current again when those
+bindings return. Collect fresh evidence when the recovery requires it.
+Independently reconcile outstanding work through its owner, retaining original
+job/attempt and evidence identity. Resume only individually reviewed grants
+through the existing enablement path, leaving prior operational holds in place
+unless their owners explicitly authorize release. If authority or isolation
+cannot be established, keep admission held.
 
 ## Provider adoption decision
 

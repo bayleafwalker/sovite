@@ -33,7 +33,7 @@ def plan_bundle(baseline: dict, desired: dict, *, baseline_envelope=None,
             else:
                 continue
             changes.append({"section": section, "id": key, "action": action})
-        if old.keys() == new.keys() and list(old) != list(new):
+        if [key for key in old if key in new] != [key for key in new if key in old]:
             reordered.append(section)
     fields = sorted(field for field in before.keys() | after.keys()
                     if field not in SECTIONS and before.get(field) != after.get(field))

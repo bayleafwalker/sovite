@@ -463,16 +463,51 @@ class Platform:
                     raise PlatformError("grant_disabled", "The desired configuration disables this grant", 403)
                 if not is_qualified(session, self.settings, generation, bundle.get("default_profile", "local")):
                     raise PlatformError("qualification_required", "Re-enablement requires current qualification", 403)
-            row = session.get(GrantState, grant_id)
-            if row is None:
-                row = GrantState(id=grant_id)
-                session.add(row)
-            row.inhibited, row.reason, row.updated_at = inhibit, reason, time.time()
-            if inhibit:
-                session.execute(update(Job).where(Job.grant_id == grant_id, Job.status == "running").values(cancel_requested=True, updated_at=time.time()))
-                session.execute(update(Job).where(Job.grant_id == grant_id, Job.status.in_(["queued", "retry_wait"])).values(status="blocked", error_code="grant_inhibited", finished_at=time.time(), updated_at=time.time()))
-            self.db.audit(session, "operator", "grant.inhibited" if inhibit else "grant.resumed", grant_id, {"reason": reason, "generation": generation})
-            return {"id": grant_id, "inhibited": inhibit, "reason": reason, "updated_at": row.updated_at}
+            return self._set_grant_inhibit(session, grant_id, reason, inhibit, generation)
+
+    def _set_grant_inhibit(self, session, grant_id, reason, inhibit, generation):
+        row = session.get(GrantState, grant_id)
+        if row is None:
+            row = GrantState(id=grant_id)
+            session.add(row)
+        row.inhibited, row.reason, row.updated_at = inhibit, reason, time.time()
+        if inhibit:
+            session.execute(update(Job).where(Job.grant_id == grant_id, Job.status == "running").values(cancel_requested=True, updated_at=time.time()))
+            session.execute(update(Job).where(Job.grant_id == grant_id, Job.status.in_(["queued", "retry_wait"])).values(status="blocked", error_code="grant_inhibited", finished_at=time.time(), updated_at=time.time()))
+        self.db.audit(session, "operator", "grant.inhibited" if inhibit else "grant.resumed", grant_id, {"reason": reason, "generation": generation})
+        return {"id": grant_id, "inhibited": inhibit, "reason": reason, "updated_at": row.updated_at}
+
+    def recovery_lock(self, reason: str, *, include_generation: str | None = None) -> dict:
+        """Hold active grants and, optionally, grants in a compiled recovery target."""
+        if not reason.strip() or len(reason) > 500:
+            raise PlatformError("invalid_reason", "Provide an operational reason of 1..500 characters", 422)
+        with self.db.sessions.begin() as session:
+            self.db.authority_lock(session)
+            # A changed hosting envelope can invalidate the active bundle.
+            # Recovery must still be able to hold its recorded grant IDs.
+            active = session.get(MetadataRow, "active_generation")
+            if active is None:
+                raise PlatformError("not_initialized", "The platform has no active configuration", 503)
+            generation = active.value["generation"]
+            revision = session.get(BundleRevision, generation)
+            if revision is None:
+                raise PlatformError("configuration_missing", "The active configuration revision is unavailable", 503)
+            grant_ids = {grant["id"] for grant in revision.bundle["grants"]}
+            if include_generation is not None:
+                revision = session.get(BundleRevision, include_generation)
+                if revision is None:
+                    raise PlatformError("not_found", "Recovery target revision not found", 404)
+                target, expected = compile_bundle(revision.bundle, load_envelope(self.settings.hosting_envelope_path))
+                if expected != include_generation:
+                    raise PlatformError("hosting_changed", "Recompile against the current hosting envelope", 409)
+                grant_ids.update(grant["id"] for grant in target["grants"])
+            for grant_id in sorted(grant_ids):
+                self._set_grant_inhibit(session, grant_id, reason, True, generation)
+            detail = {"reason": reason, "grants": len(grant_ids)}
+            if include_generation is not None:
+                detail["include_generation"] = include_generation
+            self.db.audit(session, "operator", "recovery.locked", generation, detail)
+            return {"status": "locked", "grants": len(grant_ids), "generation": generation}
 
     def inhibit_binding(self, binding_id: str, reason: str, inhibit: bool = True) -> dict:
         from .authority import Authority
