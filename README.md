@@ -74,6 +74,15 @@ Before a Helm rollout, stop old control/worker writers and run the candidate ima
 
 `config/platform.kubernetes.yaml` and `deploy/examples/reference-values.yaml` describe the full reference installation. The default chart can also use externally managed PostgreSQL and S3. Enforced mode refuses mutable workload image tags, missing qualification, insecure operator access and unrestricted network exceptions. Image pins must be actual resolved digests; `scripts/lock_images.py` resolves registry manifests.
 
+### Compare two execution runtimes in an isolated lab
+
+The [runtime comparison](docs/runtime-pilot.md) runs one fixed Python guest on
+Kubernetes SIG Agent Sandbox or standalone Agent Substrate. It measures the
+cost of retaining a session and distinguishes a cold restart from a memory
+restore. Use the [runbook](docs/operations/runtime-pilot.md) and
+[roadmap](docs/plans/2026-12-20-runtime-pilot.md). It is an opt-in experiment.
+It changes no existing execution pool, grant, qualification or service route.
+
 ## Connect an existing native caller
 
 Merge the stanza in `config/codex.mcp.toml` into the caller's user-level Codex configuration, set its scoped caller-token environment variable, and use the deployed MCP URL. The cloud caller retains its native model, tools and harness. Sovite exposes delegated work under installed grants and data-class boundaries.
