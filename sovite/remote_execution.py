@@ -22,6 +22,7 @@ from .lease_service import (
     _WORKLOAD_RE,
     _canonical_bytes,
     _digest,
+    fenced_native,
     operation_request_digest,
     _validate_principal,
     replay_safe,
@@ -339,7 +340,7 @@ class RemoteExecution:
             job, lease = self._job_lease(session, principal, context, owner)
             now = time.time()
             self._require_started(job, lease, now, allow_cancelled=True)
-            if job.cancel_requested:
+            if job.cancel_requested and not fenced_native(job.resolved):
                 job.status, job.error_code = "cancelled", "cancelled"
                 state = "cancelled"
             elif not replay_safe(job.resolved):
@@ -443,7 +444,10 @@ class RemoteExecution:
                     raise PlatformError("execution_fenced", "Execution context is no longer current", 409) from None
                 if not execution_authority_current(self.platform, session, job, lease, principal.workload_id, now):
                     raise PlatformError("execution_fenced", "Execution context is no longer current", 409)
-            if denied:
+            if fenced_native(job.resolved) and (
+                    denied or job.cancel_requested or outcome != "completed" or artifact is None):
+                job.status, job.error_code = "blocked", "execution_uncertain"
+            elif denied:
                 job.status, job.error_code = "blocked", denied
             elif outcome == "cancelled" or job.cancel_requested:
                 job.status, job.error_code = "cancelled", "cancelled"

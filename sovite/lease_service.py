@@ -19,6 +19,7 @@ from sqlalchemy import JSON, Text, and_, case, cast, func, inspect, literal, or_
 from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
 from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
+from .native_permit import fenced_harness
 from .service import Platform, PlatformError, TERMINAL
 from .policy import native_codex_responses_external
 
@@ -90,6 +91,12 @@ def _native_activation_preentry_matches(job, run, attempt, fence: str, execution
 CLAIM_LOCK = 0x50617669746531
 
 
+def fenced_native(resolved: dict) -> bool:
+    """Recognize the attempt-bound profile, including during stored-row recovery."""
+    return (type(resolved) is dict and resolved.get("repository_run") is None
+            and type(resolved.get("harness")) is dict and fenced_harness(resolved["harness"]))
+
+
 def replay_safe(resolved: dict) -> bool:
     # A repository edit may have reached an external provider or tool before a
     # worker disappeared. Preserve the workspace/evidence and require an
@@ -97,7 +104,7 @@ def replay_safe(resolved: dict) -> bool:
     if resolved.get("repository_run") is not None:
         return False
     harness = resolved["harness"]
-    if native_codex_responses_external(resolved):
+    if native_codex_responses_external(resolved) or fenced_native(resolved):
         return False  # Native dispatch can have effects; generic idempotent is not evidence.
     return harness["kind"] in {"demo", "tool-agent"} and all(t.get("read_only", t["kind"] == "kubernetes-read") for t in resolved.get("tools", [])) or harness.get("idempotent", False)
 
@@ -2097,7 +2104,7 @@ class LeaseService:
                     native_maybe_dispatched = (
                         not unresolved_work and not explicit_uncertainty
                         and (legacy_no_lease or lease.phase == "started")
-                        and native_codex_responses_external(row.resolved))
+                        and (native_codex_responses_external(row.resolved) or fenced_native(row.resolved)))
                     if native_maybe_dispatched:
                         # The extra native classification must not turn an
                         # invalid stored recipe into a retired owner. Validate
@@ -2218,7 +2225,7 @@ class LeaseService:
                             if payload is not None:
                                 next_projections[(projection.scope_id, projection.call_id)] = payload
 
-                    if row.cancel_requested:
+                    if row.cancel_requested and not fenced_native(row.resolved):
                         row.status, row.error_code = "cancelled", "cancelled"
                     elif unresolved_work or not replay_safe(row.resolved):
                         row.status, row.error_code = "blocked", "execution_uncertain"
@@ -2391,7 +2398,13 @@ class LeaseService:
                                 lease, lease.workload_id, now):
                             raise _HandBackOwnerUnavailable()
 
-                    if artifact is not None:
+                    # The owner has no durable negative dispatch receipt. A lost
+                    # permit, cancellation or failed delivery cannot prove that
+                    # a started attempt had no external effects.
+                    if fenced_native(row.resolved) and (
+                            artifact is None or cancelled or row.cancel_requested or denied):
+                        explicit_uncertainty = True
+                    elif artifact is not None:
                         row.artifact_key, row.artifact_sha256 = artifact
                     if next_projections:
                         run_locked = locked_root.get("repository_run")

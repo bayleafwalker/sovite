@@ -15,6 +15,7 @@ from .db import Job, WorkerHeartbeat
 from .lease_service import CLAIM_LOCK, FinishRefused, LeaseService, replay_safe
 from .service import Platform
 from .policy import native_codex_responses_external
+from .native_permit import fenced_harness
 
 log = logging.getLogger("sovite.worker")
 
@@ -87,7 +88,8 @@ class Worker:
                 self.repository_run_executor.check_authorization(job)
             return True
         repository_run = job.resolved.get("repository_run")
-        fixed_native_external = native_codex_responses_external(job.resolved)
+        guarded = fenced_harness(job.resolved.get("harness"))
+        fixed_native_external = native_codex_responses_external(job.resolved) or guarded
         dispatch = NativeDispatchWitness(job.id) if fixed_native_external else None
         def native_dispatch_possible():
             return dispatch is not None and dispatch.dispatched
@@ -106,7 +108,8 @@ class Worker:
             # this invocation; no runner-global state can be reset by a peer.
             token = native_dispatch_scope.set(dispatch)
             try:
-                operation = asyncio.create_task(self.runner.run(job.resolved, job.task, job.id))
+                kwargs = {"fence": captured_fence} if guarded else {}
+                operation = asyncio.create_task(self.runner.run(job.resolved, job.task, job.id, **kwargs))
             finally:
                 native_dispatch_scope.reset(token)
         timeout = min(int(job.resolved["grant"].get("timeout_seconds", self.platform.settings.job_timeout_seconds)), self.platform.settings.job_timeout_seconds)
