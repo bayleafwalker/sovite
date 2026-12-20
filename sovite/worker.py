@@ -566,7 +566,16 @@ class RemoteWorker:
                 self.stop.set()
                 return False
 
-        self.runner.authorization_check = renew_exact_fence
+        def check_authorization():
+            # The poll loop consumes a boolean. Adapters need an exception
+            # before entering a transport, including after a blocking renewal.
+            if (self.stop.is_set() or not renew_exact_fence() or self.stop.is_set()
+                    or time.time() >= min(lease_until, deadline)):
+                self.stop.set()
+                raise RuntimeFailure("authorization_revoked")
+            return True
+
+        self.runner.authorization_check = check_authorization
         public_recipe = job["recipe"]
         runtime_recipe = {
             "generation": job["generation"],
@@ -665,7 +674,15 @@ class RemoteWorker:
             outcome = "retryable_failure" if exc.retryable else "failed"
             complete_or_fail(complete, outcome=outcome, error_code=exc.code)
         finally:
-            self.runner.authorization_check = None
+            # Lookup of an ambiguous renewal may itself fail. Never detach
+            # the adapter or drop its authorization check while it can run.
+            try:
+                if not operation.done():
+                    self.stop.set()
+                    operation.cancel()
+                    await asyncio.gather(operation, return_exceptions=True)
+            finally:
+                self.runner.authorization_check = None
         return True
 
     async def run(self):

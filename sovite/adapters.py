@@ -168,6 +168,13 @@ def codex_subscription_auth(harness: dict, native_home: Path):
             os.close(lock_fd)
 
 
+def require_authorization(check):
+    # Existing raise-on-denial callbacks return None on success. A boolean
+    # callback must never be able to decline and still enter the transport.
+    if check is not None and check() is False:
+        raise RuntimeFailure("authorization_revoked")
+
+
 class AdapterRunner:
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
         self.transport = transport
@@ -186,8 +193,7 @@ class AdapterRunner:
 
     async def request_json(self, method: str, url: str, *, payload=None, headers=None, timeout=60, verify=True,
                            native_dispatch: NativeDispatchWitness | None = None) -> dict:
-        if self.authorization_check is not None:
-            self.authorization_check()
+        require_authorization(self.authorization_check)
         try:
             async with self.client(timeout=timeout, verify=verify) as client:
                 # Mark before entering the transport: from here, admission
@@ -481,8 +487,7 @@ class AdapterRunner:
 
     async def native_process(self, command: list[str], *, cwd: str | Path,
                              env: dict[str, str], prompt: str, capture: bool = True) -> bytes:
-        if self.authorization_check is not None:
-            self.authorization_check()
+        require_authorization(self.authorization_check)
         try:
             process = await asyncio.create_subprocess_exec(
                 *command, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,

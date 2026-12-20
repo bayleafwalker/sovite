@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .adapters import RuntimeFailure
+from .adapters import RuntimeFailure, require_authorization
 from .connector.protocol import BODY_LIMIT
 
 
@@ -298,8 +298,7 @@ class ModelGatewayInference:
                 or payload.get("model") != self.model_id
                 or payload.get("stream") is not False):
             raise RuntimeFailure("unsupported_model_adapter")
-        if authorization_check is not None:
-            authorization_check()
+        require_authorization(authorization_check)
         request_deadline = min(self.deadline, time.time() + self.binding_timeout)
         remaining = request_deadline - time.time()
         if remaining <= 0:
@@ -407,8 +406,7 @@ class ModelGatewayInference:
             raise RuntimeFailure('model_protocol_error') from None
         if not _FENCE.fullmatch(self.fence):
             raise RuntimeFailure('model_gateway_adapter_unavailable')
-        if authorization_check is not None:
-            authorization_check()
+        require_authorization(authorization_check)
         request_deadline = min(self.deadline, time.time() + self.binding_timeout)
         remaining = request_deadline - time.time()
         if remaining <= 0:
@@ -421,8 +419,7 @@ class ModelGatewayInference:
                     async with client.stream('POST', url, content=body, headers=headers) as response:
                         raw = bytearray()
                         async for block in response.aiter_bytes():
-                            if authorization_check is not None:
-                                authorization_check()
+                            require_authorization(authorization_check)
                             if time.time() >= request_deadline:
                                 raise RuntimeFailure('execution_timeout')
                             raw.extend(block)
@@ -437,8 +434,7 @@ class ModelGatewayInference:
                         if response.headers.get('content-type', '').split(';', 1)[0].strip() != 'text/event-stream':
                             raise RuntimeFailure('model_protocol_error')
                 result = _responses_result(bytes(raw), self.model_id,exact_numbers=self._responses_exact_numbers())
-                if authorization_check is not None:
-                    authorization_check()
+                require_authorization(authorization_check)
                 if time.time() >= request_deadline:
                     raise RuntimeFailure('execution_timeout')
                 return result
