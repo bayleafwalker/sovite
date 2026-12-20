@@ -36,6 +36,13 @@ The fixture's revocation result establishes none of these installation
 properties. Keep the existing operational shutdown path until all four
 have independent evidence.
 
+The worker now rejects a failed renewal before transport. The opt-in
+[recipient permit procedure](../operations/native-permits.md) adds owner
+checks through the lifetime of the fixed native harness request. Both
+need qualification against the installed images and network. Legacy
+`/run` still requires the existing operational shutdown procedure. The
+effect gateway and provider egress remain independent prerequisites.
+
 ## Implementation plan
 
 | Stage | Owner | Deliverable and exit evidence | State |

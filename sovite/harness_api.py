@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import secrets
@@ -15,8 +14,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .adapters import AdapterRunner, RuntimeFailure
-from .db import canonical
-from .hosting import compile_bundle, load_envelope
+from .hosting import bounded_json, compile_bundle, load_envelope
+from .native_permit import PROOF_HEADER, RUN_PATH, body_digest
+from .native_permit_client import Attempt, PermitClient, PermitDenied
 from .policy import load_bundle, native_harness_kind, resolve_recipe
 from .runtime_boundary import CONTROL_OR_STORE_ENV
 
@@ -51,12 +51,14 @@ def create_app() -> FastAPI:
         raise ValueError("Native service does not translate HTTP tool bindings into native tools")
     if native_kind == "native-codex" and recipe["model"]["adapter"] != "codex-subscription" and recipe["model"].get("wire_api") != "responses":
         raise ValueError("Native service requires an explicit Responses provider")
+    verifier = PermitClient.configured(recipe["harness"], token)
     state_root = Path(os.environ.get("SOVITE_HARNESS_STATE_PATH", ".state/native-harness"))
     state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     ledger_path = state_root / "tasks.sqlite3"
 
     def connect():
-        conn = sqlite3.connect(ledger_path, timeout=30)
+        # A contended ledger must not stall the in-process expiry watchdog.
+        conn = sqlite3.connect(ledger_path, timeout=0 if verifier else 30)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -65,6 +67,7 @@ def create_app() -> FastAPI:
         conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, result TEXT, code TEXT, created_at REAL NOT NULL)")
         conn.execute("UPDATE tasks SET state='uncertain',code='execution_uncertain' WHERE state='running'")
     runner, semaphore = AdapterRunner(), asyncio.Semaphore(1)
+    runner.close_native_group = verifier is not None
     active_tasks: dict[str, asyncio.Task] = {}
     app = FastAPI(title="Isolated native harness", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -79,7 +82,7 @@ def create_app() -> FastAPI:
             return JSONResponse({"status": "unavailable", "code": "native_runtime_unavailable"}, status_code=503)
         return {"status": "ready", "scope": "Native binary and fixed configuration only; provider compatibility requires a real request"}
 
-    @app.post("/run")
+    @app.post(RUN_PATH if verifier else "/run")
     async def run(request: Request):
         supplied = request.headers.get("authorization", "")
         if not supplied.startswith("Bearer ") or not secrets.compare_digest(supplied[7:].encode(), token.encode()):
@@ -90,7 +93,7 @@ def create_app() -> FastAPI:
             if len(data) > 70000:
                 return JSONResponse({"code": "request_too_large"}, status_code=413)
         try:
-            body = json.loads(data)
+            body = bounded_json(bytes(data), 70000)
         except (ValueError, UnicodeDecodeError):
             return JSONResponse({"code": "invalid_request"}, status_code=400)
         if not isinstance(body, dict) or set(body) != {"task_id", "agent_id", "configuration_revision", "input"} or body.get("agent_id") != agent_id or body.get("configuration_revision") != generation:
@@ -98,31 +101,64 @@ def create_app() -> FastAPI:
         task_id, task_input = body["task_id"], body["input"]
         if not isinstance(task_id, str) or not 1 <= len(task_id) <= 64 or request.headers.get("idempotency-key") != task_id or not isinstance(task_input, dict) or set(task_input) != {"task"} or not isinstance(task_input["task"], str):
             return JSONResponse({"code": "invalid_request"}, status_code=422)
-        body_digest = hashlib.sha256(canonical(body)).hexdigest()
+        attempt = None
+        if verifier:
+            proofs = request.headers.getlist(PROOF_HEADER)
+            try:
+                attempt = Attempt(verifier, body, proofs[0] if len(proofs) == 1 else "")
+                await attempt.refresh()
+            except (PermitDenied, UnicodeError):
+                return JSONResponse({"code": "authorization_revoked"}, status_code=403)
+        # Never persist a reusable proof or share a result with a later fence.
+        binding = {"request": body, "attempt": attempt.proof} if attempt else body
+        try:
+            digest = body_digest(binding)
+        except UnicodeError:
+            return JSONResponse({"code": "invalid_request"}, status_code=422)
         with connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if existing:
-                if existing["digest"] != body_digest:
+                if existing["digest"] != digest:
                     return JSONResponse({"code": "idempotency_conflict"}, status_code=409)
                 if existing["state"] == "completed":
-                    return JSONResponse(json.loads(existing["result"]), headers={"Cache-Control": "no-store"})
+                    response = JSONResponse(json.loads(existing["result"]), headers={"Cache-Control": "no-store"})
+                    if attempt and not attempt.current():
+                        return JSONResponse({"code": "authorization_revoked"}, status_code=403)
+                    return response
                 return JSONResponse({"code": existing["code"] or "execution_in_progress"}, status_code=409)
-            conn.execute("INSERT INTO tasks(id,digest,state,created_at) VALUES(?,?,'running',?)", (task_id, body_digest, time.time()))
+            conn.execute("INSERT INTO tasks(id,digest,state,created_at) VALUES(?,?,'running',?)", (task_id, digest, time.time()))
         try:
             async with semaphore:
                 with connect() as conn:
                     queued = conn.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()
                     if queued["state"] == "cancelled":
                         return JSONResponse({"code": "cancelled"}, status_code=409)
-                operation = asyncio.create_task(runner.run_native(recipe, task_input["task"], task_id, isolated=True))
+                run_task = (attempt.execute(runner, recipe, task_input["task"]) if attempt
+                            else runner.run_native(recipe, task_input["task"], task_id, isolated=True))
+                operation = asyncio.create_task(run_task)
                 active_tasks[task_id] = operation
                 result = await asyncio.wait_for(operation, timeout=int(recipe["grant"].get("timeout_seconds", 300)))
+            response = JSONResponse(result, headers={"Cache-Control": "no-store"})
             with connect() as conn:
                 conn.execute("UPDATE tasks SET state='completed',result=? WHERE id=?", (json.dumps(result), task_id))
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
-        except (RuntimeFailure, asyncio.TimeoutError) as exc:
-            code = exc.code if isinstance(exc, RuntimeFailure) else "execution_timeout"
+            if attempt and not attempt.current():
+                raise PermitDenied()
+            return response
+        except (PermitDenied, asyncio.CancelledError, asyncio.TimeoutError) as exc:
+            if attempt and attempt.started:
+                state, code, status = "uncertain", "execution_uncertain", 502
+            elif isinstance(exc, asyncio.CancelledError):
+                state, code, status = "cancelled", "cancelled", 409
+            elif isinstance(exc, PermitDenied):
+                state, code, status = "failed", "authorization_revoked", 403
+            else:
+                state, code, status = "failed", "execution_timeout", 502
+            with connect() as conn:
+                conn.execute("UPDATE tasks SET state=?,code=?,result=NULL WHERE id=?", (state, code, task_id))
+            return JSONResponse({"code": code}, status_code=status)
+        except RuntimeFailure as exc:
+            code = exc.code
             # An explicit runtime uncertainty is not a known terminal failure.
             # Preserve the existing non-replayable ledger state and code.
             state = "uncertain" if code == "external_execution_uncertain" else "failed"
@@ -131,10 +167,6 @@ def create_app() -> FastAPI:
             with connect() as conn:
                 conn.execute("UPDATE tasks SET state=?,code=? WHERE id=?", (state, code, task_id))
             return JSONResponse({"code": code}, status_code=502)
-        except asyncio.CancelledError:
-            with connect() as conn:
-                conn.execute("UPDATE tasks SET state='cancelled',code='cancelled' WHERE id=?", (task_id,))
-            return JSONResponse({"code": "cancelled"}, status_code=409)
         except Exception:
             with connect() as conn:
                 conn.execute("UPDATE tasks SET state='uncertain',code='execution_uncertain' WHERE id=?", (task_id,))
@@ -161,7 +193,8 @@ def create_app() -> FastAPI:
         task_id = body["task_id"]
         operation = active_tasks.get(task_id)
         if operation:
-            operation.cancel()
+            if not operation.cancelling():
+                operation.cancel()
             return {"status": "cancellation_requested"}
         with connect() as conn:
             existing = conn.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()

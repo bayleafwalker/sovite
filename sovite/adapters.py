@@ -20,6 +20,7 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from .native_event_receipt import CLI_VERSION, NativeEventProtocolError, invalid_constant, parse_receipt, unique_object
+from .native_permit import PROOF_HEADER, attempt_proof, fenced_harness
 from .policy import GO_ENDPOINT, go_endpoint_matches, native_codex_responses_external, native_harness_kind
 
 
@@ -179,6 +180,7 @@ class AdapterRunner:
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
         self.transport = transport
         self.authorization_check = None
+        self.close_native_group = False
         self._gateway_inference = None
 
     def require_model_adapter(self, model: dict) -> None:
@@ -262,6 +264,8 @@ class AdapterRunner:
             if kind in {"native-codex", "native-claude", "native-opencode"}:
                 return await self.run_native(recipe, task, job_id)
             if kind == "agent-http":
+                if fenced_harness(harness):
+                    return await self.agent_http(recipe, task, job_id, fence=fence)
                 return await self.agent_http(recipe, task, job_id)
             if kind != "tool-agent":
                 raise RuntimeFailure("unsupported_harness")
@@ -303,18 +307,28 @@ class AdapterRunner:
                 return {"status": "verified", "digest": actual}
         raise RuntimeFailure("model_identity_missing")
 
-    async def agent_http(self, recipe: dict, task: str, job_id: str) -> dict:
+    async def agent_http(self, recipe: dict, task: str, job_id: str, *, fence: str | None = None) -> dict:
         self.require_model_adapter(recipe.get("model", {}))
         harness = recipe["harness"]
         native_external = native_codex_responses_external(recipe)
-        witness = native_dispatch_scope.get() if native_external else None
-        if native_external and (witness is None or witness.job_id != job_id):
+        guarded = fenced_harness(harness)
+        witness = native_dispatch_scope.get() if native_external or guarded else None
+        if (native_external or guarded) and (witness is None or witness.job_id != job_id):
             witness = NativeDispatchWitness(job_id)
         endpoint = harness.get("endpoint")
         if not endpoint:
             raise RuntimeFailure("agent_endpoint_missing")
+        payload = {"task_id": job_id, "agent_id": recipe["agent"]["id"],
+                   "configuration_revision": recipe["generation"], "input": {"task": task}}
+        headers = {**token_headers(harness), "Idempotency-Key": job_id}
+        if guarded:
+            try:
+                headers[PROOF_HEADER] = attempt_proof(fence, payload)
+            except ValueError:
+                raise RuntimeFailure("authorization_revoked") from None
         try:
-            result = await self.request_json("POST", endpoint, payload={"task_id": job_id, "agent_id": recipe["agent"]["id"], "configuration_revision": recipe["generation"], "input": {"task": task}}, headers={**token_headers(harness), "Idempotency-Key": job_id}, timeout=int(recipe["grant"].get("timeout_seconds", 300)),
+            result = await self.request_json("POST", endpoint, payload=payload, headers=headers,
+                timeout=int(recipe["grant"].get("timeout_seconds", 300)),
                 native_dispatch=witness)
             if native_external:
                 # Preserve the exact fixed Responses harness result contract;
@@ -336,7 +350,7 @@ class AdapterRunner:
         except asyncio.CancelledError:
             cancel_endpoint = harness.get("cancel_endpoint")
             dispatched = witness is not None and witness.dispatched
-            if cancel_endpoint and (not native_external or dispatched):
+            if cancel_endpoint and (witness is None or dispatched):
                 # This is best-effort remote cancellation. Release authorization is
                 # checked locally even when a disconnected runtime cannot be stopped.
                 try:
@@ -534,6 +548,11 @@ class AdapterRunner:
             await process.wait()
             if process.returncode:
                 raise RuntimeFailure("native_runtime_failed")
+            if self.close_native_group:
+                # The leader can exit successfully after launching a child
+                # with detached stdio. No member may outlive this invocation.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
             return output
         except BaseException:
             for stream in streams:

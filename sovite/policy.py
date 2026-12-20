@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import yaml
 from jsonschema import Draft202012Validator
+from .native_permit import PERMIT_TOKEN, RUN_PATH, fenced_harness
 
 from .flow import (FlowError, check_destination, check_role_input, resolve_input_class,
                    validate_output_contracts)
@@ -295,6 +296,10 @@ def validate_bundle(bundle: dict) -> dict:
         err = errors[0]
         path = ".".join(map(str, err.absolute_path)) or "bundle"
         _fail(f"{path}: {err.message}")
+    for item in (*bundle["models"], *bundle["harnesses"], *bundle["tools"]):
+        auth = item.get("authentication", {})
+        if PERMIT_TOKEN in (item.get("api_key_env"), auth.get("credential_env"), auth.get("credential_file_env")):
+            _fail("The native permit credential is reserved for owner checks")
     for key in [*DEFINITIONS, *(["connector_roles"] if v2 else [])]:
         ids = [item["id"] for item in bundle[key]]
         if len(ids) != len(set(ids)):
@@ -447,6 +452,9 @@ def validate_bundle(bundle: dict) -> dict:
             if not harness.get("endpoint"):
                 _fail(f"{harness['id']}: agent-http requires an endpoint")
             _endpoint(harness["endpoint"], harness["id"], local=True)
+            if urlsplit(harness["endpoint"]).path == RUN_PATH and (
+                    not fenced_harness(harness) or not native_harness_kind(harness)):
+                _fail("The fenced route requires a fixed native harness and its dedicated credential")
             if harness.get("cancel_endpoint"):
                 _endpoint(harness["cancel_endpoint"], harness["id"], local=True)
         if bundle["mode"] == "enforced" and (harness["kind"] == "demo" or not harness.get("digest")):
