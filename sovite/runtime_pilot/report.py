@@ -10,10 +10,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
 
-from .contract import BACKENDS, DEFAULTS, Plan, unique_object
+from .contract import BACKENDS, DEFAULTS, POPULATION, Plan, unique_object
 
-CASES = tuple(DEFAULTS)
-RESUMED = {"density", "overnight", "worker-loss"}
+CASES = tuple(case for case in DEFAULTS if case != "density-20")
+RESUMED = {*POPULATION, "overnight", "worker-loss"}
 HEX_ID = re.compile("[0-9a-f]{32}")
 EVENT_FIELDS = {"schema", "trial", "backend", "case", "phase", "at", "session", "identity"}
 PHASES = {
@@ -84,7 +84,7 @@ def check_result(row, sessions):
         case == "worker-loss" and status == "inconclusive" and reason == "external_witness_required"
     )
     samples = row["samples"]
-    count = 20 if case == "density" else 1
+    count = POPULATION.get(case, 1)
     require(type(samples) is list and len(samples) <= count, "invalid sample count")
     if success:
         require(row["cleanup"] == "confirmed" and len(samples) == count, "incomplete result")
@@ -199,7 +199,7 @@ def metrics(row, observation):
 
 
 def paired_stats(pairs, observations):
-    # Median within a trial first. A 20-session trial still accounts for one vote.
+    # A multi-session trial still accounts for one vote.
     measures = defaultdict(list)
     for left, right in pairs:
         a, b = [metrics(r, observations.get(r["trial"], {})) for r in (left, right)]
@@ -254,6 +254,7 @@ def compare(paths, selected=CASES, observations=None):
             report["execution_coverage_complete"] = False
         report["cases"][case] = {
             "counts": counts,
+            "sessions_per_trial": POPULATION.get(case, 1),
             "idle_seconds": next((r["idle_seconds"] for g in groups for r in g), None),
             "unpaired": abs(len(groups[0]) - len(groups[1])),
             "excluded_pairs": len(matched) - len(good),
@@ -265,7 +266,7 @@ def compare(paths, selected=CASES, observations=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--case", action="append", choices=CASES, help="restrict to this case (repeatable)")
+    parser.add_argument("--case", action="append", choices=DEFAULTS, help="restrict to this case (repeatable)")
     parser.add_argument("--observations", type=Path)
     parser.add_argument("streams", nargs="+", type=Path)
     args = parser.parse_args(argv)

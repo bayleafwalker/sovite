@@ -82,7 +82,7 @@ python -m sovite.runtime_pilot.report --observations observations.jsonl \
   trials/*.jsonl > report.json
 ```
 
-Default scope covers all six cases. Repeat `--case` to narrow the expected scope and supply only those streams. Within a case the report pairs trials by start order within each backend. Include failed trials. An open event stream suppresses all pairs for that case to avoid shifting the remaining matches. The report cannot infer entirely missing rounds. Check the trial IDs against the planned pairs before interpreting medians.
+Default scope covers six cases including five dormant sessions for `density`. Run the optional twenty-session stress cohort separately with `--case density-20`. Repeat `--case` to narrow the expected scope and supply only those streams. Within a case the report pairs trials by start order within each backend. Include failed trials. An open event stream suppresses all pairs for that case to avoid shifting the remaining matches. The report cannot infer entirely missing rounds. Check the trial IDs against the planned pairs before interpreting medians.
 
 Each trial contributes its own median latency and, where applicable, the proportion of sessions retaining memory and scratch. Within eligible pairs the signed difference is Substrate minus SIG. The median of differences can differ from the difference of medians. A missing resource measurement on either side removes only that pair for that metric. A null median with zero pairs means no comparison.
 

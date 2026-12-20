@@ -100,7 +100,8 @@ kubeconfig overrides, impersonation flag or public endpoint.
 3. Run `overnight` first with a short matching hold, then without an override
    for eight hours. Keep those cohorts separate. Run `density` with
    `--idle-seconds 300` or longer for real sampling. A default 15-second
-   density hold is intended for a quick functional check.
+   density hold is intended for a quick functional check. Use five sessions
+   for `density` and explicitly select `density-20` only for separate stress trials.
 4. Run `worker-loss` last. The default 120 seconds is an operator window,
    not a fault injector. Follow the [independent observation procedure](runtime-pilot-observation.md).
    Never stop a node or delete a worker from the runner.

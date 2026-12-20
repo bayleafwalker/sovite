@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Callable
 
-from .contract import Backend, Inhibited, Permit, Plan, unique_object
+from .contract import POPULATION, Backend, Inhibited, Permit, Plan, unique_object
 
 
 def utc():
@@ -152,9 +152,9 @@ class Trial:
 
     def exercise(self):
         case = self.plan.case
-        for _ in range(20 if case == "density" else 1):
+        for _ in range(POPULATION.get(case, 1)):
             item = self.start()
-            if case in {"density", "overnight", "revocation"}:
+            if case in POPULATION or case in {"overnight", "revocation"}:
                 self.enter_idle(item)
         if case == "worker-loss":
             self.event("awaiting_disruption", item)
@@ -165,7 +165,7 @@ class Trial:
             if case == "revocation":
                 self.revocation(item)
             else:
-                if case in {"density", "overnight", "worker-loss"}:
+                if case in POPULATION or case in {"overnight", "worker-loss"}:
                     self.recover(item)
                 if case == "service":
                     for count in range(2, 6):

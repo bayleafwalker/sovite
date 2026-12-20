@@ -12,9 +12,11 @@ from typing import Protocol
 from sovite.runtime_boundary import CONTROL_OR_STORE_ENV
 
 PERMIT = Path("/var/run/pilot/permit.json")
-DEFAULTS = {"repository": 0, "overnight": 28800, "density": 15, "revocation": 1,
+DEFAULTS = {"repository": 0, "overnight": 28800, "density": 15, "density-20": 15,
+        "revocation": 1,
             "worker-loss": 120, "service": 0}
 BACKENDS = ("sig", "substrate")
+POPULATION = {"density": 5, "density-20": 20}
 HOST = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
 ATOM = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
 IMAGE = re.compile(rf"(?:{HOST}\.)+{HOST}(?::([1-9][0-9]{{0,4}}))?(?:/{ATOM})+@sha256:[0-9a-f]{{64}}")

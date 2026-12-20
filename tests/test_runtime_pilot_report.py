@@ -36,7 +36,7 @@ class ReportTests(unittest.TestCase):
             samples=[dict(session=self.unique(), start_ms=start_ms, resume_ms=100 if resume else None,
                           memory="cold" if resume else "unobserved",
                           scratch="lost" if resume else "unobserved", outcome="ok")
-                     for _ in range(20 if case == "density" else 1)])
+                     for _ in range({"density": 5, "density-20": 20}.get(case, 1))])
 
     @staticmethod
     def event(row, phase="started", at=1):

@@ -8,7 +8,7 @@ still be used, and how much capacity the installation held overnight.
 A fast answer from the previous user's process would score very well on
 latency. It should disqualify the installation.
 
-Use a dedicated sandbox pod as the baseline. Compare it with a suspended
+Use a dedicated sandbox pod as the primary candidate. Park shared workers outside operational routing. Compare it with a suspended
 actor on a shared worker. Keep the existing execution path as the operational
 default. No selection, grant or installation is made by this decision.
 
@@ -132,9 +132,13 @@ Do not assume orphaned Substrate actors expire with the Job.
 | repository | Parse three frozen Python sources with AST, no code execution | Five exact direct dependency edges | Wrong graph, extra keys, wrong nonce |
 | service | Send five sequential counter requests | Same process, counts one through five | Restart or repeated result |
 | overnight | Suspend for eight hours, then read and increment | Cold or warm, scratch retained or lost, latency to read | Missing suspension proof or inconsistent counter |
-| density | Create and suspend twenty sessions sequentially. Hold all, then resume and close one at a time | Baseline and idle RSS, storage delta, recovery distribution | Counting a lone idle request as twenty simultaneous active users |
+| density | Create and suspend five sessions sequentially. Hold all, then resume and close one at a time | Baseline and idle RSS, storage delta, recovery distribution | Confusing dormant sessions with simultaneous active users |
 | revocation | Withdraw one controller-side session grant after suspension | Both attempted resume and release denied. A stale-authorization regression double must fail | Guest re-entry, release or silently missing refusal |
 | worker-loss | Independently disrupt an active disposable backing pod | Recovery on the same logical resource or explicit failure | No witnessed original and replacement UIDs, or missing disruption window |
+
+The optional `density-20` stress profile retains the original twenty-session
+exercise as a separate cohort. It is excluded from the default report.
+It cannot justify a shared worker for a five-session population.
 
 The repository case is a small control. It does not measure large repository
 indexing. The service case exercises state across requests, without proving

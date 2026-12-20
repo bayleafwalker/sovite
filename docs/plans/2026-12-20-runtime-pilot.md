@@ -9,6 +9,33 @@ from keeping process memory to justify a second scheduler, snapshot store
 and privileged worker pool? We currently have implementation and local
 test coverage. There is no measured winner.
 
+## First gate before real work
+
+Keep the native pod as the candidate and park Substrate behind the same
+driver boundary. Only the credential-free fixture may proceed independently
+of this gate. There is no reason to put private work through either runtime
+to discover whether an HTTP call still leaves a worker after authority ends.
+
+- First verify rejection at the final adapter call, including after a
+  blocking renewal. A polling loop alone leaves a dispatch interval.
+  Uncertain renewal must preserve the operation key and drain local work.
+- Independently verify the recipient at semaphore acquisition, through a
+  partition and at result disclosure. Require expiring, attempt-bound
+  authority with local enforcement at the harness. A disconnect cannot
+  revoke an already accepted remote action by itself. Test a late request
+  arriving after cancellation and replay against a completed ledger row.
+- Verify old effects cannot reach the resource owner. The owner's gateway
+  polls outbound, checks each exact request including current target
+  preconditions and releases only authorized results. Neither a shared
+  network nor an old execution grant gives an actor a direct path.
+- Keep ordinary native inference behind an existing egress gateway where
+  feasible. Verify that only approved requests receive provider headers.
+  Credentials excluded from a process can still authorize a disclosure.
+
+The fixture's revocation result establishes none of these installation
+properties. Keep the existing operational shutdown path until all four
+have independent evidence.
+
 ## Implementation plan
 
 | Stage | Owner | Deliverable and exit evidence | State |
@@ -61,8 +88,8 @@ the operator before the measurement campaign.
    a missing attempt. Never silently shift the remaining pairs.
 2. Capture end-to-end delay, memory and scratch retention, absolute idle
    footprint, incremental RSS, requests held, local disk, snapshot bytes
-   and operator intervention. Inspect results at one and twenty dormant
-   sessions. Record time to a correct answer after a cold fallback.
+   and operator intervention. Inspect results at one and five dormant
+   sessions. Separate the twenty-session stress cohort. Record time to a correct answer after a cold fallback.
 3. Require an outside record for pod loss. Repeat with a second eligible
    worker before drawing a node failover conclusion. A crash requiring an
    explicit revert is a recovery cost. Preserve it as a failure.
@@ -86,6 +113,24 @@ question by itself. Before adoption run an identical representative workload
 with a portable intermediate artifact. Include a cold Substrate run using
 that same artifact. Change the source between turns to catch stale answers.
 Preserve the cheaper implementation if the outcome is otherwise equivalent.
+
+## Conditions for reconsidering shared workers
+
+Require measured idle pressure at ordinary session counts. Compare
+five pods that retain live state, five stopped pods with a saved worktree
+and transcript on scoped persistent storage, and a complete worker budget
+including its control plane. If the saved artifact suffices, prefer it.
+A PVC can preserve the files while the process restarts. The scratch-only
+baseline in this pilot intentionally makes loss of RAM observable.
+
+Require evidence of acceptable worker privileges and per-actor S3 transfer
+scope before operational adoption. An atespace role does not narrow a
+storage plugin credential. Verify revocation across restore. Test a pair
+of workers on the same compatible CPU platform, observing distinct node
+and worker identities before and after a confirmed memory checkpoint.
+A replaced pod on one worker proves no cross-node migration. Include
+runtime upgrades where a filesystem-only fallback is the expected result.
+Maintain a portable record of work and evidence independent of snapshots.
 
 ## Roadmap after the pilot
 

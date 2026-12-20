@@ -71,12 +71,12 @@ class TrialTests(unittest.TestCase):
         return Trial(plan, Permit(plan, self.file), factory, self.events.append, sleep=sleep)
 
     def test_paired_matrix_with_loss_window_unwitnessed(self):
-        for case in DEFAULTS:
+        for case in report.CASES:
             for backend in ("sig", "substrate"):
                 result = self.make(case, backend).run()
                 self.assertEqual(result["status"], "inconclusive" if case == "worker-loss" else "completed")
                 self.assertEqual(result["cleanup"], "confirmed")
-                self.assertEqual(len(result["samples"]), 20 if case == "density" else 1)
+                self.assertEqual(len(result["samples"]), {"density": 5, "density-20": 20}.get(case, 1))
         self.assertTrue(all(b.operations.count("close") == 1 for b in self.instances))
         path = self.root / "receipt.jsonl"
         path.write_text("".join(json.dumps(obj) + "\n" for obj in self.events))
@@ -86,6 +86,17 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(data["cases"]["density"]["medians"]["memory_same_fraction"]["substrate_minus_sig"], 1)
         self.assertNotIn("nonce", path.read_text())
         self.assertNotIn("boot", path.read_text())
+
+    def test_stress_cohort_must_be_requested_separately(self):
+        for backend in ("sig", "substrate"):
+            self.assertEqual(len(self.make("density-20", backend).run()["samples"]), 20)
+        path = self.root / "stress.jsonl"
+        path.write_text("".join(json.dumps(obj) + "\n" for obj in self.events))
+        with self.assertRaises(ValueError):
+            report.compare([path])
+        data = report.compare([path], selected=["density-20"])
+        self.assertEqual(data["cases"]["density-20"]["sessions_per_trial"], 20)
+        self.assertTrue(data["execution_coverage_complete"])
 
     def test_live_loopback_guest(self):
         with guest.HTTPServer(("127.0.0.1", 0), guest.Handler) as server:
