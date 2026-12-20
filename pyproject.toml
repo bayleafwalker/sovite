@@ -31,6 +31,7 @@ test = [
 ]
 
 [project.scripts]
+sovite-runtime-pilot = "sovite.runtime_pilot.__main__:main"
 sovite = "sovite.cli:main"
 sovite-resource-gateway = "sovite.resource_gateway_cli:main"
 sovite-resource-gateway-v2 = "sovite.resource_gateway_v2_cli:main"
