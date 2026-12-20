@@ -198,9 +198,23 @@ class TrialTests(unittest.TestCase):
                        {"idle_seconds": 43201}, {"runner_image": GUEST}):
             with self.assertRaises(ValueError):
                 replace(trial.plan, **kwargs)
-        with patch.dict(os.environ, {"SOVITE_OPERATOR_TOKEN": "unexpected"}):
-            with self.assertRaises(Inhibited):
+        for key in ("SOVITE_OPERATOR_TOKEN", "SOVITE_NATIVE_PERMIT_TOKEN", "SOVITE_HARNESS_TOKEN",
+                    "SOVITE_EXECUTION_TOKEN", "SOVITE_COLLECTION_CREDENTIALS"):
+            with patch.dict(os.environ, {key: "unexpected"}), self.assertRaises(Inhibited):
                 installed_backend(trial.plan)
+
+    def test_round_assignment_matches_reviewed_job(self):
+        jobs = {"sig": self.job, "substrate": "1265204c-a34b-4533-9c89-2488b2d8e738"}
+        for backend, self.job in jobs.items():
+            with patch.dict(os.environ, {"PILOT_JOB_UID": self.job}):
+                self.make("repository", backend).run()
+        path = self.root / "receipt.jsonl"
+        path.write_text("".join(json.dumps(obj) + "\n" for obj in self.events))
+        plan = self.root / "rounds.json"
+        plan.write_text(json.dumps({"schema": "sovite.pilot-rounds/v1", "rounds": [{"repository": jobs}]}))
+        data = report.compare([path], ["repository"], rounds=plan)
+        self.assertTrue(data["execution_coverage_complete"])
+        self.assertEqual(data["cases"]["repository"]["rounds"][0]["status"], "usable")
 
     def test_stale_or_rebound_permit(self):
         trial = self.make()

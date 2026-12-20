@@ -155,3 +155,66 @@ class ReportTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ex:
             main([str(self.stream)])
         self.assertEqual(ex.exception.code, 2)
+
+    def planned(self, *pairs):
+        plan = self.stream.with_name("rounds.json")
+        plan.write_text(json.dumps({"schema": "sovite.pilot-rounds/v1",
+                                    "rounds": [{"repository": dict(zip(BACKENDS, pair))} for pair in pairs]}))
+        return plan
+
+    def started(self, row, uid):
+        return dict(schema="sovite.pilot-event/v1", backend=row["backend"], case=row["case"],
+                    trial=row["trial"], phase="started", at=row["started_at"], identity="job/" + uid, session=None)
+
+    def test_zero_log_job_never_shifts_later_rounds(self):
+        a, b, c, d = [f"00000000-0000-0000-0000-{x:012d}" for x in range(1, 5)]
+        left, right, lone = self.trial("sig", start_ms=12), self.trial("substrate", start_ms=15), self.trial("substrate", start_ms=500)
+        self.save(self.started(lone, b), lone, self.started(left, c), left, self.started(right, d), right)
+        plan = self.planned((a, b), (c, d), (None, None))
+        result = compare([self.stream], ["repository"], rounds=plan)
+        self.assertFalse(result["execution_coverage_complete"])
+        case = result["cases"]["repository"]
+        self.assertEqual([r["status"] for r in case["rounds"]], ["missing", "usable", "missing"])
+        self.assertEqual(case["medians"]["start_ms"]["substrate_minus_sig"], 3)
+        self.assertEqual((case["usable_pairs"], case["unpaired"]), (1, 2))
+        self.assertEqual(case["counts"]["sig"]["missing"], 2)
+        self.assertIsNone(case["rounds"][0]["trials"]["sig"])
+        self.assertEqual(case["rounds"][1]["trials"]["sig"], left["trial"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--case", "repository", "--rounds", str(plan), str(self.stream)]), 1)
+        self.save()
+        self.assertEqual(compare([self.stream], ["repository"], rounds=plan)["cases"]["repository"]["unpaired"], 3)
+
+    def test_unfinished_round_is_local_and_no_job_can_be_reassigned(self):
+        a, b, c, d = [f"00000000-0000-0000-0000-{x:012d}" for x in range(1, 5)]
+        left, right, cut = self.trial("sig"), self.trial("substrate"), self.trial("sig")
+        self.save(self.started(cut, a), self.started(left, c), left, self.started(right, d), right)
+        plan = self.planned((a, b), (c, d))
+        case = compare([self.stream], ["repository"], rounds=plan)["cases"]["repository"]
+        self.assertEqual((case["usable_pairs"], case["unpaired"]), (1, 1))
+        for pairs in ([(a, b), (b, d)], [(a, b), (d, c)], [(None, b), (c, d)], [(a, b), ("bad", d)]):
+            with self.assertRaises(ValueError):
+                compare([self.stream], ["repository"], rounds=self.planned(*pairs))
+        for records in ((left,), (self.started(left, a), self.started(cut, a)),
+                        (self.started(left, a), self.started(left, c)), (self.event(left), left)):
+            self.save(*records)
+            with self.assertRaises(ValueError):
+                compare([self.stream], ["repository"], rounds=self.planned((a, b), (c, d)))
+
+    def test_round_sheet_rejects_mixed_scope_and_preserves_a_failed_pair(self):
+        a, b = [f"00000000-0000-0000-0000-{x:012d}" for x in range(1, 3)]
+        left = dict(self.trial("sig"), samples=[], status="failed", cleanup="unknown", reason="lost")
+        right = self.trial("substrate")
+        self.save(self.started(left, a), left, self.started(right, b), right)
+        plan = self.planned((a, b))
+        case = compare([self.stream], ["repository"], rounds=plan)["cases"]["repository"]
+        self.assertEqual((case["excluded_pairs"], case["usable_pairs"], case["unpaired"]), (1, 0, 0))
+        self.assertEqual(case["rounds"][0]["status"], "excluded")
+        with self.assertRaises(ValueError):
+            compare([self.stream], rounds=plan)
+        raw = plan.read_text()
+        for bad in (raw.replace('"rounds":', '"rounds": [], "rounds":'), raw.replace('v1', 'v2'),
+                    raw.replace('"sig"', '"wrong"'), " " * (1024 * 1024 + 1)):
+            plan.write_text(bad)
+            with self.assertRaises(ValueError):
+                compare([self.stream], ["repository"], rounds=plan)

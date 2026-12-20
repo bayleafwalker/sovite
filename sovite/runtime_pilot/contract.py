@@ -80,6 +80,12 @@ class Permit:
         self._job = os.environ.get("PILOT_JOB_UID", "")
         self._expires = None
 
+    @property
+    def job_uid(self) -> str:
+        if not JOB_UID.fullmatch(self._job):
+            raise Inhibited
+        return self._job
+
     def revoke(self, session: str):
         self._revoked.add(session)
 
@@ -108,7 +114,9 @@ class Permit:
 def installed_backend(plan: Plan):
     # Reuse the production execution boundary. A guest or pilot must not inherit
     # authority to the control database, private artifact store or caller credentials.
-    if any(key in os.environ for key in CONTROL_OR_STORE_ENV):
+    if any(key in os.environ for key in (*CONTROL_OR_STORE_ENV, "SOVITE_NATIVE_PERMIT_TOKEN",
+                                        "SOVITE_HARNESS_TOKEN", "SOVITE_EXECUTION_TOKEN",
+                                        "SOVITE_COLLECTION_CREDENTIALS")):
         raise Inhibited
     if plan.backend == "sig":
         from .sig import SigBackend

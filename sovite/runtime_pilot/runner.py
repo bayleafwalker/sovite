@@ -42,6 +42,10 @@ class Trial:
 
     def event(self, phase: str, item: Session | None = None):
         identity = item.driver.identity if item else None
+        if phase == "started":
+            # Correlate with the suspended Job reviewed before dispatch.
+            # Keep the random attempt ID to detect duplicate starts.
+            identity = "job/" + self.permit.job_uid
         if item and getattr(item.driver, "owner_uid", None):
             identity += "@" + item.driver.owner_uid
         self.emit(dict(schema="sovite.pilot-event/v1", trial=self.trial, at=utc(),
