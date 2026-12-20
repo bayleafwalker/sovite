@@ -64,6 +64,47 @@ Only an operator may arrange a disruption on a disposable worker. Ensure the obs
 
 The witness time must lie strictly inside the runner's `awaiting_disruption` to `resuming` interval. Synchronize clocks. The replacement can become ready later. Preserve observed failure and missing reassignment as failures or inconclusive outcomes. The report retains the original runner status even when a witness is present. For revocation, keep both the revoked and denied events for the same session. A contradictory resume or release invalidates the result.
 
+## Preserve the planned pairs
+
+For a decision campaign, prepare a round sheet **before** running the
+first Job. Make one array element per planned round. Each element must
+contain every selected case, with a slot for each backend. Start with
+null slots. As each suspended Job is reviewed, enter its Kubernetes UID
+from the issued permit before launch. Archive each revision with the
+review and the logs. A missing log leaves the recorded UID in place. If
+the Job was never created, retain the null. Add a new round for a retry.
+
+Here is a two-round example for `--case density` with invented IDs. In
+the first round no Substrate Job was created. Its absent measurement
+cannot be replaced by the second round's trial.
+
+```json
+{
+  "schema": "sovite.pilot-rounds/v1",
+  "rounds": [
+    {"density": {"sig": "00000000-0000-4000-8000-000000000001", "substrate": null}},
+    {"density": {"sig": "00000000-0000-4000-8000-000000000002", "substrate": "00000000-0000-4000-8000-000000000003"}}
+  ]
+}
+```
+
+```sh
+python -m sovite.runtime_pilot.report --case density --rounds rounds.json \
+  --observations density-observations.jsonl trials/*.jsonl > report.json
+```
+
+In this mode the first event for each trial must be `started` with
+`identity` equal to `job/<uid>`. Duplicate starts, unplanned Jobs,
+reused UIDs and reassigned case or backend fail validation. A missing or
+unfinished round counts as unpaired and forces exit 1. Complete pairs
+from other rounds still contribute to the medians. A failed or unwitnessed
+pair is excluded. Empty logs are valid missing evidence in this mode.
+Each case records the UID and trial assignment for every round. Compare
+`rounds_sha256` to the final archived sheet. A sheet and runner log are
+correlation evidence supplied by the operator. They cannot establish
+authenticity or detect rounds removed from both inputs. Verify the review
+history, actual pod owner and image identities independently.
+
 ## Join the streams
 
 Make one optional `sovite.pilot-observation/v1` JSON line per trial. Include the SHA-256 of the separately retained raw observation bundle. Use a pair of integer byte counts for each resource measured. Use the three disruption fields together, only for worker loss. The following lines illustrate the format with invented values.
@@ -82,7 +123,7 @@ python -m sovite.runtime_pilot.report --observations observations.jsonl \
   trials/*.jsonl > report.json
 ```
 
-Default scope covers six cases including five dormant sessions for `density`. Run the optional twenty-session stress cohort separately with `--case density-20`. Repeat `--case` to narrow the expected scope and supply only those streams. Within a case the report pairs trials by start order within each backend. Include failed trials. An open event stream suppresses all pairs for that case to avoid shifting the remaining matches. The report cannot infer entirely missing rounds. Check the trial IDs against the planned pairs before interpreting medians.
+Default scope covers six cases including five dormant sessions for `density`. Run the optional twenty-session stress cohort separately with `--case density-20`. Repeat `--case` to narrow the expected scope and supply only those streams. Include failed trials. Without a round sheet, the legacy diagnostic mode pairs trials by start order within each backend. An open event stream suppresses all pairs for that case. Entirely missing logs can shift subsequent pairs in this mode. Use the reviewed round sheet for repeated comparisons.
 
 Each trial contributes its own median latency and, where applicable, the proportion of sessions retaining memory and scratch. Within eligible pairs the signed difference is Substrate minus SIG. The median of differences can differ from the difference of medians. A missing resource measurement on either side removes only that pair for that metric. A null median with zero pairs means no comparison.
 

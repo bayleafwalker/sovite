@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from collections import Counter, defaultdict
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
 
-from .contract import BACKENDS, DEFAULTS, POPULATION, Plan, unique_object
+from .contract import BACKENDS, DEFAULTS, JOB_UID, POPULATION, Plan, unique_object
 
 CASES = tuple(case for case in DEFAULTS if case != "density-20")
 RESUMED = {*POPULATION, "overnight", "worker-loss"}
@@ -108,15 +109,52 @@ def check_result(row, sessions):
                         == "unobserved", "unexpected resume observation")
 
 
-def read_trials(paths, selected):
+def read_rounds(path, selected):
+    """A missing Job or log still occupies its assigned round."""
+    with path.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    require(len(raw) <= 1024 * 1024, "round sheet too large")
+    try:
+        data = json.loads(raw.decode(), object_pairs_hook=unique_object, parse_constant=invalid_number)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid round sheet") from None
+    require(type(data) is dict and set(data) == {"schema", "rounds"}
+            and data["schema"] == "sovite.pilot-rounds/v1"
+            and type(data["rounds"]) is list and data["rounds"], "invalid round sheet")
+    slots = {}
+    for row in data["rounds"]:
+        require(type(row) is dict and set(row) == set(selected), "round scope mismatch")
+        for case, jobs in row.items():
+            require(type(jobs) is dict and set(jobs) == set(BACKENDS), "missing backend slot")
+            for backend, uid in jobs.items():
+                if uid is not None:
+                    require(type(uid) is str and JOB_UID.fullmatch(uid) and uid not in slots,
+                            "invalid or repeated Job UID")
+                    slots[uid] = (case, backend)
+    return data["rounds"], slots, hashlib.sha256(raw).hexdigest()
+
+
+def read_trials(paths, selected, slots=None):
     results, active, windows = {}, {}, {}
+    starts = {}
     sessions, images, idle = set(), set(), {}
     denied = defaultdict(list)
-    for row in records(paths):
+    for row in records(paths, allow_empty=slots is not None):
         trial = row["trial"]
         case, backend = row.get("case"), row.get("backend")
         require(case in selected and backend in BACKENDS, "unexpected case or backend")
         require(trial not in results, "duplicate final receipt or late event")
+        if slots is not None:
+            if row.get("schema") == "sovite.pilot-event/v1" and row.get("phase") == "started":
+                identity = row.get("identity")
+                require(trial not in active and row.get("session") is None
+                        and type(identity) is str and identity.startswith("job/"), "invalid Job start")
+                uid = identity[4:]
+                require(slots.get(uid) == (case, backend) and uid not in starts,
+                        "unplanned, reassigned or repeated Job")
+                starts[uid] = trial
+            else:
+                require(trial in active, "missing Job start")
         require(active.setdefault(trial, (case, backend)) == (case, backend), "trial changed identity")
         if row.get("schema") == "sovite.pilot-event/v1":
             require(row.keys() == EVENT_FIELDS and row["phase"] in PHASES, "unexpected event")
@@ -140,8 +178,8 @@ def read_trials(paths, selected):
         require(idle.setdefault(case, row["idle_seconds"]) == row["idle_seconds"], "mixed case duration")
         results[trial] = row
         del active[trial]
-    require(results or active, "no evidence")
-    return results, active, windows
+    require(results or active or slots is not None, "no evidence")
+    return results, active, windows, starts
 
 
 def read_observations(path, results, windows):
@@ -218,8 +256,9 @@ def paired_stats(pairs, observations):
     }
 
 
-def compare(paths, selected=CASES, observations=None):
-    rows, unfinished, windows = read_trials(paths, selected)
+def compare(paths, selected=CASES, observations=None, *, rounds=None):
+    sheet, slots, digest = read_rounds(rounds, selected) if rounds else (None, None, None)
+    rows, unfinished, windows, starts = read_trials(paths, selected, slots)
     evidence = read_observations(observations, rows, windows)
     first = next(iter(rows.values()), {})
     report = {
@@ -232,6 +271,8 @@ def compare(paths, selected=CASES, observations=None):
         "execution_coverage_complete": not unfinished,
         "cases": {},
     }
+    if sheet:
+        report["rounds_sha256"] = digest
     for case in selected:
         groups, counts = [], {}
         for backend in BACKENDS:
@@ -245,22 +286,47 @@ def compare(paths, selected=CASES, observations=None):
                 "operator_witnesses": sum("worker_loss_at" in evidence.get(r["trial"], {}) for r in group),
                 "unfinished": sum(v == (case, backend) for v in unfinished.values()),
             }
-        matched = list(zip(*groups))
-        good = [pair for pair in matched if all(usable(r, evidence) for r in pair)]
-        # A missing final receipt could shift every later chronological pairing.
-        if any(c == case for c, _ in unfinished.values()):
+        assignments = []
+        if sheet:
             good = []
-        if not good or any(len(group) != len(good) for group in groups):
+            for backend in BACKENDS:
+                counts[backend]["missing"] = sum(row[case][backend] not in starts for row in sheet)
+            for number, row in enumerate(sheet, 1):
+                trials = {b: starts.get(row[case][b]) for b in BACKENDS}
+                if None in trials.values():
+                    status = "missing"
+                elif any(t in unfinished for t in trials.values()):
+                    status = "unfinished"
+                else:
+                    pair = tuple(rows[t] for t in trials.values())
+                    status = "excluded"
+                    if all(usable(r, evidence) for r in pair):
+                        good.append(pair)
+                        status = "usable"
+                assignments.append({"round": number, "jobs": row[case], "trials": trials, "status": status})
+            excluded = sum(a["status"] == "excluded" for a in assignments)
+            unpaired = len(sheet) - len(good) - excluded
+        else:
+            matched = list(zip(*groups))
+            good = [pair for pair in matched if all(usable(r, evidence) for r in pair)]
+            # A missing final receipt could shift every later chronological pairing.
+            if any(c == case for c, _ in unfinished.values()):
+                good = []
+            unpaired = abs(len(groups[0]) - len(groups[1]))
+            excluded = len(matched) - len(good)
+        if not good or unpaired or excluded:
             report["execution_coverage_complete"] = False
         report["cases"][case] = {
             "counts": counts,
             "sessions_per_trial": POPULATION.get(case, 1),
             "idle_seconds": next((r["idle_seconds"] for g in groups for r in g), None),
-            "unpaired": abs(len(groups[0]) - len(groups[1])),
-            "excluded_pairs": len(matched) - len(good),
+            "unpaired": unpaired,
+            "excluded_pairs": excluded,
             "usable_pairs": len(good),
             "medians": paired_stats(good, evidence),
         }
+        if assignments:
+            report["cases"][case]["rounds"] = assignments
     return report
 
 
@@ -268,10 +334,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--case", action="append", choices=DEFAULTS, help="restrict to this case (repeatable)")
     parser.add_argument("--observations", type=Path)
+    parser.add_argument("--rounds", type=Path, help="pair by planned Job UIDs, including missing attempts")
     parser.add_argument("streams", nargs="+", type=Path)
     args = parser.parse_args(argv)
     try:
-        result = compare(args.streams, args.case or CASES, args.observations)
+        result = compare(args.streams, args.case or CASES, args.observations, rounds=args.rounds)
     except (ValueError, OSError, TypeError, KeyError) as error:
         parser.error(str(error) if isinstance(error, (ValueError, OSError)) else "invalid evidence shape")
     print(json.dumps(result, indent=2, sort_keys=True))
