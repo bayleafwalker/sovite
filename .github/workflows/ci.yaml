@@ -181,7 +181,7 @@ jobs:
           python -m pytest
           tests/test_execution_leases.py tests/test_execution_lease_regressions.py
           tests/test_execution_lease_final_lock.py tests/test_execution_lease_current_main.py
-          tests/test_worker_remote_boundary.py tests/test_remote_execution_races.py
+          tests/test_worker_remote_boundary.py tests/test_remote_execution_races.py tests/test_remote_execution_guards.py
           tests/test_expired_owner_locking.py tests/test_expired_owner_recovery.py
           tests/test_recovery_cursor_sweep.py tests/test_recovery_recipe_generation.py
           tests/test_recovery_retry_viability.py tests/test_dispatch_fairness.py
