@@ -142,6 +142,18 @@ or response bodies. The API retains the existing owner transaction, audit,
 replay, cancellation, recovery, and authorization guards; no second queue or
 lease authority is introduced.
 
+## Provider routes under the program ledger
+
+The shared program ledger is dormant: no command or setting activates it. While it has no gate row, or every gate is `disabled`, jobs run as described above. In any other gate mode:
+
+| Route | Behaviour |
+| --- | --- |
+| Tool-agent chat (direct or gateway), `agent-http`, native subprocess, unrecognized | A queued job stays queued. Start and renewal return 403 `authorization_revoked`, and status reports `superseded`. |
+| Native repository run | A queued run stays queued. A started run may finish, but each new provider request needs a call from the canonical ledger owner, which currently always refuses. |
+| Demo | Unchanged; it contacts no provider. |
+
+Hand-back, completion and cancellation keep working, and an effect recorded before the change can still be settled. The gate covers jobs in this database only. It does not stop a process that already holds a provider credential.
+
 ## Execution bounds
 
 The agent max_steps bounds Sovite's tool-agent loop, not native CLI turns. The service and worker use execution timeouts, lease renewal and cancellation. The worker applies the lower of the grant timeout and SOVITE_JOB_TIMEOUT_SECONDS. New native launchers bound stdout to 4 MiB, suppress provider stderr and terminate their owned process group on cancellation or oversized output, including children surviving the leader.

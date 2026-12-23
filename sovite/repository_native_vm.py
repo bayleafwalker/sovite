@@ -53,7 +53,7 @@ def _inventory_observer():
 def _source_digest():
     digest = hashlib.sha256()
     for name in ('repository_native_vm.py','repository_native_runtime.py','repository_native_execution.py',
-                 'repository_native_inference.py','repository_native_git.py',
+                 'provider_effects.py','repository_native_inference.py','repository_native_git.py',
                  'repository_native_recovery.py','repository_recovery.py','model_gateway_client.py',
                  'repository_native_luna_catalog.json','repository_native_isolation.py',
                  'repository_native_isolation_child.py','repository_native_activation.py'):
