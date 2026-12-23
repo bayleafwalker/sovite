@@ -251,6 +251,7 @@ class RemoteWorker:
         self.lease_seconds = max(1.0, float(lease_seconds))
         self.stop = asyncio.Event()
         self._startup_reconciled = False
+        self._replay_pull_id = None
 
     def _journal_write(self, phase, operation_id, operation_kind, *, job=None,
                        expected=(), lease_until=None, deadline=None):
@@ -339,6 +340,16 @@ class RemoteWorker:
             self._startup_reconciled = True
             return False
         except ExecutionLookupNotFound:
+            if (record is not None and record["operation_kind"] == "pull"
+                    and all(record[name] is None for name in ("job_id", "generation", "fence"))):
+                # The owner has no result for this pull and no job was captured.
+                # Send the same key again: the owner either runs it once or
+                # returns the result it recorded meanwhile. Never use a new key.
+                self._replay_pull_id = record["operation_id"]
+                self._diagnostic_ids(self.instance_id, record["operation_id"],
+                                     record["operation_kind"], "replaying_same_operation")
+                self._startup_reconciled = True
+                return True
             if record is not None:
                 if (record["job_id"] is not None and record["generation"] is not None
                         and record["fence"] is not None):
@@ -453,7 +464,8 @@ class RemoteWorker:
                 self.stop.set()
                 raise
 
-        pull_id = self._operation_id()
+        pull_id = self._replay_pull_id or self._operation_id()
+        self._replay_pull_id = None
         pull_results = {"idle", "reserved"} if self.pull_protocol == 1 else {
             "idle", "reserved", "scan_advanced", "profile_unavailable", "busy",
         }

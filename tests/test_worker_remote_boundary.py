@@ -862,6 +862,44 @@ def test_idle_pull_lookup_preserves_exact_owner_result_and_scope(owner, tmp_path
         client.close()
 
 
+def test_restart_sends_an_unseen_pull_to_the_owner_exactly_once(owner, tmp_path):
+    import asyncio
+    import httpx
+    from sqlalchemy import select
+    from sovite.db import WorkerExecutionOperation
+    from sovite.execution_client import ExecutionClient
+    from sovite.remote_journal import ExecutionJournal
+    from sovite.worker import RemoteWorker
+    admit_agent_http_owner(owner)
+    client = execution_client(owner)
+    sent = []
+    def send(request):
+        sent.append(request.url.path.rsplit("/", 1)[-1])
+        response = client.request(request.method, request.url.path,
+            headers=dict(request.headers), content=request.content)
+        return httpx.Response(response.status_code, content=response.content,
+            headers={"content-type": "application/json"})
+    try:
+        remote = ExecutionClient("https://control.test", TOKEN, transport=httpx.MockTransport(send))
+        path = tmp_path / "unseen.json"
+        journal = ExecutionJournal(path)
+        RemoteWorker(remote, owner.instance, journal=journal)._journal_write(
+            "pending_pull", "unseen-pull-http", "pull", expected={"idle", "reserved"})
+        journal.close()  # The process ended before the owner saw the request.
+        journal = ExecutionJournal(path)
+        restarted = RemoteWorker(remote, owner.instance, journal=journal)
+        assert asyncio.run(restarted.run_once()) is False
+        assert sent == ["lookup", "pull"]
+        assert journal.load() is None and not restarted.stop.is_set()
+        journal.close()
+        with owner.platform.db.sessions() as session:
+            rows = session.scalars(select(WorkerExecutionOperation).where(
+                WorkerExecutionOperation.operation_id == "unseen-pull-http")).all()
+        assert [row.result for row in rows] == [{"state": "idle"}]
+    finally:
+        client.close()
+
+
 def test_lookup_nullable_idle_fields_do_not_accept_corrupt_bindings(owner):
     from sqlalchemy import select
     from sovite.db import WorkerExecutionOperation
