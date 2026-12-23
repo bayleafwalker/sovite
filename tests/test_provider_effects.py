@@ -302,7 +302,7 @@ def test_existing_call_is_never_sent_again(mediated):
 
 
 @pytest.mark.parametrize("change", [{"max_cost_usd": .000007}, {"concurrency": 0}, {"usage_usd": .000003},
-    {"active_slots": ["old-1", "old-2"]}, {"repair": {"root_run_id": "root"}}, {"max_cost_usd": None},
+    {"active_slots": ["old-1", "old-2"]}, {"repair": {"root_run_id": "root"}}, {"max_cost_usd": None}, {"max_cost_usd": "0.00001"},
     {"budget_reservations": [{"call_id": "old", "state": "reserved", "reserved_usd": .000003}]}])
 def test_run_limits_still_apply_to_canonical_calls(mediated, change):
     with mediated.db.sessions.begin() as session:
