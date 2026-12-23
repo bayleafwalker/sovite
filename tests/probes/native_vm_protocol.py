@@ -19,7 +19,7 @@ import struct
 import subprocess
 import sys
 import time
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import zlib
 import base64
 
@@ -50,6 +50,13 @@ def load_runtime(path):
     spec=importlib.util.spec_from_file_location('sovite.repository_native_runtime',path)
     module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
     return module
+
+
+def work(deadline):
+    # Imported from the runtime under test, after load_runtime has installed it.
+    from sovite.repository_native_execution import WorkExecution
+    return WorkExecution(SimpleNamespace(job_id='probe',attempt_id='probe',fence='probe',
+                                         deadline=deadline),lambda:True)
 
 
 def event(kind,**values):
@@ -195,7 +202,7 @@ async def probe(args):
             def close(self):writer.close()
         child.stdin=RecordingWriter();return child
     model=SyntheticModel(runtime,args.guest_cwd);deadline=time.time()+90
-    relay=runtime.ExecutorRelay(process,deadline,lambda:True)
+    relay=runtime.ExecutorRelay(process,work(deadline))
     async with model.listen(),relay.listen():
         app=runtime.NativeAppServer(args.codex,HOME,MODEL,model.origin,TOKEN,deadline,lambda:True)
         try:

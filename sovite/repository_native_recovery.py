@@ -5,15 +5,14 @@ from dataclasses import asdict
 import base64
 import fcntl
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
 import time
-from types import SimpleNamespace
 
+from .repository_native_execution import WorkRecovery
 from .repository_native_git import NativeGit
 from .repository_native_runtime import need
 from .repository_runtime import protected_bytes
@@ -25,7 +24,8 @@ def _read(path,limit=65536):
 
 
 async def recover_attempt(driver, *, job, packet, worktree, authorization_check):
-    from .repository_native_vm import BoundNativeVM, ForcedSSH, _owner_module, _source_digest
+    from .repository_native_vm import (ForcedSSH, _export_quiesced, _import_candidate, _owner_module,
+                                       _quiesce, _source_digest)
     authorization_check()
     key=hashlib.sha256(_canonical_json({'job':packet.job_id,'attempt':packet.attempt_id,
         'fence_sha256':hashlib.sha256(packet.fence.encode()).hexdigest()})).hexdigest()
@@ -70,16 +70,13 @@ async def recover_attempt(driver, *, job, packet, worktree, authorization_check)
             return value
         descriptor=current()
         deadline=min(time.time()+60,descriptor.recovery_until)
-        routines=ForcedSSH(descriptor,driver.config['routine_credentials_root'],root,deadline,current)
+        execution=WorkRecovery(packet,deadline,current)
+        routines=ForcedSSH(descriptor,driver.config['routine_credentials_root'],root,execution)
         await routines.verify_key()
-        raw=await routines.exchange('quiesce-v1',limit=8192,cleanup=True)
-        ack=owner.validate_quiescence(raw,descriptor)
+        ack=await _quiesce(routines,owner,descriptor)
         current()
-        frame=await routines.exchange('export-v1')
-        header,bundle=owner.read_bundle_frame(io.BytesIO(frame),exported=True)
-        need(header['quiescence']==ack and ack['original_base_sha']==packet.base_sha
-             and header['original_base_sha']==packet.base_sha,'native_export_scope_mismatch')
-        git=NativeGit(deadline,current,expected_tools=driver.git_facts)
+        header,bundle=await _export_quiesced(routines,owner,ack,packet.base_sha)
+        git=NativeGit(execution,expected_tools=driver.git_facts)
         # Scratch state is disposable. A crash never turns it into a second
         # capture or selects a newer VM snapshot; the guest returns sealed bytes.
         with tempfile.TemporaryDirectory(prefix='recovery-',dir=root) as temporary:
@@ -88,9 +85,9 @@ async def recover_attempt(driver, *, job, packet, worktree, authorization_check)
             await git('-C',str(candidate),'fetch','--no-write-fetch-head',str(worktree),
                 packet.base_sha+':refs/heads/base',saved['seed_tip_sha']+':refs/heads/seed')
             await git('-C',str(candidate),'checkout','--detach',saved['seed_tip_sha'])
-            bound=BoundNativeVM(driver,SimpleNamespace(deadline=deadline),descriptor,owner)
-            await bound._import(scratch,candidate,packet.base_sha,saved['seed_tip_sha'],header,bundle,
-                                saved['allowed_areas'],current)
+            await _import_candidate(execution,git_facts=driver.git_facts,root=scratch,worktree=candidate,
+                base=packet.base_sha,seed_tip=saved['seed_tip_sha'],header=header,bundle=bundle,
+                areas=saved['allowed_areas'])
             patch=await git('-C',str(candidate),'diff','--no-ext-diff','--no-textconv','--binary',
                             '--no-renames',packet.base_sha,header['tip_sha'],'--')
             paths=(await git('-C',str(candidate),'diff','--no-renames','--name-only','-z',

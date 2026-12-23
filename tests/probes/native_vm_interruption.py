@@ -67,7 +67,7 @@ async def probe(args):
             start_new_session=True,limit=runtime.FRAME_LIMIT+1)
     model=InterruptedModel(runtime,args.guest_cwd)
     deadline=time.time()+90
-    relay=runtime.ExecutorRelay(process,deadline,lambda:True)
+    relay=runtime.ExecutorRelay(process,fixture.work(deadline))
     async with model.listen(),relay.listen():
         app=runtime.NativeAppServer(args.codex,fixture.HOME,fixture.MODEL,model.origin,
                                     fixture.TOKEN,deadline,lambda:True)

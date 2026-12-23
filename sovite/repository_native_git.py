@@ -5,8 +5,8 @@ import asyncio
 import hashlib
 from pathlib import Path
 import stat
-import time
 
+from .repository_native_execution import require_execution
 from .repository_native_runtime import need, stop_process
 
 OUTPUT_LIMIT = 8 * 1024 * 1024
@@ -37,20 +37,16 @@ def _git_exec_path(binary):
 
 
 class NativeGit:
-    def __init__(self, deadline, authorization_check, *, expected_tools=None):
-        self.deadline,self.authorization_check=deadline,authorization_check
+    def __init__(self, execution, *, expected_tools=None):
+        self.execution=require_execution(execution)
         self.binary=_tool('git')
         self.prlimit=_tool('prlimit')
         need(expected_tools is None or tool_facts() == expected_tools,'native_git_qualification_changed')
         self.exec_path=_git_exec_path(self.binary)
         need(self.exec_path.is_dir())
 
-    def check(self):
-        self.authorization_check()
-        need(time.time()<self.deadline,'execution_timeout')
-
     async def __call__(self,*args):
-        self.check()
+        self.execution.check()
         environment={'PATH':str(self.binary.parent),'LANG':'C','HOME':'/nonexistent',
             'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_SYSTEM':'/dev/null','GIT_CONFIG_GLOBAL':'/dev/null',
             'GIT_TERMINAL_PROMPT':'0','GIT_OPTIONAL_LOCKS':'0','GIT_NO_LAZY_FETCH':'1',
@@ -72,20 +68,16 @@ class NativeGit:
         async def consume():
             result=bytearray()
             while block:=await process.stdout.read(65536):
-                self.check()
+                self.execution.check()
                 need(len(result)+len(block)<=OUTPUT_LIMIT,'native_git_output_too_large')
                 result.extend(block)
             await process.wait()
-            self.check()
+            self.execution.check()
             need(process.returncode==0,'native_git_refused')
             return bytes(result)
-        async def watch():
-            while True:
-                await asyncio.sleep(.1)
-                self.check()
-        operation=asyncio.create_task(consume());watchdog=asyncio.create_task(watch())
+        operation=asyncio.create_task(consume());watchdog=asyncio.create_task(self.execution.watch(.1))
         try:
-            done,_=await asyncio.wait({operation,watchdog},timeout=max(.001,self.deadline-time.time()),
+            done,_=await asyncio.wait({operation,watchdog},timeout=self.execution.remaining(),
                                       return_when=asyncio.FIRST_COMPLETED)
             if watchdog in done:watchdog.result()
             need(operation in done,'execution_timeout')

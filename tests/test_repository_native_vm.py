@@ -11,6 +11,7 @@ import time
 import pytest
 
 from sovite.adapters import RuntimeFailure
+from native_support import work
 import sovite.repository_native_git as native_git
 from sovite.repository_native_vm import BoundNativeVM, NativeVMDriver
 from sovite.repository_sessions import _git
@@ -254,7 +255,7 @@ def test_git_whole_deadline_and_live_revocation_stop_a_running_parser():
         current=True
         def authorize():
             if not current:raise RuntimeFailure('authorization_revoked')
-        git=NativeGit(time.time()+(.4 if not revoke else 3),authorize)
+        git=NativeGit(work(time.time()+(.4 if not revoke else 3),authorize))
         operation=asyncio.create_task(git('-c','alias.wait=!while :; do :; done','wait'))
         if revoke:
             await asyncio.sleep(.1);current=False
@@ -393,7 +394,7 @@ def test_parser_refuses_a_different_qualified_tool_digest():
     from sovite.repository_native_git import NativeGit
     facts=native_git.tool_facts();facts['git']['sha256']='0'*64
     with pytest.raises(RuntimeFailure,match='native_git_qualification_changed'):
-        NativeGit(time.time()+5,lambda:True,expected_tools=facts)
+        NativeGit(work(time.time()+5),expected_tools=facts)
 
 
 def test_model_preflight_failure_cleans_up_without_seeding_guest(repository,tmp_path):

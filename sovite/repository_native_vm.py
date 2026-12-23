@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import importlib
+import io
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,8 @@ from .db import Qualification
 from .qualification import canonical, current_qualification, qualification_deadline, verify_qualification
 from .repository_candidate_retention import MAX_BYTES
 from .repository_native_inference import NativeInferenceBridge, Accounting
+from .repository_native_execution import (EXEC, EXPORT, QUIESCE, SEED, WorkExecution,
+                                          require_execution)
 from .repository_native_git import NativeGit, EXPANDED_LIMIT, tool_facts, tools_current
 from .repository_native_runtime import (ExecutorRelay, NativeAppServer, executable, need, stop_process)
 from .repository_runtime import protected_bytes
@@ -30,7 +33,6 @@ from .repository_sessions import (_atomic_write, _canonical_json, _canonical_roo
                                    RepositorySessionManager)
 
 SCHEMA = 'sovite-native-vm-driver/v1'
-_VERBS = frozenset({'seed-v1','exec-v1','quiesce-v1','export-v1'})
 _SHA = re.compile(r'^[0-9a-f]{64}$')
 _CHECKS = frozenset({'per-attempt-isolation','credential-containment','exact-binding',
     'durable-checkpoint-and-candidate','predecessor-reconciliation','bounded-usage',
@@ -50,7 +52,7 @@ def _inventory_observer():
 
 def _source_digest():
     digest = hashlib.sha256()
-    for name in ('repository_native_vm.py','repository_native_runtime.py',
+    for name in ('repository_native_vm.py','repository_native_runtime.py','repository_native_execution.py',
                  'repository_native_inference.py','repository_native_git.py',
                  'repository_native_recovery.py','repository_recovery.py','model_gateway_client.py',
                  'repository_native_luna_catalog.json','repository_native_isolation.py',
@@ -76,9 +78,9 @@ def _config(value):
 
 class ForcedSSH:
     """Only fixed forced-command verbs, one observed VM and its routine key."""
-    def __init__(self, descriptor, credential_root, state_root, deadline, authorization_check):
-        self.descriptor, self.deadline = descriptor, deadline
-        self.authorization_check = authorization_check
+    def __init__(self, descriptor, credential_root, state_root, execution):
+        self.descriptor = descriptor
+        self.execution = require_execution(execution)
         observed = descriptor.observed
         need(descriptor.contract == 'cloud.native-guest-stdio.v1'
              and descriptor.ssh_port == 2222 and descriptor.ssh_user == 'root')
@@ -100,7 +102,7 @@ class ForcedSSH:
             stdin=asyncio.subprocess.DEVNULL,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,
             env={'PATH':'/run/current-system/sw/bin','LANG':'C'},start_new_session=True)
         try:
-            output,_ = await asyncio.wait_for(result.communicate(),min(3,max(.001,self.deadline-time.time())))
+            output,_ = await asyncio.wait_for(result.communicate(),min(3,self.execution.remaining()))
             need(result.returncode == 0 and len(output) <= 16384)
             public = output.decode('ascii').strip().split()[:2]
             need(public == self.descriptor.observed.routine_public_key.split()[:2]
@@ -111,10 +113,11 @@ class ForcedSSH:
                 await stop_process(result)
 
     async def process(self, verb, *, cleanup=False):
-        need(verb in _VERBS)
+        need(verb in self.execution.verbs)
+        # Cleanup may outlive the run's authority, so it can only stop the guest.
+        need(not cleanup or verb == QUIESCE)
         if not cleanup:
-            self.authorization_check()
-            need(time.time() < self.deadline,'execution_timeout')
+            self.execution.check()
         host = self.descriptor.observed.guest_ipv4
         command = [str(self.ssh),'-F','/dev/null','-T','-i',str(self.key),'-p','2222',
             '-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','IdentityAgent=none',
@@ -131,7 +134,7 @@ class ForcedSSH:
         process = await self.process(verb,cleanup=cleanup)
         async def consume():
             for offset in range(0,len(data),65536):
-                if not cleanup:self.authorization_check()
+                if not cleanup:self.execution.authorize()
                 process.stdin.write(data[offset:offset+65536])
                 await process.stdin.drain()
             process.stdin.close()
@@ -140,13 +143,13 @@ class ForcedSSH:
                 need(len(output)+len(block) <= limit,'native_guest_output_too_large')
                 output.extend(block)
                 if not cleanup:
-                    self.authorization_check()
+                    self.execution.authorize()
             await process.wait()
             need(process.returncode == 0,'native_guest_operation_uncertain')
-            if not cleanup:self.authorization_check()
+            if not cleanup:self.execution.authorize()
             return bytes(output)
         try:
-            timeout = 8 if cleanup else max(.001,self.deadline-time.time())
+            timeout = 8 if cleanup else self.execution.remaining()
             return await asyncio.wait_for(consume(),timeout)
         finally:
             if process.returncode is None:
@@ -194,6 +197,43 @@ async def _prepare_quarantine(*, git: NativeGit, root: Path, worktree: Path,
             expanded_bytes += int(await git('--git-dir='+str(quarantine),'cat-file','-s',object_id))
             need(expanded_bytes <= EXPANDED_LIMIT,'native_candidate_expansion_refused')
     return _QuarantinedCandidate(quarantine=quarantine, tip=tip)
+
+
+async def _quiesce(routines, owner, descriptor):
+    """Stop the guest. This stays permitted after the run's authority is gone."""
+    raw = await routines.exchange(QUIESCE,limit=8192,cleanup=True)
+    return owner.validate_quiescence(raw,descriptor)
+
+
+async def _export_quiesced(routines, owner, acknowledgement, base):
+    """Read the sealed candidate that this exact acknowledgement describes."""
+    export = await routines.exchange(EXPORT)
+    header, bundle = owner.read_bundle_frame(io.BytesIO(export),exported=True)
+    need(header['quiescence'] == acknowledgement and header['original_base_sha'] == base
+         and acknowledgement['original_base_sha'] == base,'native_export_scope_mismatch')
+    return header, bundle
+
+
+async def _import_candidate(execution, *, git_facts, root, worktree, base, seed_tip, header, bundle, areas):
+    """Quarantine one exported candidate, then move the worktree to it."""
+    git = NativeGit(execution,expected_tools=git_facts)
+    candidate = await _prepare_quarantine(git=git, root=root, worktree=worktree,
+        base=base, seed_tip=seed_tip, header=header, bundle=bundle, areas=areas)
+    quarantine, tip = candidate.quarantine, candidate.tip
+    execution.authorize()
+    need((await git('-C',str(worktree),'rev-parse','HEAD')).decode().strip() == seed_tip,'native_seed_changed')
+    await git('-C',str(worktree),'fetch','--no-write-fetch-head',str(quarantine),'refs/heads/candidate')
+    execution.authorize()
+    # Materialize with the fresh quarantine config, never the manager's
+    # local filters. Seed the index first so unchanged canonical files are
+    # not rewritten. Candidate .gitattributes cannot name a configured
+    # executable filter in this repository.
+    placement = ['--git-dir='+str(quarantine),'--work-tree='+str(worktree),'-c','core.bare=false']
+    await git(*placement,'read-tree',seed_tip)
+    await git(*placement,'read-tree','--reset','-u',tip)
+    execution.authorize()
+    await git('-C',str(worktree),'read-tree',tip)
+    await git('-C',str(worktree),'update-ref','HEAD',tip,seed_tip)
 
 
 class NativeVMDriver:
@@ -360,28 +400,24 @@ class BoundNativeVM:
     async def _run(self, root, intent, worktree, goal, budget, authorization_check, repair_context):
         context = self.context
         routines = self.routines or ForcedSSH(self.descriptor,self.driver.config['routine_credentials_root'],
-                                               root,context.deadline,authorization_check)
+                                               root,WorkExecution(context,authorization_check))
         try:
             base, seed_tip, run = await self._execute_native(
                 root,intent,worktree,goal,budget,authorization_check,repair_context,routines)
         finally:
             # This also covers uncertain seed/key/bridge-start outcomes. Cleanup
             # has no candidate effects and remains permitted after revocation.
-            raw = await routines.exchange('quiesce-v1',limit=8192,cleanup=True)
-            quiescent = self.owner.validate_quiescence(raw,self.descriptor)
+            quiescent = await _quiesce(routines,self.owner,self.descriptor)
         authorization_check()
-        export = await routines.exchange('export-v1')
-        import io
-        header, bundle = self.owner.read_bundle_frame(io.BytesIO(export),exported=True)
-        need(header['quiescence'] == quiescent and header['original_base_sha'] == base
-             and quiescent['original_base_sha'] == base,'native_export_scope_mismatch')
+        header, bundle = await _export_quiesced(routines,self.owner,quiescent,base)
         await self._import(root,worktree,base,seed_tip,header,bundle,run['allowed_areas'],authorization_check)
         _atomic_write(intent,_canonical_json({'job_id':context.job_id,'attempt_id':context.attempt_id,
             'phase':'imported','tip_sha':header['tip_sha']}))
 
     async def _execute_native(self,root,intent,worktree,goal,budget,authorization_check,repair_context,routines):
         context = self.context
-        git = NativeGit(context.deadline,authorization_check,expected_tools=self.driver.git_facts)
+        execution = WorkExecution(context,authorization_check)
+        git = NativeGit(execution,expected_tools=self.driver.git_facts)
         authorization_check()
         await routines.verify_key()
         bridge = self.bridge_factory(context,budget,authorization_check,self.driver.config['accounting'])
@@ -403,10 +439,10 @@ class BoundNativeVM:
         header = {'schema_version':'cloud.native-vm-seed.v1','base_sha':base,'seed_tip_sha':seed_tip,
                   'bundle_bytes':len(seed),'bundle_sha256':hashlib.sha256(seed).hexdigest()}
         self._persist_recovery(root,base,seed_tip,run)
-        await routines.exchange('seed-v1',_canonical_json(header)+b'\n'+seed,limit=8192)
+        await routines.exchange(SEED,_canonical_json(header)+b'\n'+seed,limit=8192)
         _atomic_write(intent,_canonical_json({'job_id':context.job_id,'attempt_id':context.attempt_id,
             'phase':'executing','fence_sha256':hashlib.sha256(context.fence.encode()).hexdigest()}))
-        relay = ExecutorRelay(lambda:routines.process('exec-v1'),context.deadline,authorization_check)
+        relay = ExecutorRelay(lambda:routines.process(EXEC),execution)
         native_home = _canonical_root(root/'native-home',create=True)
         app = None
         operation = None
@@ -449,24 +485,9 @@ class BoundNativeVM:
         _atomic_write(root/'recovery-context.json',_canonical_json(value),exclusive=True)
 
     async def _import(self,root,worktree,base,seed_tip,header,bundle,areas,authorization_check):
-        git = NativeGit(self.context.deadline,authorization_check,expected_tools=self.driver.git_facts)
-        candidate = await _prepare_quarantine(git=git, root=root, worktree=worktree,
-            base=base, seed_tip=seed_tip, header=header, bundle=bundle, areas=areas)
-        quarantine, tip = candidate.quarantine, candidate.tip
-        authorization_check()
-        need((await git('-C',str(worktree),'rev-parse','HEAD')).decode().strip() == seed_tip,'native_seed_changed')
-        await git('-C',str(worktree),'fetch','--no-write-fetch-head',str(quarantine),'refs/heads/candidate')
-        authorization_check()
-        # Materialize with the fresh quarantine config, never the manager's
-        # local filters. Seed the index first so unchanged canonical files are
-        # not rewritten. Candidate .gitattributes cannot name a configured
-        # executable filter in this repository.
-        placement = ['--git-dir='+str(quarantine),'--work-tree='+str(worktree),'-c','core.bare=false']
-        await git(*placement,'read-tree',seed_tip)
-        await git(*placement,'read-tree','--reset','-u',tip)
-        authorization_check()
-        await git('-C',str(worktree),'read-tree',tip)
-        await git('-C',str(worktree),'update-ref','HEAD',tip,seed_tip)
+        await _import_candidate(WorkExecution(self.context,authorization_check),
+            git_facts=self.driver.git_facts,root=root,worktree=worktree,base=base,seed_tip=seed_tip,
+            header=header,bundle=bundle,areas=areas)
 
 
 def create_driver(config, *, platform=None):
