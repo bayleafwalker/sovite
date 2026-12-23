@@ -50,6 +50,8 @@ def database(request, tmp_path):
         return
     url = os.environ.get("SOVITE_TEST_POSTGRES_URL")
     if not url:
+        if os.environ.get("SOVITE_EXECUTION_REQUIRE_PG") == "1":
+            pytest.fail("SOVITE_TEST_POSTGRES_URL is required for execution owner PostgreSQL tests")
         pytest.skip("SOVITE_TEST_POSTGRES_URL is unset")
     if url.startswith(("postgresql://", "postgres://")):
         url = "postgresql+psycopg://" + url.split("://", 1)[1]

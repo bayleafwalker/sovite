@@ -700,12 +700,16 @@ def test_trusted_binding_requires_hash_of_complete_service_worker_id(owner):
     assert snapshot(owner.platform) == before
 
 
-def _pg_race(owner, monkeypatch, first, second, *, allow_refusal=False):
-    """Witness actual DB contention before releasing the winning transaction."""
+def _pg_race(owner, monkeypatch, first, second, *, allow_refusal=False, hold_on=1):
+    """Witness actual DB contention before releasing the winning transaction.
+
+    ``hold_on`` picks which of the winner's transactions holds the lock, for an
+    operation that takes the authority lock more than once.
+    """
     assert owner.platform.db.engine.dialect.name == "postgresql"
     original = owner.platform.db.authority_lock
     held, entered, release = threading.Event(), threading.Event(), threading.Event()
-    pids, results = {}, []
+    pids, results, winner_locks = {}, [], []
 
     def locked(session):
         name = threading.current_thread().name
@@ -715,6 +719,8 @@ def _pg_race(owner, monkeypatch, first, second, *, allow_refusal=False):
             entered.set()
         original(session)
         if name == "o2-winner":
+            winner_locks.append(name)
+        if name == "o2-winner" and len(winner_locks) == hold_on:
             held.set()
             assert release.wait(10)
 
