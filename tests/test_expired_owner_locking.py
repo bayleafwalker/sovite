@@ -21,6 +21,8 @@ from sovite.work_projection import (
 def _owned_pg_url():
     value = os.environ.get("SOVITE_EXPIRED_OWNER_TEST_POSTGRES_URL")
     if not value:
+        if os.environ.get("SOVITE_EXECUTION_REQUIRE_PG") == "1":
+            pytest.fail("SOVITE_EXPIRED_OWNER_TEST_POSTGRES_URL is required")
         pytest.skip("isolated expired-owner PostgreSQL fixture not configured")
     if value != "postgresql+psycopg://sovite:sovite-test-only@127.0.0.1:55439/sovite_test":
         pytest.fail("expired-owner test requires its separately labeled local PostgreSQL fixture")
@@ -182,10 +184,10 @@ def test_cursor_json_cas_on_owned_postgresql():
         db.migrate()
         with owner_transaction(db) as session:
             initial = read_cursor(session, "compute", False)
-            assert advance_cursor(session, initial, "job-1", phase="forward",
-                                  scan_started_at=1.0, wrap_until_job_id=None)
-            assert not advance_cursor(session, initial, "job-2", phase="forward",
-                                      scan_started_at=1.0, wrap_until_job_id=None)
+            first = dict(phase="forward", last_job_id="job-1", fair_pointer_job_id=None,
+                         forward_upper_id="job-9", scan_started_at=1.0, covered_through=None)
+            assert advance_cursor(session, initial, **first)
+            assert not advance_cursor(session, initial, **{**first, "last_job_id": "job-2"})
         with owner_transaction(db) as session:
             assert read_cursor(session, "compute", False).last_job_id == "job-1"
     finally:
