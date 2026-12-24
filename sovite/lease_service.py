@@ -103,7 +103,7 @@ def replay_safe(resolved: dict) -> bool:
     # A repository edit may have reached an external provider or tool before a
     # worker disappeared. Preserve the workspace/evidence and require an
     # explicit owner reconciliation; never replay it as an ordinary task.
-    if resolved.get("repository_run") is not None:
+    if resolved.get("repository_run") is not None or "direct_c0" in resolved:
         return False
     harness = resolved["harness"]
     if native_codex_responses_external(resolved) or fenced_native(resolved):
@@ -382,7 +382,7 @@ class LeaseService:
 
     def __init__(self, platform: Platform, worker_id: str, execution_fences: dict,
                  *, repository_run_profile: bool = False, repository_worker_only: bool = False,
-                 dispatch_occurrence_key: str | None = None):
+                 dispatch_occurrence_key: str | None = None, direct_job_id: str | None = None):
         # execution_fences is the Worker's own dict, shared by reference so the
         # execution loop and lease transitions see the same fence state.
         self.platform, self.id, self.execution_fences = platform, worker_id, execution_fences
@@ -390,9 +390,16 @@ class LeaseService:
         self.repository_worker_only = repository_worker_only is True
         # Only the injected private owner adapter uses this bound lease scope.
         self.dispatch_occurrence_key = dispatch_occurrence_key
+        if direct_job_id is not None and (dispatch_occurrence_key is not None or repository_run_profile or repository_worker_only):
+            raise ValueError("Direct C0 requires its dedicated lease scope")
+        self.direct_job_id = direct_job_id
         self._trusted_worker_binding: tuple[ExecutionPrincipal, str] | None = None
 
     def _eligible_job(self, job):
+        if self.direct_job_id is not None:
+            return job.id == self.direct_job_id and "direct_c0" in job.resolved
+        if "direct_c0" in job.resolved:
+            return False
         occurrence = job.resolved.get("dispatch_occurrence")
         if self.dispatch_occurrence_key is not None:
             if type(occurrence) is not dict or occurrence.get("key") != self.dispatch_occurrence_key:
@@ -429,8 +436,11 @@ class LeaseService:
         return execution_owner_key(workload_id=principal.workload_id, instance_id=instance_id)
 
     def _authorize_current(self, session, job: Job, now: float, *, starting: bool = False) -> dict:
-        if not self._eligible_job(job):
+        from .direct_c0 import is_direct, check_job
+        if not self._eligible_job(job) or (self.direct_job_id is None and is_direct(session, job)):
             _fail("execution_scope_denied", 403, "Execution owner scope is not permitted")
+        if self.direct_job_id is not None:
+            check_job(self.platform, session, job)
         if self.dispatch_occurrence_key is not None:
             from .dispatch_admission import _bound_record
             _bound_record(session, job)
@@ -446,6 +456,11 @@ class LeaseService:
             if not math.isfinite(deadline) or deadline <= now:
                 _fail("repository_run_deadline", 409, "Repository-run deadline has expired")
         recipe = self.platform.authorize_existing_job(session, job)
+        if self.direct_job_id is not None:
+            from .direct_c0 import check_recipe, profile_for
+            check_recipe(profile_for(self.platform), recipe)
+            if any(job.resolved.get(key) != value for key, value in recipe.items()):
+                _fail("authorization_revoked", 403, "Direct C0 execution binding is no longer current")
         # The new peer protocol must use the exact installed raw-model route
         # and class snapshot. A damaged persisted recipe cannot downgrade the
         # identity protocol or redirect its dedicated peer credential.
@@ -539,6 +554,9 @@ class LeaseService:
 
     def _recovery_scope(self, session, query, compute_id, *, dispatch_candidates=False):
         """Exclude only an explicitly foreign JSON string; unknown types stay in scope."""
+        from .direct_c0 import indexed
+        # Dedicated rows never enter ordinary fairness or recovery windows.
+        query = query.where(~indexed()) if self.direct_job_id is None else query.where(Job.id == self.direct_job_id, indexed())
         value = Job.resolved["compute"]["id"]
         occurrence_key = Job.resolved["dispatch_occurrence"]["key"].as_string()
         occurrence_scope = (occurrence_key.is_(None) if self.dispatch_occurrence_key is None
@@ -605,6 +623,10 @@ class LeaseService:
         raise RuntimeError("unsupported recovery database")
 
     def _guard_fresh_reservation(self, session, compute_id, *, request_recovery=False):
+        if self.direct_job_id is not None:
+            # A dedicated one-shot occurrence is already bound to this exact
+            # Job. It borrows no ordinary recovery cursor or retry authority.
+            return
         from .recovery_cursor import peek_cursor
         try:
             cursor = peek_cursor(session, compute_id, self.repository_worker_only)
@@ -769,7 +791,7 @@ class LeaseService:
                     return False
             # An occurrence-scoped owner has one exact candidate. Keep its
             # claims out of ordinary workers' shared fairness cursor.
-            if self.dispatch_occurrence_key is None and (external_profile is None or pull_protocol == 2):
+            if self.dispatch_occurrence_key is None and self.direct_job_id is None and (external_profile is None or pull_protocol == 2):
                 if pull_protocol == 2:
                     scope = {"workload_id": principal.workload_id,
                              "compute_id": principal.compute_id,
@@ -884,6 +906,8 @@ class LeaseService:
                     if repository_profile_incompatible and pull_protocol == 1:
                         continue
                 existing_lease = session.get(WorkerExecutionLease, job.id, with_for_update=True)
+                if self.direct_job_id is not None and (existing_lease is not None or job.attempts != 0 or job.status != "queued"):
+                    _fail("execution_fenced", 409, "Direct C0 occurrence already has an execution owner")
                 # This final row lock can block after candidate selection too.
                 now = time.time()
                 if job.next_attempt_at > now:
@@ -1169,6 +1193,8 @@ class LeaseService:
 
     def recover_expired(self):
         """Recover expired owners; global failures prevent a subsequent claim."""
+        if self.direct_job_id is not None:
+            raise ValueError("Use exact direct C0 recovery")
         try:
             return self._recover_expired_sweep()
         except _RecoverySweepIncomplete:
@@ -1179,6 +1205,21 @@ class LeaseService:
             except Exception:
                 pass
             raise PlatformError("owner_unavailable", "Execution owner state is unavailable", 503) from None
+
+    def recover_direct_expired(self):
+        """Recover only the enrolled one-shot Job without a shared scan cursor."""
+        if self.direct_job_id is None:
+            raise ValueError("Exact direct C0 scope required")
+        from .collection_transaction import owner_transaction
+        from .direct_c0 import check_job
+        with owner_transaction(self.platform.db) as session:
+            job = session.get(Job, self.direct_job_id)
+            if job is None:
+                return False
+            check_job(self.platform, session, job)
+            if job.status != "running" or job.lease_until is None or job.lease_until >= time.time():
+                return False
+            return self._close_owner(job.id, recovery_session=session)
 
     def _recover_expired_sweep(self):
         """Recover bounded expired owner snapshots without borrowing a live fence."""
@@ -1848,7 +1889,12 @@ class LeaseService:
                         or row.lease_until != probe["lease_until"]
                         or row.cancel_requested != probe["cancel_requested"]):
                     raise _HandBackOwnerUnavailable()
-                if (not self._eligible_job(row) or row.status != "running"
+                from .direct_c0 import is_direct, check_job
+                if self.direct_job_id is not None:
+                    check_job(self.platform, session, row)
+                    if row.lease_owner != self.id:
+                        raise _HandBackOwnerUnavailable()
+                if (not self._eligible_job(row) or (self.direct_job_id is None and is_direct(session, row)) or row.status != "running"
                         or (recovery_session is None and row.lease_owner != self.id)):
                     if finish_outcome is not None:
                         raise _HandBackOwnerUnavailable()
@@ -2159,7 +2205,7 @@ class LeaseService:
                         # the conservative terminal decision. Reserved rows
                         # keep their existing pre-start path below.
                         validate_retry()
-                    if unresolved_work or explicit_uncertainty or native_maybe_dispatched:
+                    if self.direct_job_id is not None or unresolved_work or explicit_uncertainty or native_maybe_dispatched:
                         row.status, row.error_code = "blocked", "execution_uncertain"
                     elif row.cancel_requested:
                         row.status, row.error_code = "cancelled", "cancelled"
@@ -2327,6 +2373,12 @@ class LeaseService:
                     if (not self._eligible_job(row) or row.status != "running"
                             or row.lease_owner != self.id):
                         raise _HandBackOwnerUnavailable()
+                    if self.direct_job_id is not None:
+                        if artifact is not None:
+                            from .direct_c0 import check_close
+                            check_close(self.platform, session, row, lease, artifact)
+                        elif not (cancelled and row.cancel_requested):
+                            raise _HandBackOwnerUnavailable()
                     awaiting_activation_persist_failure = False
                     if run is not None and not preappend_finish:
                         if current_attempt_row is None or current_attempt is None:

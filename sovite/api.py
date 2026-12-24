@@ -53,6 +53,23 @@ class InteractiveSessionOpen(StrictBody):
     idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
 
 
+class DirectC0Start(StrictBody):
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    profile_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+
+
+class DirectC0Resume(StrictBody):
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    profile_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    job_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class DirectC0Input(StrictBody):
+    expected_revision: int = Field(strict=True, ge=0, le=768)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+
+
 class InteractiveReceipt(StrictBody):
     id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
     sha256: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
@@ -183,7 +200,7 @@ def token_identity(token: str, settings: Settings) -> tuple[str, str] | None:
 
 def create_app(settings: Settings | None = None, platform: Platform | None = None,
                repository_run_owner=None, candidate_publication_service=None,
-               *, repository_currentness_authorizer=None, interactive_session_owner=None) -> FastAPI:
+               *, repository_currentness_authorizer=None, interactive_session_owner=None, direct_c0_owner=None) -> FastAPI:
     settings = settings or Settings.from_env()
     if platform is None:
         platform = Platform(settings, repository_currentness_authorizer=repository_currentness_authorizer)
@@ -197,6 +214,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         repository_run_owner = runtime.owner
         if candidate_publication_service is None:
             candidate_publication_service = runtime.publication
+    if direct_c0_owner is not None and (direct_c0_owner.platform is not platform or direct_c0_owner.sessions is not interactive_session_owner):
+        raise ValueError("Direct C0 requires its exact composed session owner")
     active_worker: Worker | None = None
     worker_task: asyncio.Task | None = None
 
@@ -209,7 +228,11 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                                                 if repository_run_owner is not None else {}))
             worker_task = asyncio.create_task(active_worker.run())
         scheduler_task = None
+        direct_task = None
         scheduler_stop = asyncio.Event()
+        if direct_c0_owner is not None:
+            direct_c0_owner.install()
+            direct_task = asyncio.create_task(direct_c0_owner.run(scheduler_stop))
         if settings.operator_recipes_scheduler_enabled:
             from .operator_recipes import scheduler
             scheduler_task = asyncio.create_task(scheduler(platform, scheduler_stop))
@@ -219,13 +242,15 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             scheduler_stop.set()
             if scheduler_task:
                 await scheduler_task
+            if direct_task:
+                await direct_task
             if active_worker:
                 active_worker.stop.set()
             if worker_task:
                 worker_task.cancel()
                 await asyncio.gather(worker_task, return_exceptions=True)
 
-    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.29", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.30", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     interactive_session_owner = interactive_session_owner or InteractiveSessionOwner()
     app.state.interactive_session_owner = interactive_session_owner
     app.state.platform = platform
@@ -688,7 +713,28 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
 
     @app.get("/api/interactive-sessions/capability")
     def interactive_session_capability(auth=Depends(operator)):
-        return interactive_session_owner.capability(platform)
+        value = interactive_session_owner.capability(platform)
+        if direct_c0_owner is not None:
+            value["direct_c0"] = direct_c0_owner.capability()
+        return value
+
+    @app.post("/api/interactive-sessions/direct-c0")
+    def direct_c0_start(body: DirectC0Start, auth=Depends(operator)):
+        if direct_c0_owner is None:
+            raise PlatformError("direct_c0_unavailable", "Private synthetic C0 session owner is unavailable", 403)
+        return direct_c0_owner.start(principal_id=auth[0], **body.model_dump())
+
+    @app.post("/api/interactive-sessions/direct-c0/resume")
+    def direct_c0_resume(body: DirectC0Resume, auth=Depends(operator)):
+        if direct_c0_owner is None:
+            raise PlatformError("direct_c0_unavailable", "Private synthetic C0 session owner is unavailable", 403)
+        return direct_c0_owner.resume(principal_id=auth[0], **body.model_dump())
+
+    @app.post("/api/interactive-sessions/{session_id}/fixture-input")
+    def direct_c0_input(session_id: str, body: DirectC0Input, auth=Depends(operator)):
+        if direct_c0_owner is None:
+            raise PlatformError("direct_c0_unavailable", "Private synthetic C0 session owner is unavailable", 403)
+        return direct_c0_owner.input(principal_id=auth[0], session_id=session_id, **body.model_dump())
 
     @app.get("/api/interactive-sessions")
     def interactive_session_list(limit: int = Query(100, ge=1, le=100), auth=Depends(operator)):
@@ -936,7 +982,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             if "protocolVersion" in params and not isinstance(requested, str):
                 return rpc_error(-32602, "Invalid parameters")
             version = requested if requested in {"2025-03-26", "2025-06-18", "2025-11-25"} else "2025-11-25"
-            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.29"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
+            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.30"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
         if method == "ping":
             return reply({})
         if method == "tools/list":
