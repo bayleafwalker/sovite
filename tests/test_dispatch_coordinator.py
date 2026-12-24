@@ -727,6 +727,53 @@ def test_trial_cohort_and_window_gate_actual_owner_admission(installed, trial_mo
         assert trial_cohort(owner.occurrence, trial["id"]) in range(10000)
 
 
+@pytest.mark.parametrize("included", [True, False])
+def test_partial_trial_cohort_boundary_uses_authenticated_occurrence(installed, included):
+    now = time.time()
+    trial = {"id": "partial-boundary", "starts_at": now - 20, "ends_at": now + 60, "basis_points": 10000}
+    routes = [{"id": "trial-model", "selection": "specific", "grant_ids": ["incident-forensics"], "trial": trial},
+              {"id": "general", "selection": "specific", "grant_ids": ["change-assessment"]}]
+    platform, coordinator, owner, saved = _multi(installed, routes)
+    bucket = trial_cohort(owner.occurrence, trial["id"])
+    assert 0 < bucket < 9999
+    trial["basis_points"] = bucket + int(included)
+    save_policy(platform, "dispatch-test", saved["revision"],
+                {"schema_version": "sovite.route-policy/v1", "routes": routes}, actor="operator")
+    job = coordinator.admit(owner.occurrence, TASK)
+    assert job.grant_id == ("incident-forensics" if included else "change-assessment")
+
+
+def test_legacy_job_without_occurrence_cannot_enter_trial(installed):
+    now = time.time()
+    _, coordinator, deps, job = _setup(installed, route={"id": "trial-only", "selection": "specific",
+        "grant_ids": ["incident-forensics"], "trial": {"id": "legacy-refusal", "starts_at": now - 20,
+        "ends_at": now + 60, "basis_points": 10000}})
+    with pytest.raises(PlatformError):
+        coordinator.dispatch(job.id, _proof(job))
+    assert deps[1].calls == [] and deps[2].calls == 0
+
+
+def test_expired_captured_fallback_cannot_start_new_reservation(installed):
+    now = time.time()
+    trial = {"id": "fallback-expiry", "starts_at": now - 20, "ends_at": now + 5, "basis_points": 10000}
+    routes = [{"id": "general", "selection": "specific", "grant_ids": ["incident-forensics"]},
+              {"id": "trial-model", "selection": "specific", "grant_ids": ["change-assessment"], "trial": trial}]
+    _, coordinator, owner, _ = _multi(installed, routes)
+    observed = [now]
+    coordinator.clock = lambda: observed[0]
+    calls = []
+
+    def reserve(*, proof, key, evidence):
+        calls.append(evidence.grant_id)
+        observed[0] = now + 6
+        raise DispatchRefused("synthetic ordinary route refusal")
+
+    coordinator.budget.reserve = reserve
+    with pytest.raises(PlatformError, match="Every captured route"):
+        coordinator.admit(owner.occurrence, TASK)
+    assert calls == ["incident-forensics"]
+
+
 def test_trial_replay_keeps_captured_cohort_after_policy_edit(installed):
     now = time.time()
     trial = {"id": "replay-stable-trial", "starts_at": now - 10, "ends_at": now + 60,
@@ -738,6 +785,7 @@ def test_trial_replay_keeps_captured_cohort_after_policy_edit(installed):
     assert job.grant_id == "incident-forensics"
     save_policy(platform, "dispatch-test", saved["revision"],
                 {"schema_version": "sovite.route-policy/v1", "routes": routes[1:]}, actor="operator")
+    coordinator.clock = lambda: now + 120
     replay = coordinator.admit(owner.occurrence, TASK)
     assert replay.id == job.id and replay.grant_id == "incident-forensics"
     assert replay.resolved["dispatch_occurrence"]["policy_revision"] == saved["revision"]

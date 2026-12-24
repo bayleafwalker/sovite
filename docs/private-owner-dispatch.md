@@ -41,7 +41,10 @@ Composition requires four owner interfaces.
 
 Call `coordinator.admit(proof, task)` with a resolver-authenticated occurrence.
 The journal captures the immutable preference revision and ordered, qualified
-candidate identities. The scope of the logical occurrence includes the
+candidate identities. A captured trial candidate needs its window to remain
+active immediately before a fresh budget reserve. Expired ready candidates are
+skipped without a reserve; pending or held reservations retain their original
+identity and follow ordinary reconciliation. The scope of the logical occurrence includes the
 principal, workspace, repository, work item and occurrence ID. A changed
 payload, run, attempt or lease is rejected for the same occurrence. A positively
 refused reservation can advance to the next captured grant, including when the

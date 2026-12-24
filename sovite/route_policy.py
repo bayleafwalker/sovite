@@ -6,10 +6,10 @@ filtering information; they do not establish owner or provider qualification.
 """
 from __future__ import annotations
 
-import re
-import time
 import hashlib
 import json
+import re
+import time
 
 from .flow import FlowError, resolve_input_class
 from .policy import native_harness_kind
@@ -170,6 +170,7 @@ def _validate_observations(observations):
                   and offer["kind"] == "unit_cost_reduction"
                   and type(offer["reduction_percent"]) is int and 1 <= offer["reduction_percent"] <= 100
                   and _text(offer["provenance"]) and _text(offer["billing_basis"])
+                  and offer["billing_basis"].casefold() != "unknown"
                   and _timestamp(offer["observed_at"]) and _timestamp(offer["expires_at"])
                   and offer["observed_at"] < offer["expires_at"], "Invalid offer observation")
         grant_id = observation["grant_id"]
@@ -336,7 +337,12 @@ def preview(platform, document: dict, *, input_class: str | None = None,
                         authorization_denials[grant_id] = exc.code
                     else:
                         authorization_denials[grant_id] = None
-                reason = authorization_denials[grant_id] or trial_exclusion(route, evaluated_at) or _route_exclusion(
+                trial_reason = trial_exclusion(route, evaluated_at)
+                if trial_reason == "trial_occurrence_required":
+                    # A preview has no authenticated occurrence. Present an
+                    # otherwise eligible trial as conditional, never admitted.
+                    trial_reason = None
+                reason = authorization_denials[grant_id] or trial_reason or _route_exclusion(
                     route, model, harness, observation, generation, evaluated_at)
                 if reason:
                     exclusions.append({"route_id": route["id"], "grant_id": grant_id, "reason": reason})
@@ -348,7 +354,7 @@ def preview(platform, document: dict, *, input_class: str | None = None,
                     "model_id": model["id"], "provider_model": model["model"], "model_adapter": model["adapter"],
                     "harness_id": harness["id"], "harness_kind": harness["kind"],
                     "native_harness_kind": native_harness_kind(harness), "input_class": selected_class,
-                    "trial_eligibility": "conditional_occurrence_required" if "trial" in route else "not_applicable",
+                    **({"trial_eligibility": "conditional_occurrence_required"} if "trial" in route else {}),
                     "owner_admission": "permitted_at_observation",
                     "installation_qualification": installation_qualification,
                     "observation": projection, "observation_state": observation_state,

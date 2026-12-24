@@ -684,7 +684,7 @@ document.addEventListener("click",event=>{
     "toggle-menu":()=>{state.menuOpen=!state.menuOpen;$(".shell")?.classList.toggle("menu-open",state.menuOpen);button.setAttribute("aria-expanded",String(state.menuOpen));},
     "close-menu":()=>{state.menuOpen=false;$(".shell")?.classList.remove("menu-open");},
     "route-up":()=>reorderRoute(Number(button.dataset.index),-1),"route-down":()=>reorderRoute(Number(button.dataset.index),1),
-    "route-remove":()=>removeRoute(Number(button.dataset.index)),"route-clear-window":clearRouteWindow,"route-download":downloadRoutePolicy,
+    "route-remove":()=>removeRoute(Number(button.dataset.index)),"route-clear-window":clearRouteWindow,"route-clear-trial":clearRouteTrial,"route-download":downloadRoutePolicy,
     "route-load-current":()=>loadStoredPolicy(),"route-load-revision":()=>loadStoredPolicy($("#stored-route-revision")?.value),
     "route-more-revisions":loadMoreRouteRevisions,"route-more-names":loadMoreRoutePolicyNames,
     "route-download-preferences":downloadRoutePreferences,"route-preview-saved":()=>submitRoutePreview(null,true),
@@ -704,7 +704,7 @@ document.addEventListener("click",event=>{
   if(actions[action]){event.preventDefault();Promise.resolve(actions[action]()).catch(error=>notify(error.message||"The action could not be completed.",true));}
 });
 document.addEventListener("submit",event=>{
-  const handlers={"login-form":submitLogin,"new-job-form":submitJob,"reason-form":submitReason,"recipe-reason-form":submitRecipeReason,"route-add-form":addRoute,"route-window-form":setRouteWindow,
+  const handlers={"login-form":submitLogin,"new-job-form":submitJob,"reason-form":submitReason,"recipe-reason-form":submitRecipeReason,"route-add-form":addRoute,"route-window-form":setRouteWindow,"route-trial-form":setRouteTrial,
     "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview,"route-policy-save-form":saveStoredPolicy,"recipe-draft-form":submitRecipeDraft,"session-open-form":openSession,"session-turn-form":submitSessionTurn};
   const handler=handlers[event.target.id];if(handler){event.preventDefault();Promise.resolve().then(()=>handler(event.target)).catch(error=>notify(error.message,true));}
 });

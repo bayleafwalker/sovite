@@ -275,6 +275,15 @@ def test_offer_claim_does_not_qualify_unknown_or_unqualified_model(installed):
     assert result["exclusions"][0]["reason"] == "model_fitness_unqualified"
 
 
+def test_offer_requires_explicit_billing_basis(installed):
+    platform, _ = installed
+    grant = "implementer-grant"
+    offer = {"kind": "unit_cost_reduction", "reduction_percent": 50,
+             "provenance": "public offer page", "billing_basis": "unknown",
+             "observed_at": time.time() - 2, "expires_at": time.time() + 100}
+    assert api_preview(platform, document([grant], observations=[obs(platform, grant, offer=offer)])).status_code == 422
+
+
 @pytest.mark.parametrize("basis_points", [-1, 10001, True])
 def test_trial_basis_points_are_strict_integer_range(installed, basis_points):
     platform, _ = installed

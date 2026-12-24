@@ -76,6 +76,19 @@ try{
   await page.getByRole("button",{name:"Apply window",exact:true}).click();
   response=await preview();result=await response.json();assert.equal(result.candidates[0].grant_id,"incident-forensics");
   await page.getByText(/Expired at preview/).waitFor();
+  await page.getByText("Model trial",{exact:true}).click();
+  await page.selectOption("#route-trial-route","1");
+  await page.getByLabel("Trial ID",{exact:true}).fill("model-trial-a");
+  await page.getByLabel("Trial allocation (%)",{exact:true}).fill("50");
+  await page.getByLabel("Trial starts",{exact:true}).fill(time(-90));
+  await page.getByLabel("Trial ends",{exact:true}).fill(time(90));
+  await page.getByRole("button",{name:"Apply trial",exact:true}).click();
+  response=await preview();result=await response.json();
+  assert.equal(result.candidates.find(candidate=>candidate.grant_id==="change-assessment").trial_eligibility,"conditional_occurrence_required");
+  await page.getByText(/Conditional trial eligibility/).waitFor();
+  await page.getByText("Model trial",{exact:true}).click();
+  await page.getByRole("button",{name:"Clear trial",exact:true}).click();
+  assert.equal((await draft()).routes[1].trial,undefined);
   // Enter a real fixture observation including an XSS probe as literal text.
   await page.getByText("Submit an observation in the draft",{exact:true}).click();
   await page.selectOption("#route-observation-grant","incident-forensics");
