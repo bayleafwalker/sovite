@@ -546,7 +546,8 @@
             "enum": [
               "ollama",
               "native-subscription",
-              "provider-service"
+              "provider-service",
+              "operator-peer"
             ]
           },
           "identity_endpoint": {

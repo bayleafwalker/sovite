@@ -246,7 +246,7 @@ function viewCatalog() {
 function catalogFields(key,item) {
   const ref=(category,id)=>esc(refLabel(category,id));
   const fields={
-    models:[["Adapter",esc(item.adapter)],["Model",esc(item.model)],["Destination",ref("destinations",item.destination)],["Digest",item.digest?generationCode(item.digest):'<span class="muted">Not pinned</span>']],
+    models:[["Adapter",esc(item.adapter)],["Model",esc(item.model)],["Destination",ref("destinations",item.destination)],[item.identity_protocol==="operator-peer"?"Declared artifact digest":"Digest",item.digest?generationCode(item.digest):'<span class="muted">Not pinned</span>'],...(item.identity_protocol==="operator-peer"?[["Identity assurance","Operator-configured peer; enforced runtime witness required"]]:[])],
     harnesses:[["Kind",esc(item.kind)],["Version",esc(item.version||"Not declared")],["Capabilities",esc((item.capabilities||[]).join(", ")||"None declared")],["Digest",item.digest?generationCode(item.digest):'<span class="muted">Not pinned</span>']],
     agents:[["Harness",ref("harnesses",item.harness)],["Model",ref("models",item.model)],["Tools",esc((item.tools||[]).length)],["Step limit",esc(item.max_steps??"Runtime default")]],
     tools:[["Kind",esc(item.kind)],["Input → output",`${dataClass(item.input_class)} <span class="quiet">→</span> ${dataClass(item.output_class)}`],["Destination",ref("destinations",item.destination)],["Operations",esc((item.allowed_operations||[]).length)]],

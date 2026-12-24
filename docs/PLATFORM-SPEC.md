@@ -174,7 +174,7 @@ Retention is required on every declared destination, including unreferenced dest
 
 Gateway models cannot carry worker-selectable `endpoint`, `base_url`, `api_key_env`, `credential` or worker `tls_trust` configuration. Legacy `digest`, `identity_protocol` and `identity_endpoint` cannot coexist with the new gateway identity. An Ollama manifest digest is not a weight-file hash. Tool-agent bindings require Chat; the local Codex route requires an OpenAI-compatible Responses binding, including `agent-http` harnesses declaring the `native-codex` capability. The separate `codex-subscription` route uses native ChatGPT authentication and exact model selection. No protocol translation is implied. Connector roles pin helper and engine images in both modes.
 
-The migration reader accepts direct Ollama/OpenAI-compatible endpoints in v1alpha2 **development mode only**, using the legacy identity fields. New gateway identity/deadline fields without a connection are rejected. Enforced v1alpha2 requires gateway connections for those local/generic bindings. Explicit `codex-subscription`, `claude-subscription` and `opencode-go` bindings are also supported in self-hosted enforced installations with public-boundary destinations and the corresponding native or Go adapter. They declare provider/model service identity and do not claim verified immutable model weights. The narrower service-only hosting envelope still permits internal model-gateway connections only. See [subscription authentication and native limits](API_CONTRACT.md#native-authentication-and-provider-selection).
+The migration reader accepts generic direct Ollama/OpenAI-compatible endpoints in v1alpha2 **development mode only**, using the legacy identity fields. The explicit private `operator-peer` protocol described below requires independently attested runtime identity in enforced mode. New gateway identity/deadline fields without a connection are rejected. Enforced v1alpha2 requires gateway connections for those local/generic bindings. Explicit `codex-subscription`, `claude-subscription` and `opencode-go` bindings are also supported in self-hosted enforced installations with public-boundary destinations and the corresponding native or Go adapter. They declare provider/model service identity and do not claim verified immutable model weights. The narrower service-only hosting envelope still permits internal model-gateway connections only. See [subscription authentication and native limits](API_CONTRACT.md#native-authentication-and-provider-selection).
 
 Availability waiting uses the strict bundle-wide rule: when any v1alpha2 model declares a gateway connection, **every** grant must provide `availability_wait_seconds`, including disabled grants and grants targeting a development legacy binding. Omitted `on_outage` is treated as queue for this validation requirement, without inserting a value. There is no fallback or provisioning action.
 
@@ -544,3 +544,80 @@ Sovite owns admitted bindings, execution attempts, leases, fences, cancellation
 and execution-owner receipts. Sprintctl/Vuoro own Work and acceptance. Vuoro's
 [portable execution](https://github.com/bayleafwalker/vuoro/blob/main/docs/architecture/portable-execution.md)
 describes the Work-side runner boundary.
+
+### Private operator-peer model identity
+
+The `operator-peer` identity protocol is for an operator-owned private raw
+OpenAI-compatible Chat peer, such as the local-inference llama-swap relay
+managed by GitOps Nix (`modules/system/llm-inference/model-peer-proxy.py` and
+`modules/system/llm-inference/config.yaml`, with workstation enrollment under
+`hosts/workstation/resident-peer.nix`). Its
+model binding declares the exact `/v1` HTTPS base, served model ID, artifact
+SHA-256, bearer environment reference and pinned model trust reference. The
+model destination must be explicitly local/private, private-boundary and (for
+v1alpha2) operator-owned, with the exact peer host in its destination allowlist.
+The existing grant and data-class checks apply to its full resolved context.
+For example:
+
+```yaml
+adapter: openai-compatible
+wire_api: chat
+endpoint: https://peer.internal:8021/v1
+model: worker-fast
+destination: operator-peer-runtime
+identity_protocol: operator-peer
+digest: sha256:<exact-artifact-sha256>
+tls_trust: workstation
+api_key_env: MODEL_WORKSTATION_TOKEN
+```
+
+The raw worker uses the pinned PEM as its complete TLS trust store and ignores
+ambient proxy settings. Before each inference it reads the fixed `/v1/models`
+catalog, requiring unique exact model IDs and the expected
+`artifact_sha256` and `identity_assurance=operator-configured`. Every successful
+chat response must contain one matching `X-Model-Artifact-Sha256` and one
+`X-Model-Identity-Assurance: operator-configured`, plus the exact response model
+ID. The adapter verifies these before interpreting an answer or performing a
+requested tool action, including on later turns. Mismatch refuses the result.
+This protocol applies to the bounded `tool-agent` Chat path. Native CLI and
+external harnesses require a separate response-verification contract before
+using this identity protocol; existing legacy bindings retain their behavior.
+
+Development result metadata identifies the peer assurance as
+`operator-configured` and immutable weight verification as false. The relay's
+configured digest is an operator declaration, even when its catalog and
+response headers agree. Generic API digests still cannot authorize enforced
+execution.
+
+Enforced `operator-peer` execution requires an independently authenticated
+owner runtime witness, in addition to the deployment qualification. The
+injected `OperatorPeerWitnessResolver` is a private worker composition
+capability of `AdapterRunner` (the Worker already accepts an explicit runner).
+The default worker has no such resolver and refuses this protocol in enforced
+mode before any prompt. A trusted resolver must obtain current owner evidence
+for the actual running container/engine image, the model alias-to-artifact
+route, the read-only artifact's verified content digest and the serving runtime
+identity/epoch. It returns a `sovite.operator-peer-witness/v1` document with the
+exact job, grant, generation, input/context classes, compute/destination,
+endpoint, model identity, artifact digest, TLS anchor byte digest and worker
+fence digest. The witness includes its owner/runtime identity, runtime image
+and configuration digests, evidence digest, observation and expiry timestamps
+(at most 120 seconds apart). The witness is checked before sending each prompt
+and again before accepting its response. A changed runtime epoch, image,
+configuration or TLS pin during the job refuses continuation. Successful
+private artifact metadata records owner-attested runtime assurance; the worker
+itself has not read the weights file.
+
+The local-inference owner and GitOps Nix deployment must supply the actual
+independent witness implementation and its qualification. An owner-side
+observer with narrowly scoped access to the running engine/container and
+read-only model mount can verify actual image identity, mount identity and file
+bytes, then authenticate those observations to the worker through an enrolled
+read-only owner interface. The observer must bind the active relay/alias route
+and issue a new runtime epoch on any relevant serving change. The relay remains
+an unprivileged configured-identity bridge; its bearer and TLS key authorize
+only its existing inference routes. An independent witness must never be
+implemented by trusting the relay's static environment, sharing the observer's
+credential with the relay, or mounting the host Docker socket into the relay or
+worker. The owner adapter and continuous runtime-identity evidence require
+separate operational qualification before enabling an enforced binding.

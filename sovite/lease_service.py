@@ -20,6 +20,7 @@ from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
 from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
 from .native_permit import fenced_harness
+from .model_peer import PROTOCOL as OPERATOR_PEER
 from .provider_effects import route_allowed
 from .service import Platform, PlatformError, TERMINAL
 from .policy import native_codex_responses_external
@@ -445,6 +446,12 @@ class LeaseService:
             if not math.isfinite(deadline) or deadline <= now:
                 _fail("repository_run_deadline", 409, "Repository-run deadline has expired")
         recipe = self.platform.authorize_existing_job(session, job)
+        # The new peer protocol must use the exact installed raw-model route
+        # and class snapshot. A damaged persisted recipe cannot downgrade the
+        # identity protocol or redirect its dedicated peer credential.
+        if OPERATOR_PEER in (recipe["model"].get("identity_protocol"), job.resolved.get("model", {}).get("identity_protocol")):
+            if any(job.resolved.get(key) != value for key, value in recipe.items()):
+                _fail("authorization_revoked", 403, "Operator-peer execution binding is no longer current")
         check_execution_binding(self.platform, session, job)
         if not route_allowed(session, job.resolved, starting=starting):
             _fail("authorization_revoked", 403, "Provider route is unavailable while the program ledger governs spending")

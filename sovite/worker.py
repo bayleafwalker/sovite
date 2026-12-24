@@ -16,6 +16,7 @@ from .lease_service import CLAIM_LOCK, FinishRefused, LeaseService, replay_safe
 from .service import Platform
 from .policy import native_codex_responses_external
 from .native_permit import fenced_harness
+from .model_peer import PROTOCOL as OPERATOR_PEER
 
 log = logging.getLogger("sovite.worker")
 
@@ -108,7 +109,8 @@ class Worker:
             # this invocation; no runner-global state can be reset by a peer.
             token = native_dispatch_scope.set(dispatch)
             try:
-                kwargs = {"fence": captured_fence} if guarded else {}
+                peer = job.resolved.get("model", {}).get("identity_protocol") == OPERATOR_PEER
+                kwargs = {"fence": captured_fence} if guarded or peer else {}
                 operation = asyncio.create_task(self.runner.run(job.resolved, job.task, job.id, **kwargs))
             finally:
                 native_dispatch_scope.reset(token)
