@@ -1,7 +1,6 @@
 """Short-lived observations of an existing native execution lease."""
 import hashlib
 import os
-import re
 import secrets
 import time
 
@@ -13,14 +12,12 @@ from .db import Job, WorkerExecutionLease
 from .hosting import bounded_json
 from .lease_service import execution_owner_key
 from .native_permit import (
-    CHECK_PATH, MAX_PERMIT_MS, PERMIT_TOKEN, attempt_proof, body_digest, fenced_harness, valid_token,
+    CHECK_PATH, MAX_PERMIT_MS, PERMIT_TOKEN, attempt_proof, body_digest, fenced_harness, valid_check_payload, valid_token,
 )
 from .policy import native_harness_kind
 from .remote_execution import RemoteExecution
 
 
-_FIELDS = {"task_id": r"[A-Za-z0-9._:-]{1,64}", "proof": r"[0-9a-f]{64}",
-           "body_digest": r"[0-9a-f]{64}", "nonce": r"[0-9a-f]{32}"}
 _HEADERS = {"Cache-Control": "no-store"}
 
 
@@ -89,9 +86,7 @@ def install_routes(app, platform, settings):
                     return denied
                 raw.extend(chunk)
             body = bounded_json(bytes(raw), 512)
-            if (type(body) is not dict or body.keys() != _FIELDS.keys()
-                    or any(type(body[k]) is not str or not re.fullmatch(pattern, body[k])
-                           for k, pattern in _FIELDS.items())):
+            if not valid_check_payload(body):
                 return denied
             ttl = await run_in_threadpool(_check_owner, service, settings, body)
         except Exception:

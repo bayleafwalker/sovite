@@ -13,6 +13,18 @@ PROOF_HEADER = "Sovite-Attempt-Proof"
 CHECK_PATH = "/internal/native/v1/check"
 RUN_PATH = "/run-fenced"
 PERMIT_TOKEN = "SOVITE_NATIVE_PERMIT_TOKEN"
+PERMIT_SOCKET = "/recipient-permit/permit.sock"
+PERMIT_SOCKET_ENV = "SOVITE_NATIVE_PERMIT_SOCKET"
+PERMIT_LOCAL_TOKEN_DIGEST = "recipient_token_sha256"
+CHECK_FIELDS = {"task_id": r"[A-Za-z0-9._:-]{1,64}", "proof": r"[0-9a-f]{64}",
+                "body_digest": r"[0-9a-f]{64}", "nonce": r"[0-9a-f]{32}"}
+
+
+def valid_check_payload(body, *, local=False):
+    fields = {**CHECK_FIELDS, PERMIT_LOCAL_TOKEN_DIGEST: r"[0-9a-f]{64}"} if local else CHECK_FIELDS
+    return (type(body) is dict and body.keys() == fields.keys()
+            and all(type(body[key]) is str and re.fullmatch(pattern, body[key])
+                    for key, pattern in fields.items()))
 
 
 def valid_token(value: str) -> bool:

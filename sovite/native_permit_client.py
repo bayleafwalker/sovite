@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import secrets
 import ssl
+import stat
 from urllib.parse import urlsplit
 
 import httpx
 
 from .adapters import RuntimeFailure
 from .hosting import bounded_json
-from .native_permit import (CHECK_PATH, MAX_PERMIT_MS, PERMIT_TOKEN, RUN_PATH,
+from .native_permit import (CHECK_PATH, MAX_PERMIT_MS, PERMIT_LOCAL_TOKEN_DIGEST,
+                            PERMIT_SOCKET, PERMIT_SOCKET_ENV, PERMIT_TOKEN, RUN_PATH,
                             body_digest, fenced_harness, valid_token)
 
 
@@ -32,11 +35,22 @@ class PermitClient:
         origin = os.environ.get("SOVITE_NATIVE_PERMIT_ORIGIN", "")
         token = os.environ.get(PERMIT_TOKEN, "")
         ca = os.environ.get("SOVITE_NATIVE_PERMIT_CA", "")
+        socket_path = os.environ.get(PERMIT_SOCKET_ENV, "")
         if not fenced_harness(harness):
-            if (origin or token or ca or urlsplit(harness.get("endpoint", "")).path == RUN_PATH):
+            if (origin or token or ca or socket_path or urlsplit(harness.get("endpoint", "")).path == RUN_PATH):
                 raise ValueError("Native permit settings require the fixed fenced harness endpoint")
             return None
-        if not valid_token(token) or token == harness_token:
+        if socket_path:
+            if socket_path != PERMIT_SOCKET or origin or token or ca:
+                raise ValueError("Fenced harness requires the fixed separate permit socket without owner credentials")
+            return LocalPermitClient(socket_path, harness_token)
+        if token == harness_token:
+            raise ValueError("Fenced harness requires a dedicated native permit token")
+        return cls.owner_configured(origin, token, ca)
+
+    @classmethod
+    def owner_configured(cls, origin, token, ca):
+        if not valid_token(token):
             raise ValueError("Fenced harness requires a dedicated native permit token")
         if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", origin):
             raise ValueError("Fenced harness requires an HTTPS permit origin")
@@ -52,25 +66,61 @@ class PermitClient:
             raise ValueError("Fenced harness owner CA pin is unavailable") from None
         return cls(origin, token, context)
 
+    def matches_token_digest(self, digest):
+        return secrets.compare_digest(hashlib.sha256(self._token.encode()).hexdigest(), digest)
+
+    def ready(self):
+        return True
+
     async def check(self, task_id, digest, proof):
-        nonce = secrets.token_hex(16)
-        payload = {"task_id": task_id, "body_digest": digest, "proof": proof, "nonce": nonce}
-        headers = {"Authorization": "Bearer " + self._token, "Accept-Encoding": "identity"}
-        async with httpx.AsyncClient(verify=self.verify, transport=self.transport,
-                                     timeout=1.0, trust_env=False, follow_redirects=False) as client:
-            async with client.stream("POST", self.url, json=payload, headers=headers) as response:
-                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+        payload = _check_payload(task_id, digest, proof)
+        return await _request_check(self.url, payload, self.verify, self.transport,
+                                    {"Authorization": "Bearer " + self._token})
+
+
+def _check_payload(task_id, digest, proof):
+    return {"task_id": task_id, "body_digest": digest, "proof": proof, "nonce": secrets.token_hex(16)}
+
+
+async def _request_check(url, payload, verify, transport, headers):
+    async with httpx.AsyncClient(verify=verify, transport=transport,
+                                 timeout=1.0, trust_env=False, follow_redirects=False) as client:
+        async with client.stream("POST", url, json=payload,
+                                 headers={**headers, "Accept-Encoding": "identity"}) as response:
+            if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                raise PermitDenied()
+            data = bytearray()
+            async for part in response.aiter_bytes():
+                if len(data) + len(part) > 256:
                     raise PermitDenied()
-                data = bytearray()
-                async for part in response.aiter_bytes():
-                    if len(data) + len(part) > 256:
-                        raise PermitDenied()
-                    data.extend(part)
-        reply = bounded_json(bytes(data), 256)
-        if (type(reply) is not dict or set(reply) != {"nonce", "ttl_ms"} or reply["nonce"] != nonce
-                or type(reply["ttl_ms"]) is not int or not 0 < reply["ttl_ms"] <= MAX_PERMIT_MS):
+                data.extend(part)
+    reply = bounded_json(bytes(data), 256)
+    if (type(reply) is not dict or set(reply) != {"nonce", "ttl_ms"} or reply["nonce"] != payload["nonce"]
+            or type(reply["ttl_ms"]) is not int or not 0 < reply["ttl_ms"] <= MAX_PERMIT_MS):
+        raise PermitDenied()
+    return reply["ttl_ms"]
+
+
+class LocalPermitClient:
+    """Fixed pod-local Unix socket. No owner credential or owner endpoint."""
+
+    def __init__(self, path, harness_token):
+        self.path = path
+        self._recipient_digest = hashlib.sha256(harness_token.encode()).hexdigest()
+
+    def ready(self):
+        try:
+            return stat.S_ISSOCK(os.stat(self.path, follow_symlinks=False).st_mode)
+        except OSError:
+            return False
+
+    async def check(self, task_id, digest, proof):
+        if not self.ready():
             raise PermitDenied()
-        return reply["ttl_ms"]
+        payload = _check_payload(task_id, digest, proof)
+        payload[PERMIT_LOCAL_TOKEN_DIGEST] = self._recipient_digest
+        return await _request_check("http://native-permit" + CHECK_PATH, payload, True,
+                                    httpx.AsyncHTTPTransport(uds=self.path, trust_env=False), {})
 
 
 class Attempt:

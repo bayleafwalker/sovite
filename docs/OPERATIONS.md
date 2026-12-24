@@ -828,3 +828,12 @@ Optional native Claude and OpenCode build targets consume the reviewed
 digest-pinned Nix tool supplies. Tool supply checks establish executable
 identity and readiness; provider access and separate guest credentials require
 site qualification.
+
+### Candidate 0.1.31
+
+Use the [remote operations console CLI](operations/remote-console.md) with
+the same private HTTPS owner and exact revision-bound requests as the browser.
+The optional separate-container native recipient profile holds the TLS key
+and check-only owner permit token outside the recipient container. The
+[guest boundary design](native-recipient-guest-boundary.md) identifies the
+remaining separate guest, ledger and provider-account isolation qualification.

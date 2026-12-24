@@ -44,6 +44,11 @@ spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
       {{- if .Values.nativePermit.enabled }}
+      # Secret holders have separate PID and mount namespaces. Only the Unix
+      # socket is shared with the native recipient, mounted read-only there.
+      shareProcessNamespace: false
+      hostPID: false
+      hostNetwork: false
       # Cilium allows exact service FQDNs; avoid Rust DNS search expansion first.
       dnsConfig: {options: [{name: ndots, value: "1"}]}
       {{- end }}
@@ -70,8 +75,8 @@ spec:
           image: {{ include "sovite.image" .Values.nativeHarness.image | quote }}
           command: [uvicorn]
           {{- if .Values.nativePermit.enabled }}
-          args: [sovite.harness_api:create_app, --factory, --host, 0.0.0.0, --port, "8443", --ssl-certfile, /harness-tls/tls.crt, --ssl-keyfile, /harness-tls/tls.key]
-          ports: [{name: https, containerPort: 8443}]
+          args: [sovite.harness_api:create_app, --factory, --host, 127.0.0.1, --port, "8090"]
+          ports: [{name: http-internal, containerPort: 8090}]
           {{- else }}
           args: [sovite.harness_api:create_app, --factory, --host, 0.0.0.0, --port, "8090"]
           ports: [{name: http, containerPort: 8090}]
@@ -92,11 +97,7 @@ spec:
                 {{- end }}
             {{- if .Values.nativePermit.enabled }}
             - {name: SOVITE_NATIVE_QUALIFICATION_ONLY, value: "1"}
-            - {name: SOVITE_NATIVE_PERMIT_ORIGIN, value: {{ printf "https://%s-control.%s.svc.%s:8443" (include "sovite.fullname" .) .Release.Namespace .Values.networkPolicy.clusterDomain | quote }} }
-            - {name: SOVITE_NATIVE_PERMIT_CA, value: /owner-trust/ca.crt}
-            - name: SOVITE_NATIVE_PERMIT_TOKEN
-              valueFrom:
-                secretKeyRef: {name: {{ .Values.nativePermit.permitTokenSecret }}, key: token}
+            - {name: SOVITE_NATIVE_PERMIT_SOCKET, value: /recipient-permit/permit.sock}
             {{- end }}
             {{- with include "sovite.modelCredentialEnv" . }}{{ . | nindent 12 }}{{- end }}
             {{- with include "sovite.modelTrustEnv" . }}{{ . | nindent 12 }}{{- end }}
@@ -104,8 +105,16 @@ spec:
           resources: {{ toYaml .Values.nativeHarness.resources | nindent 12 }}
           securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           {{- if .Values.nativePermit.enabled }}
-          readinessProbe: {httpGet: {scheme: HTTPS, path: /health/ready, port: https}, initialDelaySeconds: 10, periodSeconds: 10}
-          livenessProbe: {httpGet: {scheme: HTTPS, path: /health/live, port: https}, initialDelaySeconds: 30, periodSeconds: 20}
+          readinessProbe:
+            exec: {command: [python, -c, "import http.client; c=http.client.HTTPConnection('127.0.0.1', 8090, timeout=2); c.request('GET', '/health/ready'); assert c.getresponse().status == 200"]}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            exec: {command: [python, -c, "import http.client; c=http.client.HTTPConnection('127.0.0.1', 8090, timeout=2); c.request('GET', '/health/live'); assert c.getresponse().status == 200"]}
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 3
           {{- else }}
           readinessProbe: {httpGet: {path: /health/ready, port: http}, initialDelaySeconds: 10, periodSeconds: 10}
           livenessProbe: {httpGet: {path: /health/live, port: http}, initialDelaySeconds: 30, periodSeconds: 20}
@@ -116,8 +125,7 @@ spec:
             - {name: tmp, mountPath: /tmp}
             - {name: native-home, mountPath: /native-home}
             {{- if .Values.nativePermit.enabled }}
-            - {name: harness-tls, mountPath: /harness-tls, readOnly: true}
-            - {name: owner-trust, mountPath: /owner-trust, readOnly: true}
+            - {name: recipient-permit, mountPath: /recipient-permit, readOnly: true}
             {{- end }}
             {{- if .Values.modelTrust }}
             - {name: model-trust, mountPath: /model-trust, readOnly: true}
@@ -130,6 +138,44 @@ spec:
               subPath: {{ .Values.nativeHarness.workspace.subPath | quote }}
               {{- end }}
             {{- end }}
+        {{- if .Values.nativePermit.enabled }}
+        - name: native-recipient-tls
+          image: {{ .Values.nativePermit.verifierImage | quote }}
+          command: [nginx]
+          args: [-c, /etc/nginx/native-recipient.conf, -g, "daemon off;"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          ports: [{name: https, containerPort: 8443}]
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+          readinessProbe: {httpGet: {scheme: HTTPS, path: /health/ready, port: https}, periodSeconds: 10}
+          livenessProbe: {httpGet: {scheme: HTTPS, path: /healthz, port: https}, periodSeconds: 20}
+          volumeMounts:
+            - {name: recipient-tls-nginx, mountPath: /etc/nginx/native-recipient.conf, subPath: nginx.conf, readOnly: true}
+            - {name: harness-tls, mountPath: /harness-tls, readOnly: true}
+            - {name: recipient-nginx-tmp, mountPath: /tmp}
+        - name: native-recipient-permit
+          image: {{ include "sovite.image" .Values.image | quote }}
+          command: [python, -m, sovite.native_permit_relay]
+          env:
+            - {name: SOVITE_NATIVE_PERMIT_SOCKET, value: /recipient-permit/permit.sock}
+            - {name: SOVITE_NATIVE_PERMIT_ORIGIN, value: {{ printf "https://%s-control.%s.svc.%s:8443" (include "sovite.fullname" .) .Release.Namespace .Values.networkPolicy.clusterDomain | quote }} }
+            - {name: SOVITE_NATIVE_PERMIT_CA, value: /owner-trust/ca.crt}
+            - name: SOVITE_NATIVE_PERMIT_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.nativePermit.permitTokenSecret }}, key: token}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 256Mi}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+          readinessProbe:
+            exec: {command: [python, -c, "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect('/recipient-permit/permit.sock'); s.close()"]}
+            periodSeconds: 10
+            timeoutSeconds: 2
+          volumeMounts:
+            - {name: recipient-permit, mountPath: /recipient-permit}
+            - {name: owner-trust, mountPath: /owner-trust, readOnly: true}
+        {{- end }}
       volumes:
         - name: bundle
           configMap:
@@ -140,6 +186,10 @@ spec:
         - {name: tmp, emptyDir: {sizeLimit: 256Mi}}
         - {name: native-home, emptyDir: {sizeLimit: 256Mi}}
         {{- if .Values.nativePermit.enabled }}
+        - name: recipient-tls-nginx
+          configMap: {name: {{ $name }}-native-recipient-tls}
+        - {name: recipient-nginx-tmp, emptyDir: {sizeLimit: 16Mi}}
+        - {name: recipient-permit, emptyDir: {sizeLimit: 1Mi}}
         - name: harness-tls
           secret: {secretName: {{ .Values.nativePermit.harnessTlsSecret }}, defaultMode: 0440}
         - name: owner-trust

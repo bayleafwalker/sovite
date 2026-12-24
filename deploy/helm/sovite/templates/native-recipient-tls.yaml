@@ -1,0 +1,65 @@
+{{- if .Values.nativePermit.enabled -}}
+{{- $name := include "sovite.fullname" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-native-recipient-tls
+  labels: {{ include "sovite.labels" . | nindent 4 }}
+data:
+  nginx.conf: |-
+    worker_processes 1;
+    pid /tmp/nginx.pid;
+    error_log stderr warn;
+    events { worker_connections 128; }
+    http {
+      access_log off;
+      client_body_temp_path /tmp/client_body;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      proxy_http_version 1.1;
+      proxy_set_header Host $host;
+      proxy_set_header Connection "";
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_connect_timeout 1s;
+      proxy_next_upstream off;
+      proxy_buffering off;
+      proxy_request_buffering off;
+      server {
+        listen 8443 ssl;
+        server_name {{ $name }}-native-harness.{{ .Release.Namespace }}.svc.{{ .Values.networkPolicy.clusterDomain }};
+        ssl_certificate /harness-tls/tls.crt;
+        ssl_certificate_key /harness-tls/tls.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        location = /healthz { return 200 'ok'; }
+        location = /health/ready {
+          if ($request_uri != "/health/ready") { return 404; }
+          limit_except GET { deny all; }
+          proxy_pass http://127.0.0.1:8090/health/ready;
+          proxy_read_timeout 3s;
+        }
+        location = /health/live {
+          if ($request_uri != "/health/live") { return 404; }
+          limit_except GET { deny all; }
+          proxy_pass http://127.0.0.1:8090/health/live;
+          proxy_read_timeout 3s;
+        }
+        location = /run-fenced {
+          if ($request_uri != "/run-fenced") { return 404; }
+          limit_except POST { deny all; }
+          proxy_pass http://127.0.0.1:8090/run-fenced;
+          client_max_body_size 70000;
+          proxy_read_timeout 3610s;
+        }
+        location = /cancel {
+          if ($request_uri != "/cancel") { return 404; }
+          limit_except POST { deny all; }
+          proxy_pass http://127.0.0.1:8090/cancel;
+          client_max_body_size 4096;
+          proxy_read_timeout 10s;
+        }
+        location / { return 404; }
+      }
+    }
+{{- end }}

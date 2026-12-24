@@ -197,6 +197,7 @@ jobs:
           tests/test_operator_peer_witness.py tests/test_operator_peer_scope.py tests/test_operator_peer_witness_owner.py
           tests/test_provider_effects.py
           tests/test_native_permit_owner.py tests/test_native_permit_outcomes.py
+          tests/test_native_permit_relay.py tests/test_operations_cli.py
           tests/test_helper_admin_api.py tests/test_helper_readiness.py
           tests/test_setup_api.py tests/test_resource_gateway_integration.py
           tests/test_resource_owner_low_clearance.py tests/test_resource_owner_poll_progress.py
