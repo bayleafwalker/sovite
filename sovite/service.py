@@ -195,7 +195,8 @@ class Platform:
             if occurrence is not None:
                 from .operator_recipes import check_binding
                 check_binding(self, session, occurrence, grant_id=row.grant_id, task=row.task,
-                              input_class=recipe["input_class"], expected_generation=row.generation)
+                              input_class=recipe["input_class"], expected_generation=row.generation,
+                              caller=row.caller)
             if purpose == "active":
                 currentness.check_job(self, row, recipe, authorization_started_at=started)
             source_release = row.resolved.get("source_release")
@@ -337,9 +338,14 @@ class Platform:
                 raise PlatformError("invalid_repository_run", "Repository-run owner binding is invalid", 422)
             request["repository_run"] = repository_run
         if operator_occurrence is not None:
-            if not is_operator or caller != "operator" or any(value is not None for value in (
+            owner_metadata = isinstance(operator_occurrence, dict)
+            operator_path = (owner_metadata and is_operator and caller == "operator"
+                             and "review_packet" not in operator_occurrence)
+            packet_path = (not is_operator and isinstance(operator_occurrence, dict)
+                           and isinstance(operator_occurrence.get("review_packet"), dict))
+            if not (operator_path or packet_path) or any(value is not None for value in (
                     workflow_binding, repository_run, source_release, transfer_id, previous_attempt, selection_reason)):
-                raise PlatformError("invalid_operator_occurrence", "Operator occurrence requires a direct operator submission", 422)
+                raise PlatformError("invalid_operator_occurrence", "Occurrence metadata is restricted to its owner admission path", 422)
             from .operator_recipes import occurrence_identity
             try:
                 if idempotency_key != digest(occurrence_identity(operator_occurrence)):
@@ -372,7 +378,8 @@ class Platform:
                 if operator_occurrence is not None:
                     from .operator_recipes import check_admission
                     check_admission(self, session, operator_occurrence, grant_id=grant_id,
-                                    task=task, input_class=input_class, expected_generation=expected_generation)
+                                    task=task, input_class=input_class, expected_generation=expected_generation,
+                                    caller=caller)
                 if workflow_binding is not None:
                     selected = self._check_workflow_binding(session, workflow_binding, workflow_role)
                     if selected["grant_id"] != grant_id or selected["input_class"] != input_class:

@@ -56,6 +56,11 @@ class OperatorOccurrence(OperatorRecipeBinding):
     source_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 
 
+class ReviewPacketOccurrence(OperatorOccurrence):
+    packet: dict
+    packet_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
 class OperatorRecipePause(OperatorRecipeBinding):
     reason: str = Field(min_length=1, max_length=500)
 
@@ -736,6 +741,17 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         from .operator_recipes import run_occurrence
         row = run_occurrence(platform, recipe_id, body.model_dump(), actor=auth[0])
         return job_dict(row, detail=True)
+
+    @app.post("/api/operator-recipes/{recipe_id}/review-packets", status_code=201)
+    async def review_packet_occurrence(recipe_id: str, body: ReviewPacketOccurrence, auth=Depends(identity)):
+        if auth[1] != "caller":
+            raise PlatformError("forbidden", "A named collector caller is required", 403)
+        from .operator_recipes import run_review_occurrence
+        from .results import result_status
+        values = body.model_dump()
+        packet, packet_digest = values.pop("packet"), values.pop("packet_digest")
+        row = run_review_occurrence(platform, recipe_id, values, packet, packet_digest, caller=auth[0])
+        return result_status(platform, row.receipt, auth[0])
 
     @app.post("/api/operator-recipes/{recipe_id}/pause")
     async def pause_recipe(recipe_id: str, body: OperatorRecipePause, auth=Depends(operator)):

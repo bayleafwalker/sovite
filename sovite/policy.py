@@ -215,6 +215,14 @@ SCHEMA = {
                     "source_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$(?!\n)"},
                     "schedule_utc": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"},
                     "event_enabled": {"type": "boolean"},
+                    "review_packet": obj(["caller", "cluster_uid", "source_name", "collector_version",
+                                             "collector_source_digest", "max_age_seconds"], {
+                        "caller": ID, "cluster_uid": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "source_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "collector_version": {"const": "appservice-update-review/exact-basis-v1"},
+                        "collector_source_digest": DIGEST,
+                        "max_age_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    }),
                 })},
             **{key: {"type": "array", "items": definition, "maxItems": 1000}
                for key, definition in DEFINITIONS.items()},
@@ -591,6 +599,17 @@ def validate_bundle(bundle: dict) -> dict:
             check_role_input(bundle, recipe["grant_id"], recipe["input_class"])
         except FlowError as exc:
             _fail(f"{recipe['id']}: {exc}")
+        packet = recipe.get("review_packet")
+        if packet is not None:
+            grant = idx["grants"][recipe["grant_id"]]
+            if packet["caller"] not in grant["callers"]:
+                _fail(f"{recipe['id']}: review packet caller must already be named by its grant")
+            if grant.get("tools"):
+                _fail(f"{recipe['id']}: review packet admission requires a fixed no-tools grant")
+            if "restricted_class" not in bundle:
+                _fail(f"{recipe['id']}: review packet admission requires an installed restricted class")
+            if recipe["input_class"] != bundle["restricted_class"]:
+                _fail(f"{recipe['id']}: review packet input must use the installed restricted class")
     if bundle.get("default_profile"):
         ref("profiles", bundle["default_profile"], "default_profile")
     try:

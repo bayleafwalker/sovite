@@ -7,6 +7,7 @@ crash window between recording a trigger and admitting its task.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -66,6 +67,104 @@ def _assert_binding(recipe: dict, binding: dict) -> None:
 def occurrence_identity(binding: dict) -> dict:
     return {key: binding[key] for key in (
         "recipe_id", "recipe_revision", "target_id", "target_enrollment_revision", "trigger", "trigger_id")}
+
+
+def _utc(value):
+    if not isinstance(value, str) or not (value.endswith("Z") or value.endswith("+00:00")):
+        raise ValueError("timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("timestamp")
+    return parsed.astimezone(timezone.utc)
+
+
+def _packet_bytes(packet):
+    try:
+        return json.dumps(packet, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError):
+        raise PlatformError("review_packet_invalid", "The review packet is not compact UTF-8 JSON", 422) from None
+
+
+def _validate_review_packet(recipe, binding, packet, packet_digest, *, fresh=False):
+    config = recipe.get("review_packet")
+    if config is None:
+        raise PlatformError("review_packet_unavailable", "This recipe does not accept review packets", 403)
+    if not isinstance(packet, dict):
+        raise PlatformError("review_packet_invalid", "The review packet or digest is invalid", 422)
+    raw = _packet_bytes(packet)
+    if packet_digest != "sha256:" + hashlib.sha256(raw).hexdigest() or len(raw) > 65536:
+        raise PlatformError("review_packet_invalid", "The review packet or digest is invalid", 422)
+    try:
+        if (packet["schema"] != "appservice.update-review.v1"
+                or packet["collector"]["observation_kind"] != "live"
+                or packet["collector"]["version"] != config["collector_version"]
+                or packet["collector"]["source_digest"] != config["collector_source_digest"]
+                or packet["runtime"]["cluster_uid"] != config["cluster_uid"]
+                or packet["runtime"]["source_name"] != config["source_name"]
+                or packet["runtime"]["source_artifact_stable"] is not True
+                or not isinstance(packet["runtime"]["kustomizations"], list)
+                or not isinstance(packet["runtime"]["images"], list)
+                or not isinstance(packet["runtime"]["scanner_coverage"], dict)
+                or packet["git"]["base"] != recipe.get("source_revision")
+                or packet["git"]["head"] != binding.get("source_revision")
+                or packet["git"]["policy_basis"]["revision"] != packet["git"]["base"]
+                or packet["git"]["policy_basis"]["role"] != "supplied_comparison_basis"
+                or packet["git"]["head_policy"]["revision"] != packet["git"]["head"]):
+            raise ValueError("binding")
+        for path in (("git", "base"), ("git", "head"),
+                     ("runtime", "source_artifact_before"), ("runtime", "source_artifact_after")):
+            value = packet
+            for key in path:
+                value = value[key]
+            if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{40}", value) is None:
+                raise ValueError("sha")
+        for value in (packet["git"]["policy_basis"]["policy_digest"],
+                      packet["git"]["policy_basis"]["exceptions_digest"],
+                      packet["git"]["head_policy"]["policy_digest"],
+                      packet["git"]["head_policy"]["exceptions_digest"]):
+            if not isinstance(value, str) or re.fullmatch(r"sha256:[a-f0-9]{64}", value) is None:
+                raise ValueError("policy digest")
+        if (type(packet["git"]["head_policy"]["policy_changed"]) is not bool
+                or type(packet["git"]["head_policy"]["exceptions_changed"]) is not bool):
+            raise ValueError("policy change flags")
+        now = datetime.now(timezone.utc)
+        started = _utc(packet["collector"]["started_at"])
+        finished = _utc(packet["collector"]["finished_at"])
+        generated = _utc(packet["generated_at"])
+        if (packet["runtime"]["source_artifact_before"] != packet["runtime"]["source_artifact_after"]
+                or not started <= finished <= generated <= now
+                or (fresh and (now - generated).total_seconds() > config["max_age_seconds"])):
+            raise ValueError("freshness")
+    except (KeyError, TypeError, ValueError):
+        raise PlatformError("review_packet_invalid", "The review packet does not match the configured live evidence binding", 422) from None
+
+
+def run_review_occurrence(platform, recipe_id, binding, packet, packet_digest, *, caller):
+    _private(platform)
+    generation = binding.get("expected_generation")
+    with platform.db.sessions() as session:
+        row = session.get(BundleRevision, generation)
+        if row is None:
+            raise PlatformError("configuration_missing", "The recipe generation is unavailable", 404)
+        recipe = _get_recipe(row.bundle, recipe_id)
+    config = recipe.get("review_packet")
+    if not config or config["caller"] != caller:
+        raise PlatformError("forbidden", "The named collector caller is not authorized for this recipe", 403)
+    if not isinstance(packet, dict):
+        raise PlatformError("review_packet_invalid", "The review packet must be a JSON object", 422)
+    occurrence, task = _prepare(recipe, generation, binding)
+    occurrence.update(review_packet={"version": packet["schema"], "digest": packet_digest,
+                                    "generated_at": packet["generated_at"], "packet": packet})
+    task = json.dumps({"instructions": recipe["task"], "target": recipe["target"],
+                       "source_revision": occurrence["source_revision"], "source_basis": occurrence["source_basis"],
+                       "review_packet": packet}, ensure_ascii=False, separators=(",", ":"))
+    key = digest(occurrence_identity(occurrence))
+    return platform.submit(recipe["grant_id"], task, caller, key, recipe["input_class"],
+                           is_operator=False, expected_generation=generation,
+                           operator_occurrence=occurrence)
 
 
 def _prepare(recipe: dict, generation: str, binding: dict) -> tuple[dict, str]:
@@ -130,7 +229,8 @@ def run_occurrence(platform, recipe_id: str, binding: dict, *, actor: str = "ope
 
 
 def check_binding(platform, session, occurrence: dict, *, grant_id: str, task: str,
-                  input_class: str | None, expected_generation: str | None) -> dict:
+                  input_class: str | None, expected_generation: str | None,
+                  caller: str | None = None) -> dict:
     """Check the exact recipe provenance and task at the owner boundary."""
     _private(platform)
     bundle, generation = platform.active(session)
@@ -140,6 +240,17 @@ def check_binding(platform, session, occurrence: dict, *, grant_id: str, task: s
         raise PlatformError("recipe_binding_mismatch", "Occurrence provenance is invalid")
     recipe = _get_recipe(bundle, occurrence.get("recipe_id"))
     expected, expected_task = _prepare(recipe, generation, occurrence)
+    packet_record = occurrence.get("review_packet")
+    if recipe.get("review_packet") is not None:
+        if caller is not None and recipe["review_packet"]["caller"] != caller:
+            raise PlatformError("recipe_binding_mismatch", "Review packet caller differs from its enrollment")
+        if not isinstance(packet_record, dict) or set(packet_record) != {"version", "digest", "generated_at", "packet"}:
+            raise PlatformError("recipe_binding_mismatch", "Review packet provenance is invalid")
+        _validate_review_packet(recipe, occurrence, packet_record["packet"], packet_record["digest"])
+        expected["review_packet"] = packet_record
+        expected_task = json.dumps({"instructions": recipe["task"], "target": recipe["target"],
+            "source_revision": expected["source_revision"], "source_basis": expected["source_basis"],
+            "review_packet": packet_record["packet"]}, ensure_ascii=False, separators=(",", ":"))
     if (expected != occurrence or task != expected_task or recipe["grant_id"] != grant_id
             or recipe["input_class"] != input_class):
         raise PlatformError("recipe_binding_mismatch", "The occurrence does not match the installed recipe")
@@ -147,10 +258,15 @@ def check_binding(platform, session, occurrence: dict, *, grant_id: str, task: s
 
 
 def check_admission(platform, session, occurrence: dict, *, grant_id: str, task: str,
-                    input_class: str | None, expected_generation: str | None) -> None:
+                    input_class: str | None, expected_generation: str | None,
+                    caller: str | None = None) -> None:
     """Revalidate under Platform.submit's authority lock, after replay lookup."""
     recipe = check_binding(platform, session, occurrence, grant_id=grant_id, task=task,
-                           input_class=input_class, expected_generation=expected_generation)
+                           input_class=input_class, expected_generation=expected_generation,
+                           caller=caller)
+    if recipe.get("review_packet") is not None:
+        record = occurrence["review_packet"]
+        _validate_review_packet(recipe, occurrence, record["packet"], record["digest"], fresh=True)
     if _paused(session, recipe["id"])["paused"]:
         raise PlatformError("recipe_paused", "The recipe is paused", 403)
     if occurrence["trigger"] == "schedule" and scheduled_slot(recipe) != occurrence["trigger_id"]:
@@ -210,12 +326,19 @@ def list_recipes(platform, *, actor: str) -> dict:
                           "schedule_utc": recipe.get("schedule_utc"),
                           "current_slot": scheduled_slot(recipe),
                           "event_enabled": recipe.get("event_enabled", False),
-                          "availability": "paused" if pause["paused"] else "unavailable" if code else "available",
+                          "availability": ("paused" if pause["paused"] else "unavailable" if code else
+                                           "collector_required" if recipe.get("review_packet") else "available"),
                           "pause": pause, "admission_error": code, "preview": preview})
         recent = session.scalars(select(Job).where(
             Job.resolved["operator_occurrence"]["schema"].as_string() == SCHEMA)
             .order_by(Job.created_at.desc(), Job.id).limit(100)).all()
-        occurrences = [{**row.resolved["operator_occurrence"], "job": job_dict(row)} for row in recent]
+        occurrences = []
+        for row in recent:
+            occurrence = dict(row.resolved["operator_occurrence"])
+            evidence = occurrence.get("review_packet")
+            if evidence:
+                occurrence["review_packet"] = {key: evidence[key] for key in ("version", "digest", "generated_at")}
+            occurrences.append({**occurrence, "job": job_dict(row)})
     return {"items": items, "occurrences": occurrences, "availability": "available",
             "scheduler_enabled": platform.settings.operator_recipes_scheduler_enabled}
 

@@ -12,6 +12,7 @@ import uuid
 
 import pytest
 import yaml
+import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
 
@@ -112,6 +113,119 @@ def test_manual_occurrence_smoke_and_private_provenance(installed):
         assert len(occurrences) == 1 and occurrences[0]["job"]["status"] == "completed"
         assert occurrences[0]["trigger_id"] == "run-1"
         assert platform.db.verify_audit()["valid"]
+
+
+def _review_packet(now=None, *, kind="live", head=HEAD, cluster="cluster-fixture", source="flux-system/cluster"):
+    now = now or datetime.now(timezone.utc)
+    stamp = now.isoformat().replace("+00:00", "Z")
+    packet = {"schema": "appservice.update-review.v1", "generated_at": stamp,
+        "git": {"base": HEAD, "head": head,
+                "policy_basis": {"revision": HEAD, "policy_digest": "sha256:" + "1" * 64,
+                    "exceptions_digest": "sha256:" + "2" * 64, "role": "supplied_comparison_basis"},
+                "head_policy": {"revision": head, "policy_digest": "sha256:" + "3" * 64,
+                    "exceptions_digest": "sha256:" + "4" * 64, "policy_changed": False,
+                    "exceptions_changed": False}},
+        "runtime": {"cluster_uid": cluster, "source_name": source,
+            "source_artifact_before": "a" * 40, "source_artifact_after": "a" * 40,
+            "source_artifact_stable": True, "kustomizations": [], "images": [], "scanner_coverage": {}},
+        "collector": {"observation_kind": kind, "started_at": stamp, "finished_at": stamp,
+            "version": "appservice-update-review/exact-basis-v1", "source_digest": "sha256:" + "5" * 64}}
+    raw = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
+    return packet, "sha256:" + __import__("hashlib").sha256(raw).hexdigest()
+
+
+def _enable_review_packet(platform, recipe, *, max_age=300):
+    bundle, _ = load_bundle(ROOT / "config/platform.local.yaml")
+    bundle["restricted_class"] = "C2"
+    recipe = copy.deepcopy(recipe)
+    recipe["source_revision"] = HEAD
+    recipe["review_packet"] = {"caller": "operations", "cluster_uid": "cluster-fixture",
+        "source_name": "flux-system/cluster", "collector_version": "appservice-update-review/exact-basis-v1",
+        "collector_source_digest": "sha256:" + "5" * 64, "max_age_seconds": max_age}
+    bundle["operator_recipes"] = [recipe]
+    path = Path(platform.settings.bundle_path)
+    path.write_text(yaml.safe_dump(bundle))
+    generation = platform.reload(str(path))
+    return recipe, generation
+
+
+def test_review_packet_admission_is_caller_scoped_and_replay_safe(installed):
+    platform, _, recipe = installed
+    recipe, generation = _enable_review_packet(platform, recipe, max_age=1)
+    packet, packet_digest = _review_packet()
+    body = {**binding(platform, recipe, trigger="event", trigger_id="packet-1", source_revision=HEAD),
+            "packet": packet, "packet_digest": packet_digest}
+    path = "/api/operator-recipes/update-review/review-packets"
+    async def scenario():
+        transport = httpx.ASGITransport(app=create_app(platform.settings, platform))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            wrong = await client.post(path, headers=headers(), json=body)
+            assert wrong.status_code == 403
+            accepted = await client.post(path, headers=headers(CALLER), json=body)
+            assert accepted.status_code == 201, accepted.text
+            assert "result" not in accepted.json() and "task" not in accepted.json()
+            receipt = accepted.json()["receipt"]
+            time.sleep(1.05)
+            platform.inhibit("change-assessment", "fixture revocation")
+            replay = await client.post(path, headers=headers(CALLER), json=body)
+            assert replay.status_code == 201 and replay.json()["receipt"] == receipt
+            assert replay.json()["status"] == "unavailable"
+            occurrence = (await client.get("/api/operator-recipes", headers=headers())).json()["occurrences"][0]
+            assert occurrence["review_packet"] == {"version": packet["schema"], "digest": packet_digest,
+                                                    "generated_at": packet["generated_at"]}
+            with platform.db.sessions() as session:
+                row = session.scalar(select(Job).where(Job.receipt == receipt))
+                job_id = row.id
+                assert row.caller == "operations" and row.resolved["submission_role"] == "caller"
+                assert row.resolved["operator_occurrence"]["review_packet"]["packet"] == packet
+    asyncio.run(scenario())
+
+
+def test_review_packet_concurrent_replay_has_one_owner_receipt(installed):
+    platform, _, recipe = installed
+    recipe, _ = _enable_review_packet(platform, recipe)
+    packet, packet_digest = _review_packet()
+    binding_data = binding(platform, recipe, trigger="event", trigger_id="concurrent-packet", source_revision=HEAD)
+    from sovite.operator_recipes import run_review_occurrence
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run_review_occurrence, platform, recipe["id"], binding_data,
+                               packet, packet_digest, caller="operations") for _ in range(2)]
+        rows_found = [future.result() for future in futures]
+    assert rows_found[0].id == rows_found[1].id
+    assert rows(platform) == 1
+    with platform.db.sessions() as session:
+        row = session.get(Job, rows_found[0].id)
+        resolved = platform.authorize_existing_job(session, row)
+        assert resolved["grant"]["id"] == "change-assessment"
+        assert row.resolved["operator_occurrence"]["review_packet"]["digest"] == packet_digest
+
+
+@pytest.mark.parametrize("mutation", ["fixture", "target", "target_binding", "revision", "sha", "source", "unstable", "stale"])
+def test_review_packet_rejections(installed, mutation):
+    platform, _, recipe = installed
+    recipe, _ = _enable_review_packet(platform, recipe)
+    packet, packet_digest = _review_packet()
+    body = {**binding(platform, recipe, trigger="event", trigger_id="reject-" + mutation, source_revision=HEAD),
+            "packet": packet, "packet_digest": packet_digest}
+    if mutation == "fixture": packet["collector"]["observation_kind"] = "fixture"
+    elif mutation == "target": packet["runtime"]["cluster_uid"] = "other"
+    elif mutation == "target_binding": body["target_id"] = "other"
+    elif mutation == "revision": packet["git"]["head"] = "b" * 40
+    elif mutation == "sha": packet["runtime"]["source_artifact_before"] = "invalid"
+    elif mutation == "source": packet["runtime"]["source_name"] = "other"
+    elif mutation == "unstable": packet["runtime"]["source_artifact_after"] = "b" * 40
+    elif mutation == "stale":
+        old = datetime.now(timezone.utc).replace(year=datetime.now(timezone.utc).year - 1)
+        packet["generated_at"] = old.isoformat().replace("+00:00", "Z")
+    raw = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
+    body["packet_digest"] = "sha256:" + __import__("hashlib").sha256(raw).hexdigest()
+    async def scenario():
+        transport = httpx.ASGITransport(app=create_app(platform.settings, platform))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/api/operator-recipes/update-review/review-packets",
+                                        headers=headers(CALLER), json=body)
+            assert response.status_code == (409 if mutation == "target_binding" else 422)
+    asyncio.run(scenario())
 
 
 def test_authority_target_and_input_mismatch_refused(installed):

@@ -267,6 +267,28 @@ An external scheduler can also call the operator occurrence endpoint with
 the same slot identity. The built-in scheduler defaults to disabled. For Helm, its opt-in value is
 `control.operatorRecipesSchedulerEnabled`.
 
+Recipes with a `review_packet` binding report `collector_required`; the ordinary
+operator occurrence endpoint cannot admit them. A named caller from that recipe's
+existing grant submits to `POST /api/operator-recipes/{recipe_id}/review-packets`
+using the occurrence fields above plus `packet` and `packet_digest` (`sha256:`
+over compact UTF-8 JSON). The configured cluster UID, Flux source name, collector
+version and source-script digest, recipe base, requested head, target enrollment,
+and freshness window are checked by the owner. Only live packets with a stable
+source artifact bracket are admitted. Packet text is treated as evidence data and
+is retained with the private task context; the packet's claims do not grant
+authority or establish approval. The caller response is the normal scoped receipt
+projection and omits the packet and task.
+
+The site integration seam is a site-side scheduled, manual, or event collector:
+run the Appservice exact-basis collector against the enrolled cluster/source and
+the recipe's configured base plus requested head, compact and hash its packet,
+then POST the closed binding and packet body with the enrolled named caller token.
+Retry the identical body and trigger identity after an uncertain response. Sovite
+does not yet schedule or invoke that collector; its existing scheduler rejects
+packet-required recipes. Collector credential storage and the site's scheduler or
+event wiring remain site-owned. Constructed fixture packets are for synthetic
+tests only and are refused as observations.
+
 `POST /api/operator-recipes/{recipe_id}/pause` and `/resume` accept the same
 four binding fields and a bounded `reason`. A durable pause survives restart
 and recipe edits under the same ID. It prevents new occurrences, including
