@@ -16,7 +16,7 @@ from typing import Protocol
 from .db import BindingState, ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, digest
 from .provider_effects import route_allowed
 from .route_policy_store import read_policy
-from .route_policy import trial_exclusion
+from .route_policy import known_billing_basis, trial_exclusion
 from .service import PlatformError
 
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -127,7 +127,8 @@ class TrustedRouteEvidence:
             return False
         return (all(type(v) is str and bool(_TOKEN.fullmatch(v)) for v in
                     (self.grant_id, self.model_id, self.model_adapter, self.model_family,
-                     self.model_class, self.harness_id, self.provider, self.billing_basis))
+                     self.model_class, self.harness_id, self.provider))
+                and known_billing_basis(self.billing_basis)
                 and type(self.provider_model) is str and 0 < len(self.provider_model) <= 512
                 and self.provider_model.isprintable() and self.provider_model == self.provider_model.strip()
                 and type(self.generation) is str and bool(re.fullmatch(r"sha256:[a-f0-9]{64}", self.generation))
@@ -139,7 +140,6 @@ class TrustedRouteEvidence:
                 and now < self.qualification_expires_at
                 and type(self.harness_capabilities) is tuple and len(self.harness_capabilities) <= 64
                 and all(type(value) is str and bool(_TOKEN.fullmatch(value)) for value in self.harness_capabilities)
-                and self.billing_basis.casefold() != "unknown"
                 and amount.is_finite() and Decimal("0") < amount <= Decimal("1000000")
                 and (self.release is None or _release_key(self.release) is not None))
 

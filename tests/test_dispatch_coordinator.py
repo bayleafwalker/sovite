@@ -131,6 +131,15 @@ def _setup(installed, *, route=None):
     return platform, coordinator, deps, claimed
 
 
+def test_owner_accepts_exact_preview_billing_basis_with_spaces(installed):
+    basis = "eligible API unit cost"
+    _, coordinator, deps, job = _setup(installed, route={"id": "billing-basis", "selection": "specific",
+        "grant_ids": ["incident-forensics"], "required_billing_basis": basis})
+    deps[0].value = replace(deps[0].value, billing_basis=basis)
+    assert coordinator.dispatch(job.id, _proof(job))["status"] == "completed"
+    assert len(deps[1].calls) == 1
+
+
 def test_dispatch_requires_typed_authenticated_owner_proof_and_ignores_preview_claims(installed):
     platform, coordinator, deps, job = _setup(installed)
     with pytest.raises(PlatformError) as error:

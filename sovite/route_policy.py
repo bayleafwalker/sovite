@@ -50,6 +50,11 @@ def _text(value) -> bool:
             and value == value.strip() and value.isprintable())
 
 
+def known_billing_basis(value) -> bool:
+    """The same exact, bounded basis is used by preview and owner evidence."""
+    return _text(value) and value.casefold() != "unknown"
+
+
 def _choice(value, choices) -> bool:
     return type(value) is str and value in choices
 
@@ -116,7 +121,7 @@ def _validate_routes(routes):
                 _need(_identifier(route[key]), f"Invalid {key}")
         if "required_billing_basis" in route:
             basis = route["required_billing_basis"]
-            _need(_text(basis) and basis.casefold() != "unknown", "Invalid required billing basis")
+            _need(known_billing_basis(basis), "Invalid required billing basis")
         if "priority_override" in route:
             override = route["priority_override"]
             _need(type(override) is dict and set(override) == {"priority", "starts_at", "ends_at"},
@@ -169,8 +174,7 @@ def _validate_observations(observations):
             _need(type(offer) is dict and set(offer) == offer_fields
                   and offer["kind"] == "unit_cost_reduction"
                   and type(offer["reduction_percent"]) is int and 1 <= offer["reduction_percent"] <= 100
-                  and _text(offer["provenance"]) and _text(offer["billing_basis"])
-                  and offer["billing_basis"].casefold() != "unknown"
+                  and _text(offer["provenance"]) and known_billing_basis(offer["billing_basis"])
                   and _timestamp(offer["observed_at"]) and _timestamp(offer["expires_at"])
                   and offer["observed_at"] < offer["expires_at"], "Invalid offer observation")
         grant_id = observation["grant_id"]
