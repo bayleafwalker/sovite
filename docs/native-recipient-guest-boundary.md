@@ -44,10 +44,12 @@ image. Only the supervisor can launch or stop that attempt.
 ## SIG and VM placement
 
 The first general guest placement candidate is the [SIG Agent Sandbox
-pilot](runtime-pilot.md). Its current implementation proves only a fixed
-synthetic guest. A production backend must bind the supervisor's durable
-intent to a reviewed SandboxTemplate, immutable guest image and RuntimeClass
-and to the exact SandboxClaim, Sandbox and backing Pod UIDs. It needs a
+pilot](runtime-pilot.md). The optional [Castle SIG C0 placement](operations/castle-recipient.md)
+implements this boundary for the fixed synthetic probe through the existing
+Keep/Job/Castle owner permit, durable claim intent and exact runtime identities.
+General production execution must retain these checks on the reviewed
+SandboxTemplate, immutable guest image and RuntimeClass, and exact
+SandboxClaim, Sandbox and backing Pod UIDs. It needs a
 separate workload identity and namespaced controller authority sufficient to
 create/inspect/delete those objects conditionally. The guest has no service
 account token, host mount, shared PID namespace or trusted supervisor volume.

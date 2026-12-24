@@ -33,7 +33,7 @@ class RecipientConflict(Exception):
 
 class Journal:
     """One exclusive, private recipient per journal; restart never resumes a resident."""
-    def __init__(self, directory):
+    def __init__(self, directory, *, profile="process-local-c0-v1"):
         path = Path(directory)
         path.mkdir(mode=0o700, parents=False, exist_ok=True)
         info = path.lstat()
@@ -59,11 +59,21 @@ class Journal:
                     session_id TEXT PRIMARY KEY, identity_digest TEXT NOT NULL,
                     handle TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('resident','absent'))
                 );
+                CREATE TABLE IF NOT EXISTS journal_profile (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), profile TEXT NOT NULL
+                );
             """)
-            # This C0 resident cannot survive process death. Historical active
-            # acknowledgements will never be returned as live observations.
             with self.db:
-                self.db.execute("UPDATE residents SET state='absent' WHERE state='resident'")
+                stored = self.db.execute("SELECT profile FROM journal_profile WHERE singleton=1").fetchone()
+                if stored is None:
+                    if profile != "process-local-c0-v1" and self.db.execute("SELECT EXISTS(SELECT 1 FROM operations) OR EXISTS(SELECT 1 FROM residents)").fetchone()[0]:
+                        raise ValueError("An external Castle runtime requires a separate journal")
+                    self.db.execute("INSERT INTO journal_profile VALUES (1,?)", (profile,))
+                elif stored != (profile,):
+                    raise ValueError("Castle journal profile changed")
+                if profile == "process-local-c0-v1":
+                    # Only process-local residents die with this process.
+                    self.db.execute("UPDATE residents SET state='absent' WHERE state='resident'")
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
@@ -95,6 +105,13 @@ class Journal:
             raise RecipientConflict()
         return row
 
+    def _acknowledge(self, operation, ack):
+        updated = self.db.execute("UPDATE operations SET acknowledgement=? WHERE id=? AND digest=? AND acknowledgement IS NULL",
+                                  (json.dumps(ack, separators=(",", ":"), sort_keys=True),
+                                   operation["operation_id"], _hash(operation)))
+        if updated.rowcount != 1:
+            raise RecipientConflict()
+
     def confirm(self, operation, ack, subject, handle):
         with self.db:
             if operation["operation"] == "attach" and operation["runtime_handle"] is None:
@@ -103,11 +120,7 @@ class Journal:
             elif operation["operation"] == "close" and handle is not None:
                 self.db.execute("UPDATE residents SET state='absent' WHERE session_id=? AND identity_digest=?",
                                 (subject["session_id"], _hash(subject)))
-            updated = self.db.execute("UPDATE operations SET acknowledgement=? WHERE id=? AND digest=? AND acknowledgement IS NULL",
-                                      (json.dumps(ack, separators=(",", ":"), sort_keys=True),
-                                       operation["operation_id"], _hash(operation)))
-            if updated.rowcount != 1:
-                raise RecipientConflict()
+            self._acknowledge(operation, ack)
 
     def stopped(self, subject):
         with self.db:
@@ -166,7 +179,7 @@ class Recipient:
         finally:
             self.stop(resident)
 
-    def observe(self, subject):
+    async def observe(self, subject):
         if self.live(subject) is not None:
             return "resident"
         if subject["session_id"] in self.residents:
@@ -174,7 +187,7 @@ class Recipient:
         row = self.journal.resident(subject)
         return "absent" if row is not None else "unknown"
 
-    def reconcile(self, operation):
+    async def reconcile(self, operation):
         prior = self.journal.prior(operation)
         if prior is None or prior[1] is None:
             return None
@@ -189,7 +202,7 @@ class Recipient:
         prior = self.journal.prior(operation)
         if prior is not None:
             # Historical or uncertain result only. Never invoke an effect again.
-            return self.reconcile(operation)
+            return await self.reconcile(operation)
         self.journal.intent(operation)
         subject = identity(operation)
         deadline = await self.owner.deadline(subject, operation)
@@ -253,17 +266,24 @@ class Recipient:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def create_recipient_app(*, directory, recipient_token, owner):
+def create_recipient_app(*, directory, recipient_token, owner, sig_profile=None):
     # The two credentials are deployment-owned and intentionally distinct.
     token_pair(recipient_token, owner.headers["Authorization"].removeprefix("Bearer "))
     expected = ("Bearer " + recipient_token).encode()
 
     @asynccontextmanager
     async def lifespan(app):
-        journal = Journal(directory)
-        recipient = Recipient(journal, owner)
+        if sig_profile is None:
+            journal = Journal(directory)
+            recipient = Recipient(journal, owner)
+        else:
+            from .castle_sig import SigJournal, SigRecipient
+            journal = SigJournal(directory, sig_profile)
+            recipient = SigRecipient(journal, owner, sig_profile)
         app.state.recipient = recipient
         try:
+            if sig_profile is not None:
+                await recipient.startup()
             yield
         finally:
             try:
@@ -296,9 +316,9 @@ def create_recipient_app(*, directory, recipient_token, owner):
             if action == "capability" and value == {}:
                 result = CAPABILITY
             elif action == "resident" and valid_identity(value):
-                result = {"status": recipient.observe(value)}
+                result = {"status": await recipient.observe(value)}
             elif action in {"transition", "reconcile"} and valid_operation(value):
-                result = await recipient.transition(value) if action == "transition" else recipient.reconcile(value)
+                result = await recipient.transition(value) if action == "transition" else await recipient.reconcile(value)
             else:
                 return denied()
             return JSONResponse(result, headers=headers)
@@ -317,8 +337,14 @@ def main():
     owner_token = os.environ["SOVITE_CASTLE_OWNER_TOKEN"]
     owner = CastleOwnerPermitClient(os.environ["SOVITE_CASTLE_OWNER_ORIGIN"], owner_token,
                                    verify=pinned_ca(os.environ["SOVITE_CASTLE_OWNER_CA"]))
+    profile_path = os.getenv("SOVITE_CASTLE_SIG_PROFILE")
+    sig_profile = None
+    if profile_path:
+        from .castle_sig import SigProfile
+        sig_profile = SigProfile.from_file(profile_path)
     app = create_recipient_app(directory=os.environ["SOVITE_CASTLE_JOURNAL"],
-                               recipient_token=os.environ["SOVITE_CASTLE_RECIPIENT_TOKEN"], owner=owner)
+                               recipient_token=os.environ["SOVITE_CASTLE_RECIPIENT_TOKEN"], owner=owner,
+                               sig_profile=sig_profile)
     uvicorn.run(app, host=os.getenv("SOVITE_CASTLE_BIND", "127.0.0.1"), port=8443, workers=1,
                 ssl_certfile=os.environ["SOVITE_CASTLE_TLS_CERT"], ssl_keyfile=os.environ["SOVITE_CASTLE_TLS_KEY"],
                 access_log=False)
