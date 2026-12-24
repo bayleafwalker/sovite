@@ -38,6 +38,10 @@ const ICONS = {
   deployments:'<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>',
   catalog:'<path d="M3 5a2 2 0 0 1 2-2h5v8H3V5ZM14 3h5a2 2 0 0 1 2 2v6h-7V3ZM3 15h7v6H5a2 2 0 0 1-2-2v-4ZM14 15h7v4a2 2 0 0 1-2 2h-5v-6Z"/>',
   grants:'<path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z"/><path d="m8 12 3 3 5-6"/>',
+  routes:'<path d="M3 5h5v5M3 5l7 7h11M16 7l5 5-5 5M3 19l7-7"/>',
+  up:'<path d="m6 15 6-6 6 6"/>',
+  down:'<path d="m6 9 6 6 6-6"/>',
+  recipes:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6l4 2"/>',
   jobs:'<rect x="4" y="4" width="16" height="16" rx="3"/><path d="m10 8 6 4-6 4V8Z"/>',
   receipts:'<path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 7h6M9 11h6M9 15h3"/>',
   qualification:'<path d="m12 3 3 2 4 1 1 4-1 4-4 2-3 2-3-2-4-2-1-4 1-4 4-1 3-2Z"/><path d="m9 10 2 2 4-4M8 17l-1 5 5-2 5 2-1-5"/>',
@@ -83,15 +87,17 @@ const ROUTES = {
   deployments: {label:"Deployments", group:"Operate", description:"Platform configuration"},
   catalog: {label:"Component catalog", group:"Operate", description:"Composable infrastructure"},
   grants: {label:"Flow grants", group:"Operate", description:"Authority & placement"},
+  routes: {label:"Routes", group:"Work", description:"Route policy preview"},
+  recipes: {label:"Recipes", group:"Work", description:"Scheduled and triggered work"},
   jobs: {label:"Tasks", group:"Work", description:"Durable execution"},
   receipts: {label:"Receipts", group:"Work", description:"Controlled release"},
   qualification: {label:"Qualification", group:"Assure", description:"Evidence & release"},
   audit: {label:"Audit trail", group:"Assure", description:"Operational history"},
 };
 const CATALOG_LABELS = {models:"Models",harnesses:"Harnesses",agents:"Agents",tools:"Tools",compute:"Compute",destinations:"Destinations",data_classes:"Data classes",profiles:"Profiles"};
-const ENDPOINTS = {catalog:"/api/catalog",grants:"/api/grants",jobs:"/api/jobs?limit=100",receipts:"/api/receipts",audit:"/api/audit?limit=200",qualifications:"/api/qualifications",deployments:"/api/deployments"};
+const ENDPOINTS = {recipes:"/api/operator-recipes",catalog:"/api/catalog",grants:"/api/grants",jobs:"/api/jobs?limit=100",receipts:"/api/receipts",audit:"/api/audit?limit=200",qualifications:"/api/qualifications",deployments:"/api/deployments"};
 const TERMINAL = new Set(["completed","failed","cancelled","blocked"]);
-const state = {authenticated:false,loading:false,hasLoaded:false,overview:null,data:{},errors:{},route:"overview",search:{},filters:{jobs:"all",grants:"all",receipts:"all"},catalogTab:"models",dialog:null,dialogTrigger:null,menuOpen:false,lastSync:null,online:true,autoRefresh:true};
+const state = {authenticated:false,loading:false,hasLoaded:false,overview:null,data:{},errors:{},route:"overview",search:{},filters:{jobs:"all",grants:"all",receipts:"all"},catalogTab:"models",dialog:null,dialogTrigger:null,menuOpen:false,lastSync:null,online:true,autoRefresh:true,routePolicy:freshRoutePolicyDraft()};
 let refreshPromise = null;
 let pollTimer = null;
 
@@ -119,6 +125,7 @@ function expireSession() {
   state.authenticated = false;
   state.data = {};
   state.overview = null;
+  state.routePolicy = freshRoutePolicyDraft();
   state.hasLoaded = false;
   closeDialog(false);
   renderLogin("Your operator session has ended. Sign in to continue.");
@@ -188,7 +195,7 @@ function renderShell() {
 }
 function renderContent() {
   if (!state.overview) return `${heading("Connecting","Opening the workspace","Loading the current configuration and operational state.")}<div class="stats-grid">${Array.from({length:4},()=>'<div class="skeleton-stat"><div class="loading-line"></div><div class="loading-line"></div><div class="loading-line"></div></div>').join("")}</div><div class="skeleton-panel">${Array.from({length:5},()=>'<div class="loading-line"></div>').join("")}</div>`;
-  const views={overview:viewOverview,deployments:viewDeployments,catalog:viewCatalog,grants:viewGrants,jobs:viewJobs,receipts:viewReceipts,qualification:viewQualification,audit:viewAudit};
+  const views={overview:viewOverview,deployments:viewDeployments,catalog:viewCatalog,grants:viewGrants,routes:viewRoutes,recipes:viewRecipes,jobs:viewJobs,receipts:viewReceipts,qualification:viewQualification,audit:viewAudit};
   const warning=!state.online?`<div class="global-warning">${icon("warning",17)}<span>Connection interrupted. Values below were last synchronized ${state.lastSync?new Date(state.lastSync).toLocaleTimeString():"earlier"}; they may no longer reflect current authority or task state.</span><button class="button small" data-action="refresh">Retry</button></div>`:"";
   return warning+(views[state.route]||viewOverview)()+`<footer class="content-footer"><span>${icon("lock",12)}Operator view · private data boundary</span><span>Bundle <code title="${esc(state.overview.generation)}">${esc(shortId(state.overview.generation))}</code> · ${esc(state.overview.name||"Sovite")}</span></footer>`;
 }
@@ -264,6 +271,32 @@ function viewGrants() {
     (state.errors.grants?errorPanel("grants"):list.length?`<div class="panel"><div class="table-wrap"><table class="data-table"><thead><tr><th>Flow grant</th><th>Authority</th><th>Agent / compute</th><th>Input → output</th><th>Return</th><th class="narrow"><span class="sr-only">Inspect</span></th></tr></thead><tbody>${list.map(grant=>`<tr><td>${linkButton("open-grant",grant.id,rowLabel(grant))}<div class="row-subtitle mono">${esc(grant.id)}</div></td><td>${pill(grantState(grant))}${grant.inhibited?`<div class="row-subtitle">${esc(grant.reason||"Runtime inhibit")}</div>`:""}</td><td>${esc(refLabel("agents",grant.agent))}<div class="row-subtitle">${esc(refLabel("compute",grant.compute))}</div></td><td><div class="tags">${dataClass(grant.input_class)}<span class="quiet">→</span>${dataClass(grant.output_class)}</div></td><td><span class="pill outline">${icon("receipts",11)}${esc(grant.return_contract)}</span></td><td class="narrow"><button class="icon-button" data-action="open-grant" data-id="${esc(grant.id)}" aria-label="Inspect flow grant ${esc(grant.id)}">${icon("chevron",15)}</button></td></tr>`).join("")}</tbody></table></div><div class="table-footer"><span>Runtime inhibits deny dispatch and release. They do not edit the desired bundle.</span><span>${source.length} declared</span></div></div>`:empty(source.length?"No matching grants":"No flow grants declared",source.length?"Try a different filter or search term.":"Declare and qualify a flow grant before admitting work.","grants"))+
     `<div class="boundary-note section-gap">${icon("grants",16)}<span>Authority is evaluated at dispatch and release. Clearing an inhibit remains subject to the current enabled configuration and the installation’s qualification rule.</span></div>`;
 }
+function recipeItems() {return items(state.data.recipes);}
+function recipeBinding(recipe) {
+  return {expected_generation:recipe.generation,recipe_revision:recipe.recipe_revision,
+    target_id:recipe.target.id,target_enrollment_revision:recipe.target.enrollment_revision};
+}
+function viewRecipes() {
+  const data=state.data.recipes,recipes=recipeItems(),occurrences=items(data?.occurrences);
+  const disabled=!state.online||!!state.errors.recipes;
+  const rows=recipes.map(recipe=>{
+    const matching=occurrences.find(o=>o.recipe_revision===recipe.recipe_revision&&o.trigger==="schedule"&&o.trigger_id===recipe.current_slot);
+    const schedule=recipe.schedule_utc?`${esc(recipe.schedule_utc)} UTC daily`:"No daily schedule";
+    const scheduleStatus=recipe.current_slot?(matching?titleCase(matching.job.status):"Unknown — no admission observed"):"Not due";
+    return `<tr><td><strong>${esc(recipe.name)}</strong><div class="row-subtitle">${generationCode(recipe.recipe_revision)}</div>${recipe.description?`<div class="row-subtitle">${esc(recipe.description)}</div>`:""}</td>
+      <td>${esc(recipe.target.id)}<div class="row-subtitle">${generationCode(recipe.target.enrollment_revision)}</div><div class="row-subtitle">Live target: ${esc(recipe.target_observation)}</div><div class="row-subtitle">Source: ${recipe.source_revision?generationCode(recipe.source_revision):"Unknown"}</div></td>
+      <td>${esc(schedule)}${recipe.event_enabled?'<div class="row-subtitle">Events enabled</div>':""}<div class="row-subtitle">${esc(scheduleStatus)}</div></td>
+      <td>${pill(recipe.availability)}${recipe.admission_error?`<div class="row-subtitle">${esc(recipe.admission_error)}</div>`:""}<div class="row-subtitle">${esc(recipe.preview?.model_id||"Unknown model")} · ${esc(recipe.preview?.harness_id||"Unknown harness")}</div><div class="row-subtitle">Grant ${esc(recipe.grant_id)} · class ${esc(recipe.input_class)}</div></td>
+      <td><button class="button primary small" data-action="run-recipe" data-id="${esc(recipe.id)}"${disabled||recipe.availability!=="available"?" disabled":""}>${icon("play",14)}Run now</button><button class="button small" data-action="${recipe.pause.paused?"resume-recipe":"pause-recipe"}" data-id="${esc(recipe.id)}"${disabled?" disabled":""}>${recipe.pause.paused?"Resume":"Pause"}</button></td></tr>`;
+  }).join("");
+  const history=occurrences.map(o=>`<tr><td>${linkButton("open-job",o.job.id,shortId(o.job.id))}<div class="row-subtitle">${esc(o.recipe_id)}</div></td><td>${esc(titleCase(o.trigger))}<div class="row-subtitle">${esc(o.trigger_id)}</div></td><td>${esc(o.target_id)}<div class="row-subtitle">${safeCode(o.source_revision||"Unknown source")}</div></td><td>${pill(o.job.status)}</td><td>${esc(fullTime(o.job.created_at))}</td></tr>`).join("");
+  return heading("Durable execution","Recipes","Run configured tasks manually, on a daily UTC schedule, or from an authorized event.",
+    `<a class="button" href="#routes">${icon("routes",16)}Preview route policy</a>`)+
+    `<p class="muted route-generation">Occurrences use the fixed grant in the active recipe revision. Route preview explores alternatives independently.</p>`+
+    (state.errors.recipes?errorPanel("recipes"):`<div class="boundary-note">${icon("clock",16)}<span>${data?.availability==="unavailable"?"Recipes require a private installation.":data?.scheduler_enabled?"Daily scheduler enabled. Earlier missed days are skipped.":"Built-in daily scheduler disabled. Authorized trigger submissions remain available."}</span></div>`+
+    (recipes.length?`<div class="panel section-gap"><div class="table-wrap"><table class="data-table"><thead><tr><th>Recipe / revision</th><th>Declared target</th><th>Trigger</th><th>Admission / route</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div></div>`:empty("No recipes configured","Activate a bundle declaring a recipe and its fixed target and flow grant.","clock"))+
+    `<h2 class="section-gap">Recent occurrences</h2>`+(occurrences.length?`<div class="panel"><div class="table-wrap"><table class="data-table"><thead><tr><th>Task / recipe</th><th>Trigger</th><th>Target / source</th><th>Status</th><th>Admitted</th></tr></thead><tbody>${history}</tbody></table></div></div>`:empty("No admitted occurrences","A successful admission records its trigger and resolved execution binding on the existing task.","clock")));
+}
 function viewJobs() {
   const source=jobs(),list=source.filter(job=>matchSearch(job,"jobs")&&(state.filters.jobs==="all"||job.status===state.filters.jobs));
   return heading("Durable execution","Tasks","Follow admitted work through the queue, execution attempts, private result retention, and controlled release.",newTaskButton())+
@@ -296,6 +329,7 @@ function viewAudit() {
 function openDialog(kind,id = null,category = null) {
   state.dialogTrigger=document.activeElement;
   state.dialog={kind,id,category,data:null,artifact:null,artifactOpen:false,busy:false};
+  if(kind==="recipe-pause"||kind==="recipe-resume")state.dialog.recipe=recipeItems().find(r=>r.id===id);
   renderDialog();
   if (kind==="job") loadJob(id);
   setTimeout(()=>$("#dialog-root [autofocus]")?.focus()||$("#dialog-root .dialog")?.focus(),0);
@@ -314,7 +348,7 @@ function renderDialog() {
   const dialog=state.dialog;
   if (!dialog) return;
   document.body.classList.add("dialog-open");
-  const renderers={"new-job":newJobDialog,job:jobDialog,grant:grantDialog,component:componentDialog,receipt:receiptDialog,qualification:qualificationDialog,audit:auditDialog,inhibit:reasonDialog,resume:reasonDialog};
+  const renderers={"new-job":newJobDialog,job:jobDialog,grant:grantDialog,component:componentDialog,receipt:receiptDialog,qualification:qualificationDialog,audit:auditDialog,inhibit:reasonDialog,resume:reasonDialog,"recipe-pause":recipeReasonDialog,"recipe-resume":recipeReasonDialog};
   $("#dialog-root").innerHTML=(renderers[dialog.kind]||componentDialog)(dialog);
 }
 function newJobDialog(dialog) {
@@ -387,6 +421,41 @@ function reasonDialog(dialog) {
     `<div class="boundary-note ${inhibit?"warning":""}">${icon(inhibit?"pause":"grants",16)}<span>${inhibit?"This denies new dispatch and result release for this grant. Active jobs receive cancellation intent. It does not change the desired configuration.":"This removes the runtime deny. The grant must still be enabled in the current bundle and satisfy the installation’s qualification rule."}</span></div><form id="reason-form"><div class="form-error" id="reason-error" role="alert"></div><div class="form-field"><label for="authority-reason">Operational reason</label><textarea id="authority-reason" name="reason" rows="3" minlength="3" maxlength="500" required autofocus placeholder="Record why authority is changing…"></textarea><p class="help">This reason is retained as operational metadata. Do not include task content, credentials, or sensitive production data.</p></div></form>`,footer:`<button class="button" data-action="close-dialog">Cancel</button><button class="button ${inhibit?"danger":"primary"}" type="submit" form="reason-form">${icon(inhibit?"pause":"play",14)}${inhibit?"Inhibit grant":"Clear inhibit"}</button>`});
 }
 
+function recipeReasonDialog(dialog) {
+  const recipe=dialog.recipe,paused=dialog.kind==="recipe-pause";
+  if(!recipe)return dialogFrame({eyebrow:"Recipes",title:"Recipe unavailable",body:empty("Definition is no longer loaded","Refresh the workspace to see the current bundle.","clock")});
+  return dialogFrame({eyebrow:"Recipes",title:paused?"Pause recipe?":"Resume recipe?",subtitle:recipe.name,modal:true,body:
+    `<div class="boundary-note">${icon("info",16)}<span>${paused?"Pause prevents new occurrences. Already admitted tasks keep their normal cancellation and grant controls.":"Resume allows new occurrences subject to current configuration, qualification and grant."}</span></div><form id="recipe-reason-form"><div class="form-error" id="recipe-reason-error" role="alert"></div><div class="form-field"><label for="recipe-reason">Operational reason</label><textarea id="recipe-reason" name="reason" rows="3" required maxlength="500" autofocus></textarea></div></form>`,
+    footer:`<button class="button" data-action="close-dialog">Cancel</button><button class="button primary" type="submit" form="recipe-reason-form">${paused?"Pause recipe":"Resume recipe"}</button>`});
+}
+async function submitRecipeReason(form) {
+  const dialog=state.dialog, recipe=dialog?.recipe, reason=form.elements.reason.value.trim();
+  const submit=$('button[form="recipe-reason-form"]'), errorBox=$("#recipe-reason-error");
+  if(!recipe||!reason){errorBox.textContent="Choose a current recipe and record a reason.";return;}
+  submit.disabled=true;
+  try {await post(`/api/operator-recipes/${encodeURIComponent(recipe.id)}/${dialog.kind==="recipe-pause"?"pause":"resume"}`,{...recipeBinding(recipe),reason});closeDialog(false);await refresh();}
+  catch(error){if(errorBox.isConnected)errorBox.textContent=error.message;else notify(error.message,true);}
+  finally{if(submit.isConnected)submit.disabled=false;}
+}
+// Keep an unresolved manual occurrence's identity on this tab across a refresh.
+const pendingRecipeRuns=new Map();
+async function runRecipe(id,button) {
+  const recipe=recipeItems().find(r=>r.id===id);
+  if(!recipe||recipe.availability!=="available")return;
+  const key=`sovite-recipe:${recipe.recipe_revision}:${recipe.generation}`;
+  let triggerId=pendingRecipeRuns.get(key);
+  try {triggerId=triggerId||sessionStorage.getItem(key);}catch(_){}
+  triggerId=triggerId||crypto.randomUUID();pendingRecipeRuns.set(key,triggerId);
+  try {sessionStorage.setItem(key,triggerId);}catch(_){}
+  button.disabled=true;
+  try {
+    const job=await post(`/api/operator-recipes/${encodeURIComponent(id)}/occurrences`,{...recipeBinding(recipe),trigger:"manual",trigger_id:triggerId});
+    pendingRecipeRuns.delete(key);try {sessionStorage.removeItem(key);}catch(_){}
+    notify(`Occurrence admitted as task ${shortId(job.id)}.`);await refresh();openDialog("job",job.id);
+  }catch(error){notify(error.message,true);}
+  finally{if(button.isConnected)button.disabled=false;}
+}
+
 async function refresh(initial = false) {
   if (refreshPromise) return refreshPromise;
   refreshPromise=(async()=>{
@@ -409,9 +478,9 @@ async function refresh(initial = false) {
       state.online=true;state.lastSync=Date.now();state.hasLoaded=true;
       const active=document.activeElement;
       if (!state.dialog && !["INPUT","SELECT","TEXTAREA"].includes(active?.tagName)) renderShell();
-      else updateSyncLabel();
+      else {updateSyncLabel();updateRoutePolicyParts();}
     } catch(error) {
-      if(error.status===401){state.authenticated=false;state.hasLoaded=true;renderLogin();}
+      if(error.status===401){state.authenticated=false;state.routePolicy=freshRoutePolicyDraft();state.hasLoaded=true;renderLogin();}
       else {state.online=false;if(state.overview)renderShell();else renderConnectionError(error.message);}
     } finally {
       state.loading=false;refreshPromise=null;updateSyncLabel();schedulePoll();
@@ -498,7 +567,7 @@ function downloadArtifact() {
   anchor.href=url;anchor.download=`sovite-private-result-${shortId(state.dialog.id)}.json`;anchor.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
 async function logout() {
-  try{await api("/api/auth/session",{method:"DELETE"});state.authenticated=false;state.data={};state.overview=null;state.errors={};state.hasLoaded=true;closeDialog(false);renderLogin();}
+  try{await api("/api/auth/session",{method:"DELETE"});state.authenticated=false;state.data={};state.overview=null;state.errors={};state.routePolicy=freshRoutePolicyDraft();state.hasLoaded=true;closeDialog(false);renderLogin();}
   catch(error){notify(`Sign out failed: ${error.message}`,true);}
 }
 
@@ -510,6 +579,9 @@ document.addEventListener("click",event=>{
     refresh:()=>refresh(true),"close-dialog":()=>closeDialog(),logout,
     "toggle-menu":()=>{state.menuOpen=!state.menuOpen;$(".shell")?.classList.toggle("menu-open",state.menuOpen);button.setAttribute("aria-expanded",String(state.menuOpen));},
     "close-menu":()=>{state.menuOpen=false;$(".shell")?.classList.remove("menu-open");},
+    "route-up":()=>reorderRoute(Number(button.dataset.index),-1),"route-down":()=>reorderRoute(Number(button.dataset.index),1),
+    "route-remove":()=>removeRoute(Number(button.dataset.index)),"route-clear-window":clearRouteWindow,"route-download":downloadRoutePolicy,
+    "run-recipe":()=>runRecipe(id,button),"pause-recipe":()=>openDialog("recipe-pause",id),"resume-recipe":()=>openDialog("recipe-resume",id),
     "new-job":()=>openDialog("new-job"),"new-job-for-grant":()=>{openDialog("new-job");state.dialog.grantId=id;renderDialog();},
     "open-job":()=>openDialog("job",id),"refresh-job":()=>{if(state.dialog?.id)loadJob(state.dialog.id);},
     "cancel-job":()=>cancelJob(id,button),"open-artifact":openArtifact,"copy-artifact":copyArtifact,"download-artifact":downloadArtifact,
@@ -523,14 +595,18 @@ document.addEventListener("click",event=>{
   if(actions[action]){event.preventDefault();Promise.resolve(actions[action]()).catch(error=>notify(error.message||"The action could not be completed.",true));}
 });
 document.addEventListener("submit",event=>{
-  const handlers={"login-form":submitLogin,"new-job-form":submitJob,"reason-form":submitReason};
-  const handler=handlers[event.target.id];if(handler){event.preventDefault();handler(event.target).catch(error=>notify(error.message,true));}
+  const handlers={"login-form":submitLogin,"new-job-form":submitJob,"reason-form":submitReason,"recipe-reason-form":submitRecipeReason,"route-add-form":addRoute,"route-window-form":setRouteWindow,
+    "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview};
+  const handler=handlers[event.target.id];if(handler){event.preventDefault();Promise.resolve().then(()=>handler(event.target)).catch(error=>notify(error.message,true));}
 });
 document.addEventListener("input",event=>{
+  if(event.target.id==="route-policy-json"){replaceRouteDraft(event.target.value);return;}
   const route=event.target.dataset.search;
   if(route){state.search[route]=event.target.value;renderPage(true);}
 });
 document.addEventListener("change",event=>{
+  if(event.target.id==="route-input-class"){state.routePolicy.inputClass=event.target.value;replaceRouteDraft(state.routePolicy.text);return;}
+  if(event.target.id==="route-policy-file"){loadRoutePolicy(event.target.files?.[0]);event.target.value="";return;}
   if(event.target.dataset.filter){state.filters[event.target.dataset.filter]=event.target.value;renderPage(true);}
   if(event.target.matches("[data-grant-select]")){if(state.dialog)state.dialog.grantId=event.target.value;$("#grant-preview").innerHTML=grantPreview(event.target.value);}
 });

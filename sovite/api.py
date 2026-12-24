@@ -8,6 +8,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -42,8 +43,31 @@ class NewJob(StrictBody):
     selection_reason: str | None = Field(default=None, min_length=1, max_length=500)
 
 
+class OperatorRecipeBinding(StrictBody):
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    recipe_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    target_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,95}$")
+    target_enrollment_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class OperatorOccurrence(OperatorRecipeBinding):
+    trigger: Literal["manual", "schedule", "event"]
+    trigger_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    source_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+
+
+class OperatorRecipePause(OperatorRecipeBinding):
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class Reason(StrictBody):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class RoutePolicyPreview(StrictBody):
+    policy: dict
+    input_class: str | None = Field(default=None, min_length=1, max_length=96)
+    expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class BundleDraft(StrictBody):
@@ -135,12 +159,22 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             active_worker = Worker(platform, **({"repository_run_executor": repository_run_owner.executor}
                                                 if repository_run_owner is not None else {}))
             worker_task = asyncio.create_task(active_worker.run())
-        yield
-        if active_worker:
-            active_worker.stop.set()
-        if worker_task:
-            worker_task.cancel()
-            await asyncio.gather(worker_task, return_exceptions=True)
+        scheduler_task = None
+        scheduler_stop = asyncio.Event()
+        if settings.operator_recipes_scheduler_enabled:
+            from .operator_recipes import scheduler
+            scheduler_task = asyncio.create_task(scheduler(platform, scheduler_stop))
+        try:
+            yield
+        finally:
+            scheduler_stop.set()
+            if scheduler_task:
+                await scheduler_task
+            if active_worker:
+                active_worker.stop.set()
+            if worker_task:
+                worker_task.cancel()
+                await asyncio.gather(worker_task, return_exceptions=True)
 
     app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.25", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.platform = platform
@@ -192,7 +226,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                     return JSONResponse({"detail": {"code": code, "message": "Request exceeds the configured limit"}}, status_code=413)
             request._body = bytes(data)
             if (request.url.path.startswith("/api/workflows/")
-                or request.url.path == "/api/output-releases"
+                or request.url.path in {"/api/output-releases", "/api/route-policy/preview"}
                 or request.url.path.startswith("/internal/execution/")):
                 from .hosting import bounded_json
                 try:
@@ -617,6 +651,15 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 rows.append({**grant, "inhibited": bool(runtime and runtime.inhibited), "reason": runtime.reason if runtime else "", "updated_at": runtime.updated_at if runtime else None, "qualified": qualified})
             return {"items": rows}
 
+    @app.post("/api/route-policy/preview")
+    async def route_policy_preview(body: RoutePolicyPreview, auth=Depends(operator)):
+        from .route_policy import RoutePolicyError, preview
+        try:
+            return preview(platform, body.policy, input_class=body.input_class,
+                           expected_generation=body.expected_generation)
+        except RoutePolicyError as exc:
+            raise PlatformError("invalid_route_policy", str(exc), 422) from exc
+
     @app.post("/api/grants/{grant_id}/inhibit")
     async def inhibit(grant_id: str, body: Reason, auth=Depends(operator)):
         return platform.inhibit(grant_id, body.reason)
@@ -632,6 +675,27 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     @app.post("/api/bindings/{binding_id}/resume")
     async def resume_binding(binding_id: str, body: Reason, auth=Depends(operator)):
         return platform.inhibit_binding(binding_id, body.reason, False)
+
+    @app.get("/api/operator-recipes")
+    async def recipes(auth=Depends(operator)):
+        from .operator_recipes import list_recipes
+        return list_recipes(platform, actor=auth[0])
+
+    @app.post("/api/operator-recipes/{recipe_id}/occurrences", status_code=201)
+    async def recipe_occurrence(recipe_id: str, body: OperatorOccurrence, auth=Depends(operator)):
+        from .operator_recipes import run_occurrence
+        row = run_occurrence(platform, recipe_id, body.model_dump(), actor=auth[0])
+        return job_dict(row, detail=True)
+
+    @app.post("/api/operator-recipes/{recipe_id}/pause")
+    async def pause_recipe(recipe_id: str, body: OperatorRecipePause, auth=Depends(operator)):
+        from .operator_recipes import set_paused
+        return set_paused(platform, recipe_id, body.model_dump(), paused=True, actor=auth[0])
+
+    @app.post("/api/operator-recipes/{recipe_id}/resume")
+    async def resume_recipe(recipe_id: str, body: OperatorRecipePause, auth=Depends(operator)):
+        from .operator_recipes import set_paused
+        return set_paused(platform, recipe_id, body.model_dump(), paused=False, actor=auth[0])
 
     @app.get("/api/jobs")
     async def jobs(limit: int = 100, auth=Depends(operator)):

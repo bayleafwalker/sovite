@@ -43,6 +43,9 @@ spec:
           ports: [{name: http, containerPort: 8080}]
           env: {{ include "sovite.runtimeEnv" . | nindent 12 }}
             {{- include "sovite.controlAuthEnv" . | nindent 12 }}
+            {{- if .Values.control.operatorRecipesSchedulerEnabled }}
+            - {name: SOVITE_OPERATOR_RECIPES_SCHEDULER_ENABLED, value: "true"}
+            {{- end }}
           resources: {{ toYaml .Values.control.resources | nindent 12 }}
           securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           livenessProbe: {httpGet: {path: /health/live, port: http}, initialDelaySeconds: 15, periodSeconds: 20}

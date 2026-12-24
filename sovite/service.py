@@ -191,6 +191,11 @@ class Platform:
                 input_class=row.resolved.get("input_class", row.resolved["grant"]["input_class"]),
                 generation=row.generation, is_operator=row.resolved.get("submission_role") == "operator",
                 workflow_bound=selected is not None)
+            occurrence = row.resolved.get("operator_occurrence")
+            if occurrence is not None:
+                from .operator_recipes import check_binding
+                check_binding(self, session, occurrence, grant_id=row.grant_id, task=row.task,
+                              input_class=recipe["input_class"], expected_generation=row.generation)
             if purpose == "active":
                 currentness.check_job(self, row, recipe, authorization_started_at=started)
             source_release = row.resolved.get("source_release")
@@ -286,7 +291,7 @@ class Platform:
                workflow_role: str | None = None, source_release: str | None = None,
                transfer_id: str | None = None, previous_attempt: str | None = None,
                selection_reason: str | None = None,
-               repository_run: dict | None = None) -> Job:
+               repository_run: dict | None = None, operator_occurrence: dict | None = None) -> Job:
         from .attempts import previous, validate_metadata
         validate_metadata(previous_attempt, selection_reason)
         try:
@@ -331,11 +336,25 @@ class Platform:
                     or repository_run.get("input_class") != input_class):
                 raise PlatformError("invalid_repository_run", "Repository-run owner binding is invalid", 422)
             request["repository_run"] = repository_run
+        if operator_occurrence is not None:
+            if not is_operator or caller != "operator" or any(value is not None for value in (
+                    workflow_binding, repository_run, source_release, transfer_id, previous_attempt, selection_reason)):
+                raise PlatformError("invalid_operator_occurrence", "Operator occurrence requires a direct operator submission", 422)
+            from .operator_recipes import occurrence_identity
+            try:
+                if idempotency_key != digest(occurrence_identity(operator_occurrence)):
+                    raise ValueError("Trigger identity mismatch")
+            except (KeyError, TypeError, ValueError):
+                raise PlatformError("invalid_operator_occurrence", "Occurrence identity is invalid", 422) from None
+            request["operator_occurrence"] = operator_occurrence
         if expected_generation is not None:
             request["expected_generation"] = expected_generation
         try:
             request_digest = digest(request)
-            key = digest({"caller": caller, "key": idempotency_key})
+            key_material = {"caller": caller, "key": idempotency_key}
+            if operator_occurrence is not None:
+                key_material["domain"] = "operator-occurrence/v1"
+            key = digest(key_material)
         except (ValueError, TypeError, RecursionError):
             raise PlatformError("invalid_request", "The task request must contain valid UTF-8 values", 422) from None
         try:
@@ -350,6 +369,10 @@ class Platform:
                     # Receipt recovery never re-admits or executes work. The result
                     # projection independently rechecks current release authority.
                     return existing
+                if operator_occurrence is not None:
+                    from .operator_recipes import check_admission
+                    check_admission(self, session, operator_occurrence, grant_id=grant_id,
+                                    task=task, input_class=input_class, expected_generation=expected_generation)
                 if workflow_binding is not None:
                     selected = self._check_workflow_binding(session, workflow_binding, workflow_role)
                     if selected["grant_id"] != grant_id or selected["input_class"] != input_class:
@@ -394,11 +417,18 @@ class Platform:
                 if workflow_binding is not None:
                     recipe.update(workflow_binding=workflow_binding, workflow_role=workflow_role,
                                   source_release=source_release, transfer_id=transfer_id)
+                if operator_occurrence is not None:
+                    recipe["operator_occurrence"] = copy.deepcopy(operator_occurrence)
                 recipe["submission_role"] = "operator" if is_operator else "caller"
                 row = Job(id=uuid.uuid4().hex, receipt="rcpt_" + secrets.token_urlsafe(24), idempotency_key=key, request_digest=request_digest, caller=caller, grant_id=grant_id, generation=recipe["generation"], resolved=recipe, task=task, status="queued", attempts=0, next_attempt_at=time.time())
                 currentness.bind_job(self, row, admission)
                 session.add(row)
-                self.db.audit(session, caller, "task.accepted", row.id, {"grant_id": grant_id, "generation": row.generation})
+                audit_detail = {"grant_id": grant_id, "generation": row.generation}
+                if operator_occurrence is not None:
+                    audit_detail.update(recipe_id=operator_occurrence["recipe_id"],
+                                        recipe_revision=operator_occurrence["recipe_revision"],
+                                        trigger=operator_occurrence["trigger"])
+                self.db.audit(session, caller, "task.accepted", row.id, audit_detail)
                 session.flush()
                 return row
         except currentness.CurrentnessError as exc:
