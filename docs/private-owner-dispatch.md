@@ -156,6 +156,51 @@ route, environment and TLS trust.
 
 The installed resolver binds each exact operation key and grant to durable owner enrollment. A receipt must confirm `held` for reserve or `dispatched` for mark and report `cancel_requested: false` before routing advances. This also applies to a successful write response, since replay may return a historical result. Missing receipts stay unknown.
 
+### Enrolled Vuoro Cloud budget dispatch
+
+An explicitly installed `CloudCommitmentBudgetContext` selects the optional
+Cloud adjunct instead of the direct owner client. Its `BudgetDispatchScope`
+represents the owner-managed `budget-dispatch-scope/v1` enrollment. The exact
+scope digest is carried in both authenticated occurrence and run proofs as
+`budget_dispatch_scope_digest`, and becomes part of the durable lineage and
+signed route-evidence scope. Proofs without this field retain their original
+lineage digests. The trusted proof resolver must verify the live lease ID and
+generation, the owner enrollment and the mapping from the local Sovite caller
+to the external principal. The installation must also enroll the precise
+execution grant and budget route. The external OAuth client/grant is bound
+separately because it is an identity of the Cloud resource, while the Sovite
+grant authorizes an execution route. No user policy supplies these bindings.
+The supported repository identifier must satisfy both the enrolled Cloud scope
+and the current Vuoro assertion verifier (`[a-z0-9][a-z0-9._-]{0,127}`).
+
+The context fixes the exact HTTPS MCP resource URI, dedicated CA PEM, AS
+issuer and Ed25519 public key/key ID, environment, credential reference and
+resolver, and optionally the qualified catalog revision. The resolver supplies
+an access token for that resource, client, grant, workspace, principal epoch
+and `vuoro:work.claim` scope. The transport verifies the signature and claims
+before sending; the Cloud resource independently checks current OAuth grant,
+workspace role, repository admission and mutation freeze, obtains a fresh
+owner authorization observation and rechecks the grant before issuing the
+body-bound dispatch assertion. The budget owner again checks current
+scope/enrollment/lease before any effect. No generic budget authority or
+access to status, cancel, finish or unrelated operations is required.
+
+The client sends `budget-dispatch-request/v1` only to the exact resource's
+`/budget-dispatch/v1` adjunct, with matching `X-Request-ID` and invocation
+correlation. TLS trust is restricted to the installed CA, proxy trust and
+redirects are disabled, and the response is bounded with an exact matching
+`invocation-result/v1` envelope. Stable reserve and mark keys and the
+receipt-only reconciliation rules above apply to both transports. A proof with
+an enrolled adjunct scope cannot select the direct-owner transport; an
+unavailable or ambiguous outcome leaves the attempt held for reconciliation.
+
+Deployment requires the released Vuoro budget owner and service with the
+explicit scoped verifier, the immutable budget-enabled owner composition,
+Cloud's opt-in adjunct release, an owner-managed enrollment and qualified
+resource path, and installed proof/context resolvers with independently
+provisioned exact access-token and TLS trust. Application startup remains
+independent of this optional composition.
+
 
 
 ## Installed owner evidence snapshots
@@ -197,3 +242,97 @@ The deployed attestor, signed observation collection from provider account
 and harness owners, and production credential enrollment are separate
 installation requirements. The optional store issues no provider or budget
 requests by itself.
+## Independent route evidence attestor
+
+`RouteEvidenceAttestor` and the `sovite-route-evidence-attestor` command
+implement the producer side of the private snapshot contract. Keep installs
+the attestor as a separate owner process with its own Ed25519 signing key.
+Its enrollment binds one installation, principal, workspace, repository and
+set of grants. Upstream issuers have explicit public-key enrollments, exactly
+one role per key, a validity interval, a bounded fact lifetime and a subset of
+those grants. The attestor key and all fact issuer keys must be distinct.
+There is no provider lookup, account login or credential resolver in this
+producer.
+
+Each upstream fact is a closed JSON object with `payload` and an Ed25519
+`signature` (standard base64 of the signature over `sovite.db.canonical(payload)`).
+The payload has exactly these fields:
+
+- `schema` (`sovite.route-fact/v1`), `installation_id`, `issuer_id`, `role`.
+- `scope_digest`, computed using `route_evidence_scope`, and the exact installed
+  `generation`.
+- `observed_at`, `expires_at` (UTC epochs).
+- `route`, containing `grant_id`, `model_id`, `provider_model`, `model_adapter`,
+  `model_family`, `model_class`, `harness_id`, `harness_capabilities` (array),
+  `provider`, and `release` (null or a structured
+  `[major, minor, patch, [prerelease]]` value).
+- `fact`, with exactly the fields for the issuer's enrolled role.
+
+| Role | Required fact fields |
+| --- | --- |
+| `qualification` | `qualified` (true), `evidence_ref` |
+| `entitlement` | `account_entitled` (true), `model_available` (true), `evidence_ref` |
+| `pricing` | `billing_basis`, `hold_amount` (bounded positive decimal string), `evidence_ref`, `offer` |
+
+`evidence_ref` is a `sha256:`-prefixed digest referring to the upstream
+issuer's retained qualification, account observation or price quote. The
+qualification issuer must have established the current exact deployment,
+model and harness qualification. Generic deployment qualification alone cannot
+supply model-family, account or quote facts. The account issuer must have
+verified availability and entitlement in the enrolled principal's account.
+The pricing issuer must have established the exact conservative reservation
+amount on the stated billing basis. If the quote uses a time-limited offer,
+`offer` is the closed object with `kind: unit_cost_reduction`, integer
+`reduction_percent` (1–100), `provenance` (SHA-256 reference), exact matching
+`billing_basis`, `observed_at`, and `expires_at`. An ordinary quote has
+`offer: null`. A reduction percentage supplies context for an already
+established quote. The producer preserves the signed hold amount verbatim and
+does not calculate a discount or infer a price.
+
+For each enrolled grant the attestor requires exactly one valid positive fact
+from each role. Missing, duplicated, stale, unqualified, conflicting or
+incorrectly signed facts omit that grant. The three roles must attest the same
+exact route object. The producer validates the reviewed private bundle and its
+generation, normal recipe authorization and exact installed model and harness.
+The snapshot references are digests of the three exact signed fact envelopes.
+The producer emits candidates sorted by grant, a complete empty snapshot if
+none qualify, and an expiry no later than the earliest candidate fact, issuer,
+offer or snapshot lifetime. Keys, raw upstream evidence, task content and
+account or lease secrets are absent from this payload. The enrolled receiver
+must still authenticate the live occurrence or run and apply its own current
+qualification, grant, inhibition and execution fences before accepting it.
+
+The independent CLI takes five explicit paths:
+
+```sh
+sovite-route-evidence-attestor \
+  --enrollment /owner/enrollment.json \
+  --private-key /owner/private/attestor.pem \
+  --bundle /owner/reviewed-bundle.yaml \
+  --request /owner/request.json \
+  --output /owner/out/snapshot.json
+```
+
+The public enrollment document has exactly `schema`
+(`sovite.route-attestor-enrollment/v1`), `installation_id`, `attestor`
+and `fact_issuers`. The latter entries use the fields of
+`RouteEvidenceEnrollment` and `RouteFactIssuer` respectively, with public keys
+encoded as Ed25519 PEM strings and grant IDs as JSON arrays. The request has
+exactly `schema` (`sovite.route-attestation-request/v1`), `proof_kind`
+(`occurrence` or `run`), `proof` (the complete corresponding owner proof
+fields), `input_class`, `revision`, `facts`, and `selected_grant_id`. An
+occurrence snapshot covers the whole enrollment and uses
+`selected_grant_id: null`. A run snapshot is restricted to the exact admitted
+grant supplied by the owner. The receiving store validates that grant against
+the running Job. The private key file must be a regular owner-only file and
+the output path must be new. A nonzero exit means no snapshot should be
+published. The CLI has no network operations or publication side effects.
+
+Keep must obtain the authenticated owner proof through its owner integration,
+allocate revisions against the durable store, retain the signed upstream
+facts under its evidence retention policy, and submit the generated
+snapshot through the existing owner publication seam. CLI input files must
+remain in that independent owner boundary. This source implementation does
+not enroll provider accounts or install upstream signers, and the static
+fact collection fixture does not establish any live provider or offer
+availability.

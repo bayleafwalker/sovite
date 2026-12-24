@@ -1021,3 +1021,32 @@ def test_schema5_preservation_oracle_detects_historical_damage(database, damage)
         assert after["counts"] == before["counts"]
     with pytest.raises(AssertionError):
         assert after == before
+
+
+def test_audit_verification_uses_one_committed_snapshot_during_append(database):
+    db = database
+    db.migrate()
+    if db.engine.dialect.name == "sqlite":
+        with db.engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+    with db.sessions.begin() as session:
+        db.audit(session, "fixture", "first", "audit")
+    initial = db.verify_audit()
+    appended = False
+
+    def append_after_event_scan(connection, cursor, statement, params, context, executemany):
+        nonlocal appended
+        if not appended and statement.lstrip().upper().startswith("SELECT") and "audit_events" in statement:
+            appended = True
+            with db.sessions.begin() as writer:
+                db.audit(writer, "fixture", "second", "audit")
+
+    event.listen(db.engine, "after_cursor_execute", append_after_event_scan)
+    try:
+        concurrent = db.verify_audit()
+    finally:
+        event.remove(db.engine, "after_cursor_execute", append_after_event_scan)
+    assert appended and concurrent == initial and concurrent["valid"]
+    subsequent = db.verify_audit()
+    assert subsequent["valid"] and subsequent["events"] == initial["events"] + 1
+    assert subsequent["head"] != initial["head"]

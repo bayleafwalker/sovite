@@ -710,12 +710,21 @@ class Database:
         expected_hash = "0" * 64
         expected_sequence = 1
         with self.sessions() as session:
+            # Both reads must observe one committed snapshot. PostgreSQL's default
+            # READ COMMITTED and SQLite's legacy autocommit SELECTs can otherwise
+            # see an audit append between the event scan and the head read.
+            if self.engine.dialect.name == "postgresql":
+                session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            else:
+                session.connection().exec_driver_sql("BEGIN")
             rows = session.scalars(select(AuditEvent).order_by(AuditEvent.sequence)).all()
-            for row in rows:
-                body = {name: getattr(row, name) for name in ("sequence", "created_at", "actor", "action", "target", "detail", "previous_hash")}
-                if row.sequence != expected_sequence or row.previous_hash != expected_hash or row.hash != digest(body):
-                    return {"valid": False, "events": len(rows), "failed_sequence": row.sequence}
-                expected_hash, expected_sequence = row.hash, expected_sequence + 1
             head = session.get(MetadataRow, "audit_head")
-            valid = head is not None and head.value == {"sequence": len(rows), "hash": expected_hash}
-            return {"valid": valid, "events": len(rows), "head": expected_hash, "limitation": "Local chain integrity; external checkpoints are required to detect full-history replacement."}
+            head_value = head.value if head is not None else None
+        # Release the read transaction before hashing the chain.
+        for row in rows:
+            body = {name: getattr(row, name) for name in ("sequence", "created_at", "actor", "action", "target", "detail", "previous_hash")}
+            if row.sequence != expected_sequence or row.previous_hash != expected_hash or row.hash != digest(body):
+                return {"valid": False, "events": len(rows), "failed_sequence": row.sequence}
+            expected_hash, expected_sequence = row.hash, expected_sequence + 1
+        valid = head_value == {"sequence": len(rows), "hash": expected_hash}
+        return {"valid": valid, "events": len(rows), "head": expected_hash, "limitation": "Local chain integrity; external checkpoints are required to detect full-history replacement."}

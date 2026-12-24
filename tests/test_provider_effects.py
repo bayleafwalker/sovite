@@ -98,9 +98,11 @@ EFFECT_MODULES = {
     "local_evaluation.py", "runtime_pilot/substrate.py",
     # Owner, resource, gateway-control, result and Git traffic; no model request.
     "castle_client.py",  # Private C0 recipient and read-only owner permit; no provider.
+    "keep_s3.py",  # Dedicated protected Keep material storage; no provider.
     "control_client.py", "execution_client.py", "gateway/client.py", "native_permit_client.py",
     "repository_native_git.py", "repository_sessions.py", "resource_gateway_service.py", "resource_gateway_v2.py",
     "resource_target_executors.py", "vuoro_adapter.py", "vuoro_commitment_budget.py",
+    "vuoro_budget_dispatch.py",
     # Witness traffic observes scoped owner, engine and model identity only.
     "model_peer_host.py", "model_peer_witness.py", "model_peer_scope.py",
 }
