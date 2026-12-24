@@ -48,6 +48,8 @@ class Reason(StrictBody):
 
 class RoutePolicyPreview(StrictBody):
     policy: dict
+    input_class: str | None = Field(default=None, min_length=1, max_length=96)
+    expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class BundleDraft(StrictBody):
@@ -196,7 +198,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                     return JSONResponse({"detail": {"code": code, "message": "Request exceeds the configured limit"}}, status_code=413)
             request._body = bytes(data)
             if (request.url.path.startswith("/api/workflows/")
-                or request.url.path == "/api/output-releases"
+                or request.url.path in {"/api/output-releases", "/api/route-policy/preview"}
                 or request.url.path.startswith("/internal/execution/")):
                 from .hosting import bounded_json
                 try:
@@ -625,7 +627,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     async def route_policy_preview(body: RoutePolicyPreview, auth=Depends(operator)):
         from .route_policy import RoutePolicyError, preview
         try:
-            return preview(platform, body.policy)
+            return preview(platform, body.policy, input_class=body.input_class,
+                           expected_generation=body.expected_generation)
         except RoutePolicyError as exc:
             raise PlatformError("invalid_route_policy", str(exc), 422) from exc
 
