@@ -17,6 +17,7 @@ from websockets.exceptions import InvalidStatus
 from sovite.adapters import RuntimeFailure
 from sovite.repository_native_runtime import (ExecutorRelay, NativeAppServer, NATIVE_TOOLS,
                                                check_tools, VERSION)
+from native_support import work
 from test_native_responses import HttpPeer, event, USAGE
 from sovite.connector.helper import validate_body
 
@@ -39,7 +40,7 @@ def test_relay_denies_unauthenticated_connection_before_process_creation():
             nonlocal calls
             calls+=1
             raise AssertionError('No native process may start')
-        relay=ExecutorRelay(forbidden,time.time()+5,lambda:True)
+        relay=ExecutorRelay(forbidden,work(time.time()+5))
         async with relay.listen():
             with pytest.raises(InvalidStatus) as denied:
                 async with connect(relay.url,proxy=None): pass
@@ -54,7 +55,7 @@ def test_relay_watchdog_observes_revocation_without_native_frames():
         def authorization():
             if not current: raise RuntimeFailure('authorization_revoked')
         async def forbidden(): raise AssertionError('No process requested')
-        relay=ExecutorRelay(forbidden,time.time()+5,authorization)
+        relay=ExecutorRelay(forbidden,work(time.time()+5,authorization))
         async with relay.listen():
             current=False
             await asyncio.wait_for(relay.failure.wait(),1)
@@ -187,7 +188,7 @@ def test_native_shell_routes_to_executor_with_fixed_tool_inventory_and_repair_co
             child.stdin=RecordingWriter()
             return child
         deadline=time.time()+15
-        relay=ExecutorRelay(process,deadline,lambda:True)
+        relay=ExecutorRelay(process,work(deadline))
         async with peer.serve(),relay.listen():
             app=NativeAppServer(installed_codex,home,model_name,peer.origin,'synthetic-bridge-token',deadline,lambda:True)
             try:
@@ -245,7 +246,7 @@ def test_relay_checks_current_owner_before_rpc_effect_or_disclosure(tmp_path,dir
                 stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,start_new_session=True)
             started.set();return child
-        relay=ExecutorRelay(process,time.time()+5,authorize)
+        relay=ExecutorRelay(process,work(time.time()+5,authorize))
         async with relay.listen():
             async with connect(relay.url,additional_headers={'Authorization':'Bearer '+relay.token},proxy=None) as client:
                 await asyncio.wait_for(started.wait(),1)
@@ -272,7 +273,7 @@ def test_relay_whole_deadline_closes_process_and_refuses_reconnection():
             return await asyncio.create_subprocess_exec(sys.executable,'-c','import time;time.sleep(30)',
                 stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,start_new_session=True)
-        relay=ExecutorRelay(process,time.time()+.3,lambda:True)
+        relay=ExecutorRelay(process,work(time.time()+.3))
         async with relay.listen():
             async with connect(relay.url,additional_headers={'Authorization':'Bearer '+relay.token},proxy=None) as client:
                 with pytest.raises(ConnectionClosed):await asyncio.wait_for(client.recv(),2)
@@ -373,7 +374,7 @@ def test_relay_validates_frames_before_forwarding(monkeypatch, raw, forwarded):
         async def factory(): return process
         async def stopped(_process): return 0
         monkeypatch.setattr(module, 'stop_process', stopped)
-        relay = ExecutorRelay(factory, time.time()+10, lambda: True)
+        relay = ExecutorRelay(factory, work(time.time()+10))
         await relay._relay(Connection())
         assert written == ([raw.encode() + b'\n'] if forwarded else [])
         assert relay.failed
@@ -404,7 +405,7 @@ def test_relay_validates_executor_output_before_forwarding(monkeypatch, raw, for
         async def factory(): return process
         async def stopped(_process): return 0
         monkeypatch.setattr(module, 'stop_process', stopped)
-        relay = ExecutorRelay(factory, time.time()+10, lambda: True)
+        relay = ExecutorRelay(factory, work(time.time()+10))
         await relay._relay(Connection())
         assert sent == ([raw[:-1].decode()] if forwarded else [])
         assert relay.failed
