@@ -46,6 +46,10 @@ class Reason(StrictBody):
     reason: str = Field(min_length=1, max_length=500)
 
 
+class RoutePolicyPreview(StrictBody):
+    policy: dict
+
+
 class BundleDraft(StrictBody):
     bundle: dict
 
@@ -616,6 +620,14 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 runtime = session.get(GrantState, grant["id"])
                 rows.append({**grant, "inhibited": bool(runtime and runtime.inhibited), "reason": runtime.reason if runtime else "", "updated_at": runtime.updated_at if runtime else None, "qualified": qualified})
             return {"items": rows}
+
+    @app.post("/api/route-policy/preview")
+    async def route_policy_preview(body: RoutePolicyPreview, auth=Depends(operator)):
+        from .route_policy import RoutePolicyError, preview
+        try:
+            return preview(platform, body.policy)
+        except RoutePolicyError as exc:
+            raise PlatformError("invalid_route_policy", str(exc), 422) from exc
 
     @app.post("/api/grants/{grant_id}/inhibit")
     async def inhibit(grant_id: str, body: Reason, auth=Depends(operator)):
