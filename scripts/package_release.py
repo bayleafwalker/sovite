@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -15,7 +16,12 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {"README.md", "pyproject.toml", "requirements.lock", "uv.lock", "Dockerfile", "compose.yaml", ".gitignore", ".dockerignore"}
-EXPLICIT_SOURCE_FILES = {"sovite/repository_native_luna_catalog.LICENSE"}
+EXPLICIT_SOURCE_FILES = {
+    "sovite/repository_native_luna_catalog.LICENSE",
+    "tests/browser/route_console_smoke.mjs",
+    "tests/browser/session_console_smoke.mjs",
+    "verification/interactive-sessions/README.md",
+}
 SOURCE_DIRS = {"sovite", "config", "contracts", "deploy", "scripts", "tests", "docs"}
 SOURCE_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".json", ".toml", ".sh", ".html", ".js", ".css", ".svg", ".txt", ".tpl", ".tsp"}
 EXCLUDED_PARTS = {"__pycache__", ".pytest_cache", ".state", ".venv", "node_modules", "build", "dist", "backups"}
@@ -105,7 +111,10 @@ def validate_contract_provenance(files):
 def package(output: Path):
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
     files = list(source_files())
-    created = datetime.now(timezone.utc)
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    created = datetime.fromtimestamp(int(epoch), timezone.utc) if epoch is not None else datetime.now(timezone.utc)
+    if not 1980 <= created.year <= 2107:
+        raise ValueError("Release timestamp is outside the ZIP timestamp range")
     validate_contract_provenance(files)
     manifest = {
         "format": "sovite-source-release/v1",
@@ -129,7 +138,11 @@ def package(output: Path):
             entry.external_attr = (stat.S_IFREG | (0o755 if path.suffix == ".sh" else 0o644)) << 16
             entry.compress_type = ZIP_DEFLATED
             archive.writestr(entry, body)
-        archive.writestr("sovite/RELEASE-MANIFEST.json", json.dumps(manifest, indent=2) + "\n")
+        entry = ZipInfo("sovite/RELEASE-MANIFEST.json", date_time=created.timetuple()[:6])
+        entry.create_system = 3
+        entry.external_attr = (stat.S_IFREG | 0o644) << 16
+        entry.compress_type = ZIP_DEFLATED
+        archive.writestr(entry, json.dumps(manifest, indent=2) + "\n")
     with ZipFile(output) as archive:
         if archive.testzip() is not None:
             raise ValueError("Release archive verification failed")

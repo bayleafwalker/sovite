@@ -54,6 +54,21 @@ def test_release_archive_contains_locked_tsp_sources_and_verified_sdk_inventory(
             assert hashlib.sha256(archive.read(v2_data + path)).hexdigest() == expected
 
 
+def test_source_release_is_reproducible_at_fixed_epoch_and_includes_console_verification(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1793471092")
+    first = tmp_path / "first.zip"
+    second = tmp_path / "second.zip"
+    package_release.package(first)
+    package_release.package(second)
+    assert first.read_bytes() == second.read_bytes()
+    with ZipFile(first) as archive:
+        assert {
+            "sovite/tests/browser/route_console_smoke.mjs",
+            "sovite/tests/browser/session_console_smoke.mjs",
+            "sovite/verification/interactive-sessions/README.md",
+        } <= set(archive.namelist())
+
+
 def test_source_release_includes_native_luna_catalog_license_with_exact_manifest(tmp_path):
     relative = "sovite/repository_native_luna_catalog.LICENSE"
     expected = (ROOT / relative).read_bytes()
