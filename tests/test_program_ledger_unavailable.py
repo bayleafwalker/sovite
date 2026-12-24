@@ -84,8 +84,8 @@ def test_private_ledger_writers_are_not_imported_by_product_modules():
     from pathlib import Path
     import sovite
     root = Path(sovite.__file__).parent
-    # The Work writer builds on the core. Both are private: nothing else may use either.
-    private = {"program_ledger_core", "program_work_ledger"}
+    # The Work writer builds on the core. All three are private fixture algorithms.
+    private = {"program_ledger_core", "program_work_ledger", "program_census_core"}
     allowed = {("program_work_ledger.py", "program_ledger_core")}
     found = set()
     for path in root.rglob("*.py"):
