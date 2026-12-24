@@ -217,6 +217,13 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             candidate_publication_service = runtime.publication
     if direct_c0_owner is not None and (direct_c0_owner.platform is not platform or direct_c0_owner.sessions is not interactive_session_owner):
         raise ValueError("Direct C0 requires its exact composed session owner")
+    if settings.review_dispatch_runtime_config:
+        if review_dispatch_owner is not None:
+            raise ValueError("Review owner composition is ambiguous")
+        from .review_dispatch_runtime import ReviewRuntimeFile
+        review_runtime_file = ReviewRuntimeFile(settings, platform)
+        review_dispatch_owner = review_runtime_file.current().owner
+        review_dispatch_owner.runtime_supplier = lambda: review_runtime_file.current().owner
     if review_dispatch_owner is not None:
         from .review_dispatch import ReviewDispatchOwner
         if (not isinstance(review_dispatch_owner, ReviewDispatchOwner) or review_dispatch_owner.platform is not platform
@@ -256,7 +263,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 worker_task.cancel()
                 await asyncio.gather(worker_task, return_exceptions=True)
 
-    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.32", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.33", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     interactive_session_owner = interactive_session_owner or InteractiveSessionOwner()
     app.state.interactive_session_owner = interactive_session_owner
     app.state.platform = platform
@@ -989,7 +996,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             if "protocolVersion" in params and not isinstance(requested, str):
                 return rpc_error(-32602, "Invalid parameters")
             version = requested if requested in {"2025-03-26", "2025-06-18", "2025-11-25"} else "2025-11-25"
-            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.32"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
+            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.33"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
         if method == "ping":
             return reply({})
         if method == "tools/list":

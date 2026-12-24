@@ -46,6 +46,9 @@ def runtime_settings_fingerprint(settings: Settings) -> str:
     if settings.repository_runtime_config is not None:
         binding["repository_runtime"] = {
             "config_path": str(Path(settings.repository_runtime_config).resolve())}
+    if settings.review_dispatch_runtime_config is not None:
+        binding["review_dispatch_runtime"] = {
+            "config_path": str(Path(settings.review_dispatch_runtime_config).resolve())}
     return "sha256:" + digest(binding)
 
 

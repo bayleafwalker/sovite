@@ -103,7 +103,7 @@ def replay_safe(resolved: dict) -> bool:
     # A repository edit may have reached an external provider or tool before a
     # worker disappeared. Preserve the workspace/evidence and require an
     # explicit owner reconciliation; never replay it as an ordinary task.
-    if resolved.get("repository_run") is not None or "direct_c0" in resolved:
+    if resolved.get("repository_run") is not None or "direct_c0" in resolved or "dispatch_occurrence" in resolved:
         return False
     harness = resolved["harness"]
     if native_codex_responses_external(resolved) or fenced_native(resolved):
@@ -113,7 +113,7 @@ def replay_safe(resolved: dict) -> bool:
 
 def _recovery_replay_safe(resolved: dict) -> bool:
     """Validate stored replay flags before they can authorize a retry."""
-    if resolved.get("repository_run") is not None:
+    if resolved.get("repository_run") is not None or "dispatch_occurrence" in resolved:
         return False
     harness = resolved.get("harness")
     tools = resolved.get("tools", [])
@@ -581,7 +581,7 @@ class LeaseService:
                 from .repository_runs import RUN_SCHEMA
                 in_scope = and_(Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA,
                                 in_scope)
-            if dispatch_candidates:
+            if dispatch_candidates or self.dispatch_occurrence_key is None:
                 in_scope = and_(in_scope, occurrence_scope)
             # SQLite CASE is lazy; malformed JSON reaches candidate validation.
             return query.where(case((func.json_valid(Job.resolved) == 0, True), else_=in_scope))
@@ -606,7 +606,7 @@ class LeaseService:
                 from .repository_runs import RUN_SCHEMA
                 in_scope = and_(Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA,
                                 in_scope)
-            if dispatch_candidates:
+            if dispatch_candidates or self.dispatch_occurrence_key is None:
                 in_scope = and_(in_scope, occurrence_scope)
             # PostgreSQL json can store escapes which text JSON operators reject.
             # On PG16+, jsonb input validation distinguishes bad escapes from
@@ -623,9 +623,9 @@ class LeaseService:
         raise RuntimeError("unsupported recovery database")
 
     def _guard_fresh_reservation(self, session, compute_id, *, request_recovery=False):
-        if self.direct_job_id is not None:
-            # A dedicated one-shot occurrence is already bound to this exact
-            # Job. It borrows no ordinary recovery cursor or retry authority.
+        if self.direct_job_id is not None or self.dispatch_occurrence_key is not None:
+            # Dedicated one-shot and owner-routed occurrences are already
+            # bound to an exact Job and use their own recovery boundary.
             return
         from .recovery_cursor import peek_cursor
         try:
@@ -1193,8 +1193,8 @@ class LeaseService:
 
     def recover_expired(self):
         """Recover expired owners; global failures prevent a subsequent claim."""
-        if self.direct_job_id is not None:
-            raise ValueError("Use exact direct C0 recovery")
+        if self.direct_job_id is not None or self.dispatch_occurrence_key is not None:
+            raise ValueError("Use exact scoped recovery")
         try:
             return self._recover_expired_sweep()
         except _RecoverySweepIncomplete:
@@ -1217,6 +1217,21 @@ class LeaseService:
             if job is None:
                 return False
             check_job(self.platform, session, job)
+            if job.status != "running" or job.lease_until is None or job.lease_until >= time.time():
+                return False
+            return self._close_owner(job.id, recovery_session=session)
+
+    def recover_dispatch_expired(self, job_id):
+        """Retire only an expired exact routed occurrence without a shared cursor."""
+        if self.dispatch_occurrence_key is None:
+            raise ValueError("Exact dispatch occurrence scope required")
+        from .collection_transaction import owner_transaction
+        from .dispatch_admission import _bound_record
+        with owner_transaction(self.platform.db) as session:
+            job = session.get(Job, job_id)
+            if job is None or not self._eligible_job(job):
+                return False
+            _bound_record(session, job)
             if job.status != "running" or job.lease_until is None or job.lease_until >= time.time():
                 return False
             return self._close_owner(job.id, recovery_session=session)
@@ -2205,7 +2220,10 @@ class LeaseService:
                         # the conservative terminal decision. Reserved rows
                         # keep their existing pre-start path below.
                         validate_retry()
-                    if self.direct_job_id is not None or unresolved_work or explicit_uncertainty or native_maybe_dispatched:
+                    routed_started = (self.dispatch_occurrence_key is not None
+                                      and (legacy_no_lease or lease.phase == "started"))
+                    if (self.direct_job_id is not None or unresolved_work or explicit_uncertainty
+                            or native_maybe_dispatched or routed_started):
                         row.status, row.error_code = "blocked", "execution_uncertain"
                     elif row.cancel_requested:
                         row.status, row.error_code = "cancelled", "cancelled"

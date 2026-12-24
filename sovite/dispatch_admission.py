@@ -78,6 +78,9 @@ def _candidate_recipe(coordinator, session, proof, grant_id, review=None):
         check_admission(platform, session, review.occurrence, grant_id=grant_id, task=review.task,
                         input_class=proof.input_class, expected_generation=proof.generation,
                         caller=proof.principal_id, dispatch_policy_id=coordinator.policy_id)
+        accepts = getattr(coordinator.worker, "accepts_recipe", None)
+        if callable(accepts) and not accepts(recipe):
+            raise PlatformError("review_worker_profile_unavailable", "Review is outside the enrolled worker profile", 403)
     elif any(item["grant_id"] == grant_id and (item.get("owner_dispatch_policy") is not None
             or (not proof.is_operator and item.get("review_packet", {}).get("caller") == proof.principal_id))
             for item in bundle.get("operator_recipes", ())):

@@ -96,8 +96,21 @@ class ReviewDispatchOwner:
         self.coordinator = coordinator
         self.platform = coordinator.platform
         self.enrollment = enrollment
+        self.route_evidence_publisher = None
+        self.runtime_supplier = None
+
+    def refresh_route_evidence(self, proof):
+        if self.route_evidence_publisher is not None:
+            self.route_evidence_publisher(proof)
 
     def admit(self, recipe, occurrence, task, caller):
+        if self.runtime_supplier is not None:
+            try:
+                current = self.runtime_supplier()
+            except Exception:
+                raise PlatformError("review_owner_proof_unavailable", "Current enrolled review owner is unavailable", 503) from None
+            if current is not self:
+                return current.admit(recipe, occurrence, task, caller)
         from .operator_recipes import check_admission
         enrollment = self.enrollment
         if (recipe["id"] != enrollment.recipe_id or caller != enrollment.caller
@@ -123,6 +136,10 @@ class ReviewDispatchOwner:
                     request.repository_id, request.occurrence_id, request.generation, request.task_digest, request.input_class)):
             raise PlatformError("review_owner_proof_unavailable", "Current enrolled Work occurrence proof is unavailable", 503)
         review = ReviewAdmission(occurrence, task, recipe["grant_id"], self.coordinator.policy_id)
+        try:
+            self.refresh_route_evidence(proof)
+        except Exception:
+            raise PlatformError("review_route_evidence_unavailable", "Current enrolled route evidence is unavailable", 503) from None
         try:
             return self.coordinator.admit(proof, task, review=review)
         except DispatchUncertain:
