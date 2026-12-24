@@ -565,11 +565,17 @@ def validate_bundle(bundle: dict) -> dict:
             _fail(f"{agent['id']}: native Codex requires a supported wire_api responses service")
         if native == "native-codex" and model["adapter"] == "openai-compatible":
             catalog = model.get("native_codex_catalog")
-            if not isinstance(catalog, dict) or catalog.get("slug") != model["model"]:
-                _fail(f"{agent['id']}: native Codex Responses requires exact native_codex_catalog metadata matching the installed model slug")
-            effort = model.get("parameters", {}).get("reasoning_effort")
-            if effort is not None and effort not in {item["effort"] for item in catalog["supported_reasoning_levels"]}:
-                _fail(f"{agent['id']}: reasoning_effort must be listed in native_codex_catalog.supported_reasoning_levels")
+            # Catalog metadata was added after native Codex bindings existed.
+            # Preserve readability of older bundles; the launch adapter still
+            # refuses to prompt unless a qualified exact model profile exists.
+            if catalog is not None:
+                if catalog.get("slug") != model["model"]:
+                    _fail(f"{agent['id']}: native_codex_catalog metadata must match the installed model slug")
+                if catalog.get("supported_in_api") is not True:
+                    _fail(f"{agent['id']}: native_codex_catalog model must declare API support")
+                effort = model.get("parameters", {}).get("reasoning_effort")
+                if effort is not None and effort not in {item["effort"] for item in catalog["supported_reasoning_levels"]}:
+                    _fail(f"{agent['id']}: reasoning_effort must be listed in native_codex_catalog.supported_reasoning_levels")
     for grant in bundle["grants"]:
         if v2 and any("connection" in model for model in bundle["models"]):
             if grant.get("on_outage", "queue") == "queue" and "availability_wait_seconds" not in grant:

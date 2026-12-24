@@ -149,7 +149,12 @@ def test_adapter_retains_only_aggregate_and_unchanged_result(monkeypatch, caplog
             assert "SYNTHETIC_PROVIDER_KEY" not in env and not prompt
             return b"codex-cli 0.0.0\n" if failure == "version" else CLI_VERSION.encode() + b"\n"
         assert command[:3] == ["codex", "exec", "--json"]
-        assert "model_catalog_json" in command
+        catalog_path = Path(env["HOME"]) / "native-model-catalog.json"
+        catalog_arg = "model_catalog_json=" + json.dumps(str(catalog_path))
+        assert command.count(catalog_arg) == 1
+        installed_catalog = json.loads(catalog_path.read_text())
+        assert installed_catalog["models"][0]["slug"] == recipe["model"]["model"]
+        assert installed_catalog["models"][0]["supported_reasoning_levels"] == catalog()["supported_reasoning_levels"]
         assert "model_supports_reasoning_summaries" not in command
         assert "model_reasoning_effort=\"none\"" in command
         assert env["SYNTHETIC_PROVIDER_KEY"] == "private-key-fixture"

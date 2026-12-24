@@ -68,14 +68,16 @@ def test_exported_schemas_match_compiler(filename, schema):
     Draft202012Validator.check_schema(schema)
 
 
-def test_native_qwen_binding_requires_exact_catalog_metadata():
+def test_native_qwen_legacy_binding_remains_valid_and_declared_catalog_is_exact():
     bundle = load_bundle(ROOT / "config/platform.ollama.yaml")[0]
     model = next(item for item in bundle["models"] if item["id"] == "native-reasoner")
     metadata = model.pop("native_codex_catalog")
-    with pytest.raises(PolicyError, match="requires exact native_codex_catalog"):
-        validate_bundle(bundle)
+    validate_bundle(bundle)
     model["native_codex_catalog"] = {**metadata, "slug": "qwen3:8b"}
-    with pytest.raises(PolicyError, match="matching the installed model slug"):
+    with pytest.raises(PolicyError, match="must match the installed model slug"):
+        validate_bundle(bundle)
+    model["native_codex_catalog"] = {**metadata, "supported_in_api": False}
+    with pytest.raises(PolicyError, match="must declare API support"):
         validate_bundle(bundle)
     model["native_codex_catalog"] = metadata
     model["parameters"]["reasoning_effort"] = "high"
