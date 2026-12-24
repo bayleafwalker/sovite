@@ -97,6 +97,7 @@ EFFECT_MODULES = {
     # A separate operator tool; it runs no Job and needs a deployment fence.
     "local_evaluation.py", "runtime_pilot/substrate.py",
     # Owner, resource, gateway-control, result and Git traffic; no model request.
+    "castle_client.py",  # Private C0 recipient and read-only owner permit; no provider.
     "control_client.py", "execution_client.py", "gateway/client.py", "native_permit_client.py",
     "repository_native_git.py", "repository_sessions.py", "resource_gateway_service.py", "resource_gateway_v2.py",
     "resource_target_executors.py", "vuoro_adapter.py",
