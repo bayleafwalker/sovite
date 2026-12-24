@@ -753,6 +753,8 @@ installation-specific configuration.
 The optional Keep owner supports durable material receipts and the separately
 enrolled Garage S3 backend with immutable, serialized owner write intents.
 The standalone route evidence attestor verifies separately signed qualification,
-entitlement and pricing facts before issuing complete scoped snapshots. See
+entitlement and pricing facts before issuing complete scoped snapshots. The
+optional budget-dispatch transport binds each request to the exact independently
+enrolled scope and authenticates the dedicated Cloud adjunct. See
 `docs/operations/keep-owner.md` and `docs/private-owner-dispatch.md` for the
 configuration and operational qualification requirements.
