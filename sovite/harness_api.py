@@ -42,6 +42,11 @@ def create_app() -> FastAPI:
     # apply; they are not substitutes for this desired-grant authorization.
     if len(grants) != 1 or not grants[0].get("enabled", True):
         raise ValueError("Configured native harness agent requires exactly one enabled grant")
+    if os.environ.get("SOVITE_NATIVE_QUALIFICATION_ONLY") == "1" and (
+        bundle["mode"] != "development" or grants[0]["input_class"] != "C0"
+        or grants[0]["output_class"] != "C0" or os.environ.get("SOVITE_NATIVE_WORKSPACE")
+    ):
+        raise ValueError("Native recipient qualification requires development-mode C0 without a workspace")
     recipe = resolve_recipe(bundle, grants[0]["id"])
     recipe["generation"] = generation
     native_kind = native_harness_kind(recipe["harness"])

@@ -143,6 +143,8 @@ def compile_bundle(bundle: dict, envelope: dict | None = None) -> tuple[dict, st
             declaration = {key: value for key, value in destination.items() if key in DESTINATION["properties"]}
             if declaration != approved.get(destination["id"]) or destination["clearance"] not in classes or destination["trust_tier"] != "operator-owned" or "restricted_clearance" in destination:
                 raise ValueError("Destination exceeds hosting envelope")
+        if bundle.get("operator_recipes"):
+            raise ValueError("Hosted operator recipes are not qualified")
         if bundle["tools"] or any(agent["tools"] for agent in bundle["agents"]):
             raise ValueError("Hosted tools are not supported")
         for model in bundle["models"]:

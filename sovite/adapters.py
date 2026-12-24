@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ import signal
 import stat
 import ssl
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -20,7 +22,9 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from .native_event_receipt import CLI_VERSION, NativeEventProtocolError, invalid_constant, parse_receipt, unique_object
-from .native_permit import PROOF_HEADER, attempt_proof, fenced_harness
+from .native_permit import PROOF_HEADER, attempt_proof, fenced_harness, pinned_harness_urls
+from .model_peer import (PROTOCOL as OPERATOR_PEER, OWNER_ASSURANCE, PEER_ASSURANCE, OperatorPeerWitnessResolver,
+                         PeerIdentityError, catalog_identity, peer_urls, same_runtime, witness_binding, witness_identity)
 from .policy import GO_ENDPOINT, go_endpoint_matches, native_codex_responses_external, native_harness_kind
 
 
@@ -47,6 +51,46 @@ def endpoint_url(endpoint: str, suffix: str) -> str:
     return endpoint.rstrip("/") if endpoint.rstrip("/").endswith(suffix) else endpoint.rstrip("/") + suffix
 
 
+def native_codex_catalog(model: dict, home: Path) -> Path:
+    """Install the exact, owner-declared Codex 0.163 ModelInfo for one binding."""
+    metadata = model.get("native_codex_catalog")
+    if not isinstance(metadata, dict) or metadata.get("slug") != model.get("model"):
+        raise RuntimeFailure("native_runtime_unavailable")
+    effort = model.get("parameters", {}).get("reasoning_effort")
+    levels = {item.get("effort") for item in metadata.get("supported_reasoning_levels", [])}
+    if effort is not None and effort not in levels:
+        raise RuntimeFailure("native_runtime_unavailable")
+    catalog_model = {
+        "slug": metadata["slug"], "display_name": metadata["display_name"],
+        "description": metadata["display_name"], "supported_reasoning_levels": metadata["supported_reasoning_levels"],
+        "shell_type": metadata["shell_type"], "visibility": metadata["visibility"],
+        "supported_in_api": metadata["supported_in_api"], "priority": 1,
+        "availability_nux": None, "upgrade": None,
+        "model_messages": {"instructions_template": metadata["instructions_template"]},
+        "include_skills_usage_instructions": False, "include_plugin_usage_instructions": False,
+        "include_apps_usage_instructions": False,
+        "supports_reasoning_summary_parameter": metadata["supports_reasoning_summary_parameter"],
+        "default_reasoning_summary": "none", "support_verbosity": metadata["support_verbosity"],
+        "default_verbosity": metadata.get("default_verbosity"),
+        "apply_patch_tool_type": metadata.get("apply_patch_tool_type"),
+        "web_search_tool_type": "text", "truncation_policy": metadata["truncation_policy"],
+        "supports_image_detail_original": False,
+        "effective_context_window_percent": 95, "experimental_supported_tools": [],
+        "input_modalities": metadata["input_modalities"], "supports_search_tool": False,
+        "supports_experimental_context": False, "use_responses_lite": False,
+        "supports_reasoning_effort_updates": False,
+    }
+    if "default_reasoning_level" in metadata:
+        catalog_model["default_reasoning_level"] = metadata["default_reasoning_level"]
+    for field in ("context_window", "max_context_window"):
+        if field in metadata:
+            catalog_model[field] = metadata[field]
+    catalog = home / "native-model-catalog.json"
+    catalog.write_text(json.dumps({"models": [catalog_model]}, separators=(",", ":")))
+    os.chmod(catalog, 0o600)
+    return catalog
+
+
 def require_model_adapter(model: dict) -> None:
     # EXACT_BINDING, PIN_BEFORE_PROMPT: no direct fallback while the gateway is unavailable.
     if model.get("connection", {}).get("kind") == "model-gateway":
@@ -70,6 +114,41 @@ def model_verify(model: dict) -> ssl.SSLContext | bool:
         return True
     try:
         return ssl.create_default_context(cafile=str(path))
+    except (OSError, ssl.SSLError):
+        raise RuntimeFailure("model_trust_missing") from None
+
+
+def operator_peer_trust(model: dict) -> tuple[ssl.SSLContext, str]:
+    """Use only the configured PEM bytes; bind the witness to those same bytes."""
+    path = model_trust_path(model)
+    if path is None:
+        raise RuntimeFailure("model_trust_missing")
+    try:
+        with path.open("rb") as source:
+            pem = source.read(256 * 1024 + 1)
+        if not pem or len(pem) > 256 * 1024:
+            raise ValueError
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.load_verify_locations(cadata=pem.decode("ascii"))
+        return context, "sha256:" + hashlib.sha256(pem).hexdigest()
+    except (OSError, ValueError, UnicodeError, ssl.SSLError):
+        raise RuntimeFailure("model_trust_missing") from None
+
+
+def harness_verify(harness: dict) -> ssl.SSLContext | bool:
+    name = harness.get("tls_trust")
+    if not name:
+        return True
+    path = Path(os.environ.get("SOVITE_HARNESS_TRUST_DIR", "/harness-trust")) / f"{name}.pem"
+    if not path.is_file():
+        raise RuntimeFailure("model_trust_missing")
+    try:
+        # A harness pin is the complete trust store for this peer. Do not add
+        # operating-system roots or consult proxy-provided TLS settings.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(path))
+        return context
     except (OSError, ssl.SSLError):
         raise RuntimeFailure("model_trust_missing") from None
 
@@ -177,8 +256,10 @@ def require_authorization(check):
 
 
 class AdapterRunner:
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None, *,
+                 operator_peer_witness_resolver: OperatorPeerWitnessResolver | None = None):
         self.transport = transport
+        self.operator_peer_witness_resolver = operator_peer_witness_resolver
         self.authorization_check = None
         self.close_native_group = False
         self._gateway_inference = None
@@ -194,10 +275,13 @@ class AdapterRunner:
         return httpx.AsyncClient(timeout=httpx.Timeout(timeout), follow_redirects=False, trust_env=False, transport=self.transport, verify=verify)
 
     async def request_json(self, method: str, url: str, *, payload=None, headers=None, timeout=60, verify=True,
-                           native_dispatch: NativeDispatchWitness | None = None) -> dict:
+                           native_dispatch: NativeDispatchWitness | None = None, strict_peer: bool = False,
+                           peer_digest: str | None = None, peer_valid_until: float | None = None) -> dict:
         require_authorization(self.authorization_check)
         try:
             async with self.client(timeout=timeout, verify=verify) as client:
+                if peer_valid_until is not None and time.time() >= peer_valid_until:
+                    raise RuntimeFailure("model_identity_unpinned")
                 # Mark before entering the transport: from here, admission
                 # cannot be disproved if the response is lost or malformed.
                 if native_dispatch is not None:
@@ -207,6 +291,13 @@ class AdapterRunner:
                         raise RuntimeFailure("upstream_unavailable", True)
                     if response.status_code >= 300:
                         raise RuntimeFailure("upstream_rejected")
+                    if strict_peer and (response.status_code != 200 or
+                            response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json"):
+                        raise RuntimeFailure("model_protocol_error")
+                    if peer_digest is not None and (
+                            response.headers.get_list("x-model-artifact-sha256") != [peer_digest.removeprefix("sha256:")]
+                            or response.headers.get_list("x-model-identity-assurance") != [PEER_ASSURANCE]):
+                        raise RuntimeFailure("model_identity_mismatch")
                     data = bytearray()
                     async for chunk in response.aiter_bytes():
                         data.extend(chunk)
@@ -214,7 +305,13 @@ class AdapterRunner:
                             raise RuntimeFailure("upstream_response_too_large")
                     # Only the fixed native response profile imposes strict
                     # UTF-8, duplicate-key and non-JSON-constant rejection.
-                    if native_dispatch is not None:
+                    if strict_peer:
+                        try:
+                            result = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                                                parse_constant=invalid_constant)
+                        except (ValueError, RecursionError):
+                            raise RuntimeFailure("model_protocol_error") from None
+                    elif native_dispatch is not None:
                         result = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
                                             parse_constant=invalid_constant)
                     else:
@@ -254,6 +351,10 @@ class AdapterRunner:
                 raise RuntimeFailure("model_gateway_adapter_unavailable")
             self.require_model_adapter(model)
             kind = harness["kind"]
+            if model.get("identity_protocol") == OPERATOR_PEER:
+                if kind != "tool-agent" or gateway_model:
+                    raise RuntimeFailure("model_identity_protocol_unsupported")
+                return await self.tool_agent(recipe, task, job_id, fence=fence)
             if kind == "demo":
                 if model["adapter"] != "demo":
                     raise RuntimeFailure("incompatible_demo_configuration")
@@ -277,6 +378,10 @@ class AdapterRunner:
 
     async def verify_model_identity(self, model: dict, enforced: bool = False) -> dict:
         self.require_model_adapter(model)
+        if model.get("identity_protocol") == OPERATOR_PEER:
+            # This protocol's admission requires a resolved Job scope, not a
+            # model-only identity check (even when a trusted witness is installed).
+            raise RuntimeFailure("model_identity_unpinned" if enforced else "model_identity_protocol_unsupported")
         if model["adapter"] in {"codex-subscription", "claude-subscription"}:
             if model.get("identity_protocol") != "native-subscription" or model.get("digest"):
                 raise RuntimeFailure("model_identity_protocol_unsupported")
@@ -309,6 +414,8 @@ class AdapterRunner:
 
     async def agent_http(self, recipe: dict, task: str, job_id: str, *, fence: str | None = None) -> dict:
         self.require_model_adapter(recipe.get("model", {}))
+        if recipe.get("model", {}).get("identity_protocol") == OPERATOR_PEER:
+            raise RuntimeFailure("model_identity_protocol_unsupported")
         harness = recipe["harness"]
         native_external = native_codex_responses_external(recipe)
         guarded = fenced_harness(harness)
@@ -318,6 +425,9 @@ class AdapterRunner:
         endpoint = harness.get("endpoint")
         if not endpoint:
             raise RuntimeFailure("agent_endpoint_missing")
+        if harness.get("tls_trust") and not pinned_harness_urls(harness):
+            raise RuntimeFailure("upstream_protocol_error")
+        verify = harness_verify(harness)
         payload = {"task_id": job_id, "agent_id": recipe["agent"]["id"],
                    "configuration_revision": recipe["generation"], "input": {"task": task}}
         headers = {**token_headers(harness), "Idempotency-Key": job_id}
@@ -329,7 +439,7 @@ class AdapterRunner:
         try:
             result = await self.request_json("POST", endpoint, payload=payload, headers=headers,
                 timeout=int(recipe["grant"].get("timeout_seconds", 300)),
-                native_dispatch=witness)
+                verify=verify, native_dispatch=witness)
             if native_external:
                 # Preserve the exact fixed Responses harness result contract;
                 # an arbitrary successful HTTP dictionary is not a completion.
@@ -354,7 +464,7 @@ class AdapterRunner:
                 # This is best-effort remote cancellation. Release authorization is
                 # checked locally even when a disconnected runtime cannot be stopped.
                 try:
-                    async with self.client(timeout=5) as client:
+                    async with self.client(timeout=5, verify=verify) as client:
                         await client.post(cancel_endpoint, json={"task_id": job_id, "agent_id": recipe["agent"]["id"], "configuration_revision": recipe["generation"]}, headers=token_headers(harness))
                 except Exception:
                     pass
@@ -374,12 +484,88 @@ class AdapterRunner:
         arguments = {"type": "object", "maxProperties": 0, "description": "Must be empty; the namespace is fixed by configuration."} if tool["kind"] == "kubernetes-read" else {"type": "object", "additionalProperties": True}
         return {"type": "function", "function": {"name": tool["id"], "description": tool.get("description", "Read scoped operational information using an approved operation."), "parameters": {"type": "object", "properties": {"operation": {"type": "string", "enum": operations}, "arguments": arguments}, "required": ["operation"], "additionalProperties": False}}}
 
-    async def tool_agent(self, recipe: dict, task: str, job_id: str) -> dict:
+    async def _peer_witness(self, binding: dict) -> dict:
+        require_authorization(self.authorization_check)
+        if self.operator_peer_witness_resolver is None:
+            raise RuntimeFailure("model_identity_unpinned")
+        try:
+            observation = await self.operator_peer_witness_resolver.resolve(copy.deepcopy(binding))
+        except Exception:
+            raise RuntimeFailure("model_identity_unpinned") from None
+        require_authorization(self.authorization_check)
+        try:
+            return witness_identity(binding, observation, time.time())
+        except PeerIdentityError as exc:
+            raise RuntimeFailure(exc.code) from None
+
+    async def operator_peer_chat(self, recipe: dict, job_id: str, fence: str | None,
+                                 payload: dict, previous_identity: dict | None) -> tuple[dict, dict]:
+        model = recipe["model"]
+        try:
+            destinations = [item for item in recipe["destinations"] if item["id"] == model.get("destination")]
+            if (len(destinations) != 1 or recipe["harness"]["kind"] != "tool-agent"
+                    or recipe["mode"] not in {"development", "enforced"}
+                    or not isinstance(recipe.get("input_class"), str) or not recipe["input_class"]
+                    or payload.get("model") != model.get("model") or payload.get("stream") is not False):
+                raise PeerIdentityError("model_identity_protocol_unsupported")
+            destination = destinations[0]
+            catalog_url, chat_url = peer_urls(model, destination)
+        except (PeerIdentityError, KeyError, TypeError) as exc:
+            raise RuntimeFailure(getattr(exc, "code", "model_identity_protocol_unsupported")) from None
+        verify, pin = operator_peer_trust(model)
+        if previous_identity is not None and previous_identity["tls_anchor_sha256"] != pin:
+            raise RuntimeFailure("model_identity_mismatch")
+        enforced = recipe["mode"] == "enforced"
+        binding = None
+        if enforced:
+            if self.operator_peer_witness_resolver is None or self.authorization_check is None:
+                raise RuntimeFailure("model_identity_unpinned")
+            try:
+                binding = witness_binding(recipe, destination, job_id, fence, pin)
+            except PeerIdentityError as exc:
+                raise RuntimeFailure(exc.code) from None
+        headers = token_headers(model)
+        if enforced:
+            # The signed HTTP witness transport has its own credential. A
+            # generic trusted resolver may use a different auth mechanism.
+            distinct = getattr(self.operator_peer_witness_resolver, "require_distinct_peer_token", None)
+            if distinct is not None:
+                try:
+                    distinct(headers["Authorization"].removeprefix("Bearer "))
+                except Exception:
+                    raise RuntimeFailure("model_identity_unpinned") from None
+        catalog = await self.request_json("GET", catalog_url, headers=headers, timeout=15, verify=verify, strict_peer=True)
+        try:
+            identity = {**catalog_identity(model, catalog), "tls_anchor_sha256": pin}
+        except PeerIdentityError as exc:
+            raise RuntimeFailure(exc.code) from None
+        before = None
+        if enforced:
+            before = await self._peer_witness(binding)
+            if previous_identity is not None and not same_runtime(previous_identity["owner_runtime_witness"], before):
+                raise RuntimeFailure("model_identity_mismatch")
+        result = await self.request_json("POST", chat_url, payload=payload, headers=headers,
+                                         timeout=int(model.get("timeout_seconds", 120)), verify=verify, strict_peer=True,
+                                         peer_digest=model["digest"], peer_valid_until=before["expires_at"] if before else None)
+        if result.get("model") != model["model"]:
+            raise RuntimeFailure("model_identity_mismatch")
+        if enforced:
+            after = await self._peer_witness(binding)
+            if not same_runtime(before, after):
+                raise RuntimeFailure("model_identity_mismatch")
+            identity.update(status=OWNER_ASSURANCE, owner_runtime_witness=after, artifact_digest_attested=True)
+        require_authorization(self.authorization_check)
+        if enforced and time.time() >= identity["owner_runtime_witness"]["expires_at"]:
+            raise RuntimeFailure("model_identity_unpinned")
+        return result, identity
+
+    async def tool_agent(self, recipe: dict, task: str, job_id: str, *, fence: str | None = None) -> dict:
         agent, model = recipe["agent"], recipe["model"]
         self.require_model_adapter(model)
         tools = {tool["id"]: tool for tool in recipe.get("tools", [])}
         messages: list[dict] = [{"role": "system", "content": agent.get("instructions", "Complete the task using only approved tools. Report uncertainty and cite observed evidence.")}, {"role": "user", "content": task}]
         trace: list[dict] = []
+        peer_identity = None
         for step in range(min(int(agent.get("max_steps", 8)), 20)):
             payload: dict = {"model": model["model"], "messages": messages, "stream": False}
             if tools:
@@ -408,6 +594,8 @@ class AdapterRunner:
                     result = await self._gateway_inference.chat(
                         model, payload, authorization_check=self.authorization_check,
                     )
+                elif model.get("identity_protocol") == OPERATOR_PEER:
+                    result, peer_identity = await self.operator_peer_chat(recipe, job_id, fence, payload, peer_identity)
                 else:
                     result = await self.request_json("POST", endpoint_url(model["endpoint"], "/chat/completions"), payload=payload, headers=headers, timeout=int(model.get("timeout_seconds", 120)), verify=model_verify(model))
                 if model["adapter"] == "opencode-go" and result.get("model") != model["model"]:
@@ -432,7 +620,10 @@ class AdapterRunner:
                     raise RuntimeFailure("model_protocol_error")
                 if not content.strip():
                     raise RuntimeFailure("model_empty_result")
-                return {"kind": "agent-result", "finish_reason": finish_reason, "answer": content, "trace": trace, "model_id": model["id"], "agent_id": agent["id"], "generation": recipe["generation"], "steps": step + 1}
+                response = {"kind": "agent-result", "finish_reason": finish_reason, "answer": content, "trace": trace, "model_id": model["id"], "agent_id": agent["id"], "generation": recipe["generation"], "steps": step + 1}
+                if peer_identity is not None:
+                    response["model_identity"] = {**peer_identity, "verified_requests": step + 1}
+                return response
             messages.append({"role": "assistant", "content": message.get("content", ""), "tool_calls": calls})
             for index, call in enumerate(calls):
                 function = call.get("function", {}) if isinstance(call, dict) else {}
@@ -739,6 +930,7 @@ class AdapterRunner:
             result_path = str(Path(work) / "result.txt")
             native_home = Path(separate_home) if separate_home else Path(work) / "home"
             native_home.mkdir(exist_ok=True)
+            catalog_path = native_codex_catalog(model, native_home)
             env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": str(native_home), "LANG": "C.UTF-8", "TMPDIR": work}
             trust = model_trust_path(model)
             if trust:
@@ -759,13 +951,14 @@ class AdapterRunner:
                 "-c", 'model_providers.sovite.name="Sovite configured provider"',
                 "-c", "model_providers.sovite.base_url=" + json.dumps(model["endpoint"]),
                 "-c", 'model_providers.sovite.wire_api="responses"',
+                "-c", "model_catalog_json=" + json.dumps(str(catalog_path)),
                 # The native service has no Internet path; an offered search tool only costs model turns.
                 "-c", 'web_search="disabled"']
             if auth_env:
                 command += ["-c", "model_providers.sovite.env_key=" + json.dumps(auth_env)]
             reasoning_effort = model.get("parameters", {}).get("reasoning_effort")
             if reasoning_effort is not None:
-                command += ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort), "-c", "model_supports_reasoning_summaries=true"]
+                command += ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)]
             command.append("-")
             try:
                 raw = await self.native_process(command, cwd=source_workspace or work, env=env,

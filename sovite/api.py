@@ -8,8 +8,9 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,6 +23,7 @@ from .repository_runs import RepositoryRunError
 from .service import PUBLIC_STATUS, Platform, PlatformError, job_dict
 from .settings import Settings
 from .worker import Worker
+from .interactive_sessions import InteractiveSessionOwner
 
 
 class StrictBody(BaseModel):
@@ -42,8 +44,79 @@ class NewJob(StrictBody):
     selection_reason: str | None = Field(default=None, min_length=1, max_length=500)
 
 
+class InteractiveSessionOpen(StrictBody):
+    job_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+    target_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
+    enrollment_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    expected_attempt: int = Field(strict=True, ge=1, le=2_147_483_647)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+
+
+class InteractiveReceipt(StrictBody):
+    id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+    sha256: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class InteractiveTransition(StrictBody):
+    operation: Literal["attach", "turn", "suspend", "resume", "close"]
+    expected_revision: int = Field(strict=True, ge=0, le=768)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+    input_receipt: InteractiveReceipt | None = None
+
+
+class InteractiveReconciliation(StrictBody):
+    expected_revision: int = Field(strict=True, ge=0, le=768)
+    operation_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class OperatorRecipeBinding(StrictBody):
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    recipe_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    target_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,95}$")
+    target_enrollment_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class OperatorOccurrence(OperatorRecipeBinding):
+    trigger: Literal["manual", "schedule", "event"]
+    trigger_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    source_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+
+
+class ReviewPacketOccurrence(OperatorOccurrence):
+    packet: dict
+    packet_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class OperatorRecipePause(OperatorRecipeBinding):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class OperatorRecipeDraft(StrictBody):
+    recipe: dict
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
 class Reason(StrictBody):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class RoutePolicyPreview(StrictBody):
+    policy: dict
+    input_class: str | None = Field(default=None, min_length=1, max_length=96)
+    expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class RoutePolicySave(StrictBody):
+    expected_revision: str | None = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    policy: dict
+
+
+class SavedRoutePolicyPreview(StrictBody):
+    revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    observations: list[dict] = Field(max_length=512)
+    input_class: str | None = Field(default=None, min_length=1, max_length=96)
+    expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class BundleDraft(StrictBody):
@@ -110,7 +183,7 @@ def token_identity(token: str, settings: Settings) -> tuple[str, str] | None:
 
 def create_app(settings: Settings | None = None, platform: Platform | None = None,
                repository_run_owner=None, candidate_publication_service=None,
-               *, repository_currentness_authorizer=None) -> FastAPI:
+               *, repository_currentness_authorizer=None, interactive_session_owner=None) -> FastAPI:
     settings = settings or Settings.from_env()
     if platform is None:
         platform = Platform(settings, repository_currentness_authorizer=repository_currentness_authorizer)
@@ -135,14 +208,26 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             active_worker = Worker(platform, **({"repository_run_executor": repository_run_owner.executor}
                                                 if repository_run_owner is not None else {}))
             worker_task = asyncio.create_task(active_worker.run())
-        yield
-        if active_worker:
-            active_worker.stop.set()
-        if worker_task:
-            worker_task.cancel()
-            await asyncio.gather(worker_task, return_exceptions=True)
+        scheduler_task = None
+        scheduler_stop = asyncio.Event()
+        if settings.operator_recipes_scheduler_enabled:
+            from .operator_recipes import scheduler
+            scheduler_task = asyncio.create_task(scheduler(platform, scheduler_stop))
+        try:
+            yield
+        finally:
+            scheduler_stop.set()
+            if scheduler_task:
+                await scheduler_task
+            if active_worker:
+                active_worker.stop.set()
+            if worker_task:
+                worker_task.cancel()
+                await asyncio.gather(worker_task, return_exceptions=True)
 
-    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.25", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.26", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    interactive_session_owner = interactive_session_owner or InteractiveSessionOwner()
+    app.state.interactive_session_owner = interactive_session_owner
     app.state.platform = platform
     app.state.repository_run_owner = repository_run_owner
     app.state.repository_runtime = runtime
@@ -192,7 +277,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                     return JSONResponse({"detail": {"code": code, "message": "Request exceeds the configured limit"}}, status_code=413)
             request._body = bytes(data)
             if (request.url.path.startswith("/api/workflows/")
-                or request.url.path == "/api/output-releases"
+                or request.url.path in {"/api/output-releases", "/api/route-policy/preview", "/api/operator-recipes/validate"}
+                or request.url.path.startswith("/api/route-policies/")
                 or request.url.path.startswith("/internal/execution/")):
                 from .hosting import bounded_json
                 try:
@@ -592,6 +678,30 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             qualified = is_qualified(session, settings, generation, bundle.get("default_profile", "local"))
         return {"name": bundle.get("metadata", {}).get("display_name", settings.display_name), "mode": bundle.get("mode"), "generation": generation, "counts": counts, "workers": workers, "qualified": qualified, "qualification_required": settings.require_qualification, "audit": platform.db.verify_audit(), "storage": {"backend": settings.artifact_backend}, "security": {"public_origin": settings.public_origin, "secure_cookies": settings.secure_cookies}, "capabilities": {"receipt_only_mcp": False, "class_aware_results": True, "scoped_result_reader": True, "private_artifacts": True, "signed_qualification": True, "native_harness": "Configured separately; catalog presence is not readiness", "automatic_model_fallback": False, "config_updates": "Git/CLI; bounded setup proposals enabled" if settings.setup_api_enabled else "Git/CLI only", "live_cluster_verification": False}}
 
+    @app.get("/api/interactive-sessions/capability")
+    def interactive_session_capability(auth=Depends(operator)):
+        return interactive_session_owner.capability(platform)
+
+    @app.get("/api/interactive-sessions")
+    def interactive_session_list(limit: int = Query(100, ge=1, le=100), auth=Depends(operator)):
+        return interactive_session_owner.list(platform, principal_id=auth[0], limit=limit)
+
+    @app.post("/api/interactive-sessions")
+    def interactive_session_open(body: InteractiveSessionOpen, auth=Depends(operator)):
+        return interactive_session_owner.open(platform, principal_id=auth[0], **body.model_dump())
+
+    @app.get("/api/interactive-sessions/{session_id}")
+    def interactive_session_status(session_id: str, auth=Depends(operator)):
+        return interactive_session_owner.read(platform, principal_id=auth[0], session_id=session_id)
+
+    @app.post("/api/interactive-sessions/{session_id}/transition")
+    def interactive_session_transition(session_id: str, body: InteractiveTransition, auth=Depends(operator)):
+        return interactive_session_owner.transition(platform, principal_id=auth[0], session_id=session_id, **body.model_dump())
+
+    @app.post("/api/interactive-sessions/{session_id}/reconcile")
+    def interactive_session_reconcile(session_id: str, body: InteractiveReconciliation, auth=Depends(operator)):
+        return interactive_session_owner.reconcile(platform, principal_id=auth[0], session_id=session_id, **body.model_dump())
+
     @app.get("/api/catalog")
     async def catalog(auth=Depends(operator)):
         bundle, generation = platform.active()
@@ -617,6 +727,52 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 rows.append({**grant, "inhibited": bool(runtime and runtime.inhibited), "reason": runtime.reason if runtime else "", "updated_at": runtime.updated_at if runtime else None, "qualified": qualified})
             return {"items": rows}
 
+    @app.post("/api/route-policy/preview")
+    async def route_policy_preview(body: RoutePolicyPreview, auth=Depends(operator)):
+        from .route_policy import RoutePolicyError, preview
+        try:
+            return preview(platform, body.policy, input_class=body.input_class,
+                           expected_generation=body.expected_generation)
+        except RoutePolicyError as exc:
+            raise PlatformError("invalid_route_policy", str(exc), 422) from exc
+
+    @app.get("/api/route-policies")
+    async def route_policy_list(limit: int = Query(default=100, ge=1, le=100), after: str | None = None,
+                                auth=Depends(operator)):
+        from .route_policy_store import list_policies
+        return list_policies(platform, limit=limit, after=after)
+
+    @app.get("/api/route-policies/{policy_id}")
+    async def route_policy_read(policy_id: str, auth=Depends(operator)):
+        from .route_policy_store import read_policy
+        return read_policy(platform, policy_id)
+
+    @app.put("/api/route-policies/{policy_id}")
+    async def route_policy_save(policy_id: str, body: RoutePolicySave, auth=Depends(operator)):
+        from .route_policy_store import save_policy
+        return save_policy(platform, policy_id, body.expected_revision, body.policy, actor=auth[0])
+
+    @app.get("/api/route-policies/{policy_id}/revisions")
+    async def route_policy_revisions(policy_id: str, limit: int = Query(default=100, ge=1, le=100),
+                                     from_revision: str | None = None, auth=Depends(operator)):
+        from .route_policy_store import list_revisions
+        return list_revisions(platform, policy_id, limit=limit, from_revision=from_revision)
+
+    @app.get("/api/route-policies/{policy_id}/revisions/{revision}")
+    async def route_policy_read_revision(policy_id: str, revision: str, auth=Depends(operator)):
+        from .route_policy_store import read_policy
+        return read_policy(platform, policy_id, revision)
+
+    @app.post("/api/route-policies/{policy_id}/preview")
+    async def route_policy_preview_revision(policy_id: str, body: SavedRoutePolicyPreview, auth=Depends(operator)):
+        from .route_policy import RoutePolicyError
+        from .route_policy_store import preview_saved_policy
+        try:
+            return preview_saved_policy(platform, policy_id, body.revision, body.observations,
+                                        input_class=body.input_class, expected_generation=body.expected_generation)
+        except RoutePolicyError as exc:
+            raise PlatformError("invalid_route_policy", str(exc), 422) from exc
+
     @app.post("/api/grants/{grant_id}/inhibit")
     async def inhibit(grant_id: str, body: Reason, auth=Depends(operator)):
         return platform.inhibit(grant_id, body.reason)
@@ -632,6 +788,44 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     @app.post("/api/bindings/{binding_id}/resume")
     async def resume_binding(binding_id: str, body: Reason, auth=Depends(operator)):
         return platform.inhibit_binding(binding_id, body.reason, False)
+
+    @app.get("/api/operator-recipes")
+    async def recipes(auth=Depends(operator)):
+        from .operator_recipes import list_recipes
+        return list_recipes(platform, actor=auth[0])
+
+    @app.post("/api/operator-recipes/validate")
+    async def recipe_validate(body: OperatorRecipeDraft, auth=Depends(operator)):
+        from .operator_recipes import preview_recipe_definition
+        return preview_recipe_definition(platform, body.recipe, body.expected_generation)
+
+    @app.post("/api/operator-recipes/{recipe_id}/occurrences", status_code=201)
+    async def recipe_occurrence(recipe_id: str, body: OperatorOccurrence, auth=Depends(operator)):
+        from .operator_recipes import run_occurrence
+        row = run_occurrence(platform, recipe_id, body.model_dump(), actor=auth[0])
+        return job_dict(row, detail=True)
+
+    @app.post("/api/operator-recipes/{recipe_id}/review-packets", status_code=201)
+    async def review_packet_occurrence(recipe_id: str, body: ReviewPacketOccurrence, auth=Depends(identity)):
+        if auth[1] != "caller":
+            raise PlatformError("forbidden", "A named collector caller is required", 403)
+        from .operator_recipes import run_review_occurrence
+        from .results import result_status
+        values = body.model_dump()
+        packet, packet_digest = values.pop("packet"), values.pop("packet_digest")
+        row = run_review_occurrence(platform, recipe_id, values, packet, packet_digest, caller=auth[0])
+        projection = result_status(platform, row.receipt, auth[0])
+        return {key: projection[key] for key in ("receipt", "status")}
+
+    @app.post("/api/operator-recipes/{recipe_id}/pause")
+    async def pause_recipe(recipe_id: str, body: OperatorRecipePause, auth=Depends(operator)):
+        from .operator_recipes import set_paused
+        return set_paused(platform, recipe_id, body.model_dump(), paused=True, actor=auth[0])
+
+    @app.post("/api/operator-recipes/{recipe_id}/resume")
+    async def resume_recipe(recipe_id: str, body: OperatorRecipePause, auth=Depends(operator)):
+        from .operator_recipes import set_paused
+        return set_paused(platform, recipe_id, body.model_dump(), paused=False, actor=auth[0])
 
     @app.get("/api/jobs")
     async def jobs(limit: int = 100, auth=Depends(operator)):
@@ -734,7 +928,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             if "protocolVersion" in params and not isinstance(requested, str):
                 return rpc_error(-32602, "Invalid parameters")
             version = requested if requested in {"2025-03-26", "2025-06-18", "2025-11-25"} else "2025-11-25"
-            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.25"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
+            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.26"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
         if method == "ping":
             return reply({})
         if method == "tools/list":

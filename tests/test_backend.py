@@ -363,6 +363,12 @@ def test_pinned_model_trust_replaces_system_roots_in_both_adapters(monkeypatch, 
         raise FileNotFoundError
     monkeypatch.setattr(adapters.asyncio, "create_subprocess_exec", fake_exec)
     recipe = {"harness": {}, "model": model, "agent": {"id": "a"}, "generation": "g", "mode": "development"}
+    model["native_codex_catalog"] = {"slug": "m", "display_name": "Synthetic model",
+        "instructions_template": "Synthetic fixture.", "shell_type": "unified_exec", "visibility": "hide",
+        "supported_in_api": True, "supported_reasoning_levels": [], "support_verbosity": False,
+        "default_verbosity": None, "apply_patch_tool_type": None,
+        "truncation_policy": {"mode": "bytes", "limit": 10000},
+        "supports_reasoning_summary_parameter": False, "input_modalities": ["text"]}
     with pytest.raises(RuntimeFailure, match="native_runtime_unavailable"):
         asyncio.run(AdapterRunner().native_codex(recipe, "task", "job"))
     assert seen["CODEX_CA_CERTIFICATE"] == str(tmp_path / "model-host.pem")

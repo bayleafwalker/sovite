@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 
 import yaml
 from jsonschema import Draft202012Validator
-from .native_permit import PERMIT_TOKEN, RUN_PATH, fenced_harness
+from .native_permit import PERMIT_TOKEN, RUN_PATH, fenced_harness, pinned_harness_urls
+from .model_peer import PROTOCOL as OPERATOR_PEER, PeerIdentityError, peer_urls
 
 from .flow import (FlowError, check_destination, check_role_input, resolve_input_class,
                    validate_output_contracts)
@@ -118,11 +119,37 @@ DEFINITIONS = {
         "digest": DIGEST, "destination": ID,
         "wire_api": {"enum": ["chat", "responses"]},
         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
-        "identity_protocol": {"enum": ["ollama", "native-subscription", "provider-service"]},
+        "identity_protocol": {"enum": ["ollama", "native-subscription", "provider-service", OPERATOR_PEER]},
         "identity_endpoint": {"type": "string", "maxLength": 2048},
         "api_key_env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,95}$"},
         "tls_trust": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
         "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 64},
+        # Codex CLI 0.163.0 replaces its built-in model catalog when this is
+        # installed. Keep this explicit on the trusted model binding: a model
+        # name alone is not evidence for Codex capabilities or token limits.
+        "native_codex_catalog": obj(["slug", "display_name", "instructions_template", "shell_type",
+            "visibility", "supported_in_api", "supported_reasoning_levels", "support_verbosity",
+            "default_verbosity", "apply_patch_tool_type", "truncation_policy",
+            "supports_reasoning_summary_parameter", "input_modalities"], {
+            "slug": {"type": "string", "minLength": 1, "maxLength": 512},
+            "display_name": {"type": "string", "minLength": 1, "maxLength": 512},
+            "instructions_template": {"type": "string", "maxLength": 16384},
+            "shell_type": {"enum": ["unified_exec", "disabled"]},
+            "visibility": {"enum": ["list", "hide", "none"]},
+            "supported_in_api": {"type": "boolean"},
+            "supported_reasoning_levels": {"type": "array", "items": obj(["effort", "description"], {
+                "effort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+                "description": {"type": "string", "maxLength": 1024}}), "uniqueItems": True},
+            "default_reasoning_level": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+            "support_verbosity": {"type": "boolean"},
+            "default_verbosity": {"anyOf": [{"enum": ["low", "medium", "high"]}, {"type": "null"}]},
+            "apply_patch_tool_type": {"anyOf": [{"const": "freeform"}, {"type": "null"}]},
+            "truncation_policy": obj(["mode", "limit"], {"mode": {"enum": ["bytes", "tokens"]}, "limit": {"type": "integer", "minimum": 1}}),
+            "supports_reasoning_summary_parameter": {"type": "boolean"},
+            "input_modalities": {"type": "array", "minItems": 1, "items": {"enum": ["text", "image", "audio"]}, "uniqueItems": True},
+            "context_window": {"type": "integer", "minimum": 1},
+            "max_context_window": {"type": "integer", "minimum": 1},
+        }),
         "parameters": obj([], {
             "temperature": {"type": "number", "minimum": 0, "maximum": 2},
             "think": {"type": "boolean"},
@@ -139,6 +166,7 @@ DEFINITIONS = {
         "capabilities": REFS, "endpoint": TEXT,
         "cancel_endpoint": TEXT,
         "api_key_env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,95}$"},
+        "tls_trust": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
         "executable": {"type": "string", "minLength": 1, "maxLength": 512},
         "idempotent": {"type": "boolean"},
         "authentication": obj(["mode"], {
@@ -207,6 +235,26 @@ SCHEMA = {
                     "procedure_ref": REVISION_REF_SCHEMA,
                 })},
             "default_profile": ID,
+            "operator_recipes": {"type": "array", "maxItems": 100, "items": named(
+                ["grant_id", "input_class", "target", "task"], {
+                    "grant_id": ID, "input_class": ID,
+                    "target": obj(["id", "enrollment_revision"], {"id": ID, "enrollment_revision": DIGEST}),
+                    "task": {**TEXT, "minLength": 1, "pattern": "\\S"},
+                    "source_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$(?!\n)"},
+                    "schedule_utc": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"},
+                    "event_enabled": {"type": "boolean"},
+                    "review_packet": obj(["caller", "cluster_uid", "source_name", "collector_version",
+                                             "collector_source_digest", "collector_dependency_digests", "base_revision", "max_age_seconds"], {
+                        "caller": ID, "cluster_uid": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "source_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "collector_version": {"const": "appservice-update-review/exact-basis-v1"},
+                        "collector_source_digest": DIGEST,
+                        "collector_dependency_digests": {"type": "object", "minProperties": 1, "maxProperties": 20,
+                            "propertyNames": {"pattern": r"^[A-Za-z0-9_./-]{1,256}$"}, "additionalProperties": DIGEST},
+                        "base_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}$(?!\n)"},
+                        "max_age_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    }),
+                })},
             **{key: {"type": "array", "items": definition, "maxItems": 1000}
                for key, definition in DEFINITIONS.items()},
         }),
@@ -418,7 +466,7 @@ def validate_bundle(bundle: dict) -> dict:
                 if any(model[field] > model["timeout_seconds"] for field in ("first_token_timeout_seconds", "cancel_bound_seconds")):
                     _fail(f"{model['id']}: first-token timeout and cancel bound cannot exceed timeout_seconds")
                 continue
-            if bundle["mode"] == "enforced" and not (subscription or go):
+            if bundle["mode"] == "enforced" and not (subscription or go or model.get("identity_protocol") == OPERATOR_PEER):
                 _fail(f"{model['id']}: enforced v1alpha2 requires a model-gateway connection; direct endpoints are development-only")
             if any(field in model for field in ("identity", "first_token_timeout_seconds", "cancel_bound_seconds")):
                 _fail(f"{model['id']}: gateway identity and deadlines require a model-gateway connection")
@@ -435,6 +483,11 @@ def validate_bundle(bundle: dict) -> dict:
                 _fail(f"{model['id']}: endpoint is outside its declared destination hosts")
             if model.get("tls_trust") and any(urlsplit(url).scheme != "https" for url in (model["endpoint"], model.get("identity_endpoint", model["endpoint"]))):
                 _fail(f"{model['id']}: a pinned TLS trust anchor requires HTTPS endpoints")
+        if model.get("identity_protocol") == OPERATOR_PEER:
+            try:
+                peer_urls(model, dest)
+            except PeerIdentityError:
+                _fail(f"{model['id']}: operator-peer requires exact private HTTPS /v1, a pinned CA, bearer reference, artifact digest and raw chat")
         if go and bundle["mode"] == "enforced" and not dest.get("allowed_hosts"):
             _fail(f"{model['id']}: enforced OpenCode Go requires exact destination hosts")
         if bundle["mode"] == "enforced" and not go and (model["adapter"] == "demo" or not model.get("digest")):
@@ -444,7 +497,7 @@ def validate_bundle(bundle: dict) -> dict:
             hosts = dest.get("allowed_hosts", [])
             if hosts and urlsplit(model["identity_endpoint"]).hostname not in hosts:
                 _fail(f"{model['id']}: identity endpoint is outside its declared destination hosts")
-        if bundle["mode"] == "enforced" and not go and model["adapter"] != "ollama" and model.get("identity_protocol") != "ollama":
+        if bundle["mode"] == "enforced" and not go and model["adapter"] != "ollama" and model.get("identity_protocol") not in {"ollama", OPERATOR_PEER}:
             _fail(f"{model['id']}: this release cannot verify a content digest through a generic provider API")
     for harness in bundle["harnesses"]:
         native_harness_kind(harness)
@@ -452,6 +505,8 @@ def validate_bundle(bundle: dict) -> dict:
             if not harness.get("endpoint"):
                 _fail(f"{harness['id']}: agent-http requires an endpoint")
             _endpoint(harness["endpoint"], harness["id"], local=True)
+            if harness.get("tls_trust") and not pinned_harness_urls(harness):
+                _fail(f"{harness['id']}: tls_trust requires HTTPS and the same enrolled cancellation origin")
             if urlsplit(harness["endpoint"]).path == RUN_PATH and (
                     not fenced_harness(harness) or not native_harness_kind(harness)):
                 _fail("The fenced route requires a fixed native harness and its dedicated credential")
@@ -494,6 +549,8 @@ def validate_bundle(bundle: dict) -> dict:
         if harness["kind"] == "demo" and agent["tools"]:
             _fail(f"{agent['id']}: synthetic evaluation cannot access real tools")
         native = native_harness_kind(harness)
+        if model.get("identity_protocol") == OPERATOR_PEER and harness["kind"] != "tool-agent":
+            _fail(f"{agent['id']}: operator-peer identity requires the raw tool-agent chat adapter")
         if model["adapter"] in SUBSCRIPTION_HARNESSES:
             if native != SUBSCRIPTION_HARNESSES[model["adapter"]]:
                 _fail(f"{agent['id']}: subscription models require their matching native harness")
@@ -517,6 +574,19 @@ def validate_bundle(bundle: dict) -> dict:
             _fail(f"{agent['id']}: native Codex Go requires Responses through the repository runtime")
         if v2 and native == "native-codex" and model["adapter"] != "codex-subscription" and (model["adapter"] not in {"openai-compatible",'opencode-go'} or model.get("wire_api") != "responses"):
             _fail(f"{agent['id']}: native Codex requires a supported wire_api responses service")
+        if native == "native-codex" and model["adapter"] == "openai-compatible":
+            catalog = model.get("native_codex_catalog")
+            # Catalog metadata was added after native Codex bindings existed.
+            # Preserve readability of older bundles; the launch adapter still
+            # refuses to prompt unless a qualified exact model profile exists.
+            if catalog is not None:
+                if catalog.get("slug") != model["model"]:
+                    _fail(f"{agent['id']}: native_codex_catalog metadata must match the installed model slug")
+                if catalog.get("supported_in_api") is not True:
+                    _fail(f"{agent['id']}: native_codex_catalog model must declare API support")
+                effort = model.get("parameters", {}).get("reasoning_effort")
+                if effort is not None and effort not in {item["effort"] for item in catalog["supported_reasoning_levels"]}:
+                    _fail(f"{agent['id']}: reasoning_effort must be listed in native_codex_catalog.supported_reasoning_levels")
     for grant in bundle["grants"]:
         if v2 and any("connection" in model for model in bundle["models"]):
             if grant.get("on_outage", "queue") == "queue" and "availability_wait_seconds" not in grant:
@@ -570,6 +640,43 @@ def validate_bundle(bundle: dict) -> dict:
         caller_class = grant.get("caller_clearance", receipt_class)
         if ranks[receipt_class] > ranks[caller_class]:
             _fail(f"{grant['id']}: caller cannot receive even the bounded receipt")
+    recipes = bundle.get("operator_recipes", [])
+    if len({recipe["id"] for recipe in recipes}) != len(recipes):
+        _fail("operator_recipes: duplicate identifiers")
+    for recipe in recipes:
+        ref("grants", recipe["grant_id"], recipe["id"])
+        ref("data_classes", recipe["input_class"], recipe["id"])
+        if idx["grants"][recipe["grant_id"]].get("workflow_only", False):
+            _fail(f"{recipe['id']}: operator recipes require a direct grant")
+        try:
+            check_role_input(bundle, recipe["grant_id"], recipe["input_class"])
+        except FlowError as exc:
+            _fail(f"{recipe['id']}: {exc}")
+        packet = recipe.get("review_packet")
+        if packet is not None:
+            grant = idx["grants"][recipe["grant_id"]]
+            if packet["caller"] not in grant["callers"]:
+                _fail(f"{recipe['id']}: review packet caller must already be named by its grant")
+            agent = idx["agents"][grant["agent"]]
+            model = idx["models"][agent["model"]]
+            harness = idx["harnesses"][agent["harness"]]
+            if agent["tools"] or harness["kind"] not in {"demo", "tool-agent"}:
+                _fail(f"{recipe['id']}: review packet admission requires a fixed no-tools grant")
+            if model["adapter"] not in {"demo", "ollama", "openai-compatible"}:
+                _fail(f"{recipe['id']}: review packets require a private inference adapter")
+            compute = idx["compute"][grant["compute"]]
+            for destination_id in (model["destination"], compute["destination"], grant["state_destination"]):
+                destination = idx["destinations"][destination_id]
+                if (destination["kind"] not in {"local", "private"}
+                        or destination.get("boundary") == "public"
+                        or (v2 and destination["trust_tier"] != "operator-owned")):
+                    _fail(f"{recipe['id']}: review packets require operator-owned private inference, compute and state")
+            if grant["return_contract"] != "reference":
+                _fail(f"{recipe['id']}: review packet admission requires reference-only caller receipts")
+            if "restricted_class" not in bundle:
+                _fail(f"{recipe['id']}: review packet admission requires an installed restricted class")
+            if recipe["input_class"] != bundle["restricted_class"]:
+                _fail(f"{recipe['id']}: review packet input must use the installed restricted class")
     if bundle.get("default_profile"):
         ref("profiles", bundle["default_profile"], "default_profile")
     try:

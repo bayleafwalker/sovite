@@ -20,6 +20,7 @@ from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
 from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
 from .native_permit import fenced_harness
+from .model_peer import PROTOCOL as OPERATOR_PEER
 from .provider_effects import route_allowed
 from .service import Platform, PlatformError, TERMINAL
 from .policy import native_codex_responses_external
@@ -380,15 +381,24 @@ class LeaseService:
     """
 
     def __init__(self, platform: Platform, worker_id: str, execution_fences: dict,
-                 *, repository_run_profile: bool = False, repository_worker_only: bool = False):
+                 *, repository_run_profile: bool = False, repository_worker_only: bool = False,
+                 dispatch_occurrence_key: str | None = None):
         # execution_fences is the Worker's own dict, shared by reference so the
         # execution loop and lease transitions see the same fence state.
         self.platform, self.id, self.execution_fences = platform, worker_id, execution_fences
         self.repository_run_profile = repository_run_profile is True
         self.repository_worker_only = repository_worker_only is True
+        # Only the injected private owner adapter uses this bound lease scope.
+        self.dispatch_occurrence_key = dispatch_occurrence_key
         self._trusted_worker_binding: tuple[ExecutionPrincipal, str] | None = None
 
     def _eligible_job(self, job):
+        occurrence = job.resolved.get("dispatch_occurrence")
+        if self.dispatch_occurrence_key is not None:
+            if type(occurrence) is not dict or occurrence.get("key") != self.dispatch_occurrence_key:
+                return False
+        elif occurrence is not None:
+            return False
         if not self.repository_worker_only:
             return True
         from .repository_runs import RUN_SCHEMA
@@ -421,6 +431,9 @@ class LeaseService:
     def _authorize_current(self, session, job: Job, now: float, *, starting: bool = False) -> dict:
         if not self._eligible_job(job):
             _fail("execution_scope_denied", 403, "Execution owner scope is not permitted")
+        if self.dispatch_occurrence_key is not None:
+            from .dispatch_admission import _bound_record
+            _bound_record(session, job)
         if job.cancel_requested:
             _fail("cancelled", 409, "Execution was cancelled")
         repository_run = job.resolved.get("repository_run")
@@ -433,6 +446,12 @@ class LeaseService:
             if not math.isfinite(deadline) or deadline <= now:
                 _fail("repository_run_deadline", 409, "Repository-run deadline has expired")
         recipe = self.platform.authorize_existing_job(session, job)
+        # The new peer protocol must use the exact installed raw-model route
+        # and class snapshot. A damaged persisted recipe cannot downgrade the
+        # identity protocol or redirect its dedicated peer credential.
+        if OPERATOR_PEER in (recipe["model"].get("identity_protocol"), job.resolved.get("model", {}).get("identity_protocol")):
+            if any(job.resolved.get(key) != value for key, value in recipe.items()):
+                _fail("authorization_revoked", 403, "Operator-peer execution binding is no longer current")
         check_execution_binding(self.platform, session, job)
         if not route_allowed(session, job.resolved, starting=starting):
             _fail("authorization_revoked", 403, "Provider route is unavailable while the program ledger governs spending")
@@ -477,8 +496,12 @@ class LeaseService:
         return (lease.workload_id == principal.workload_id and lease.instance_id == instance_id
             and job.lease_owner == owner and lease.generation == job.generation)
 
-    def _agent_http_recipe(self, job: Job) -> dict:
-        """Project only the first admitted external recipe from owner state."""
+    def _agent_http_recipe(self, job: Job, *, local_permit: bool = False) -> dict:
+        """Project only the first admitted external recipe from owner state.
+
+        Local permit verification checks the shape without exporting a recipe.
+        The released remote recipe has no field for a pinned harness CA.
+        """
         resolved = job.resolved
         try:
             harness = resolved["harness"]
@@ -492,6 +515,7 @@ class LeaseService:
         except (AttributeError, KeyError, TypeError):
             _fail("owner_unavailable", 503, "Execution owner state is unavailable")
         if (harness.get("kind") != "agent-http" or connection.get("kind") == "model-gateway"
+            or (harness.get("tls_trust") is not None and not local_permit)
             or not isinstance(agent_id, str) or not 1 <= len(agent_id) <= 96
             or not isinstance(endpoint, str) or not 1 <= len(endpoint) <= 16000
             or (cancel_endpoint is not None and (not isinstance(cancel_endpoint, str) or not 1 <= len(cancel_endpoint) <= 16000))
@@ -513,9 +537,12 @@ class LeaseService:
             "fence": lease.fence, "lease_until": lease.lease_until, "task": job.task,
             "recipe": self._agent_http_recipe(job)}}
 
-    def _recovery_scope(self, session, query, compute_id):
+    def _recovery_scope(self, session, query, compute_id, *, dispatch_candidates=False):
         """Exclude only an explicitly foreign JSON string; unknown types stay in scope."""
         value = Job.resolved["compute"]["id"]
+        occurrence_key = Job.resolved["dispatch_occurrence"]["key"].as_string()
+        occurrence_scope = (occurrence_key.is_(None) if self.dispatch_occurrence_key is None
+                            else occurrence_key == self.dispatch_occurrence_key)
         dialect = session.get_bind().dialect.name
         if dialect == "sqlite":
             root_members = func.json_each(Job.resolved).table_valued("key", "value")
@@ -536,6 +563,8 @@ class LeaseService:
                 from .repository_runs import RUN_SCHEMA
                 in_scope = and_(Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA,
                                 in_scope)
+            if dispatch_candidates:
+                in_scope = and_(in_scope, occurrence_scope)
             # SQLite CASE is lazy; malformed JSON reaches candidate validation.
             return query.where(case((func.json_valid(Job.resolved) == 0, True), else_=in_scope))
         if dialect == "postgresql":
@@ -559,6 +588,8 @@ class LeaseService:
                 from .repository_runs import RUN_SCHEMA
                 in_scope = and_(Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA,
                                 in_scope)
+            if dispatch_candidates:
+                in_scope = and_(in_scope, occurrence_scope)
             # PostgreSQL json can store escapes which text JSON operators reject.
             # On PG16+, jsonb input validation distinguishes bad escapes from
             # valid pairs and literal backslashes without decoding the JSON.
@@ -718,9 +749,9 @@ class LeaseService:
                 is_repository = and_(root_count == 1, schema_count == 1,
                     Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA)
                 candidate_query = candidate_query.where(case((unsafe, False), else_=is_repository))
-                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id)
+                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id, dispatch_candidates=True)
             else:
-                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id)
+                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id, dispatch_candidates=True)
             # Local worker classes share durable bounded scan progress. A retry
             # of an idle operation returns its journal before touching this cursor.
             # The external profile retains its existing denial/no-write contract.
@@ -736,7 +767,9 @@ class LeaseService:
                     return math.isfinite(value)
                 except OverflowError:
                     return False
-            if external_profile is None or pull_protocol == 2:
+            # An occurrence-scoped owner has one exact candidate. Keep its
+            # claims out of ordinary workers' shared fairness cursor.
+            if self.dispatch_occurrence_key is None and (external_profile is None or pull_protocol == 2):
                 if pull_protocol == 2:
                     scope = {"workload_id": principal.workload_id,
                              "compute_id": principal.compute_id,
@@ -834,6 +867,8 @@ class LeaseService:
                     running[model_id] += 1
             incompatible_profile_job = False
             for job in candidates:
+                if not self._eligible_job(job):
+                    continue
                 if job.resolved.get("compute", {}).get("id") != principal.compute_id:
                     continue
                 repository_profile_incompatible = False
@@ -1073,7 +1108,8 @@ class LeaseService:
                         shape_ok = recorded.get("state") == "already_started" and set(recorded) == {"state", "job_id", "generation", "fence"}
                     if not shape_ok or any(recorded.get(key) != value for key, value in common.items()):
                         _fail("execution_fenced", 409, "Execution context is no longer current")
-                if job.resolved.get("model", {}).get("connection", {}).get("kind") == "model-gateway":
+                if (job.resolved.get("model", {}).get("connection", {}).get("kind") == "model-gateway"
+                        and job.resolved.get("dispatch_occurrence") is None):
                     from .authority import execution_authority_current
                     if not execution_authority_current(self.platform, session, job, lease, principal.workload_id, now):
                         _fail("execution_fenced", 409, "Execution context is no longer current")
@@ -1104,8 +1140,12 @@ class LeaseService:
             job.started_at = job.started_at or now
             job.updated_at = now
             lease.phase, lease.execution_deadline, lease.updated_at = "started", deadline, now
-            execution = issue_execution(self.platform, session, job, fence=lease.fence,
-                workload=principal.workload_id, now=now, deadline=deadline)
+            # The private routed owner issues its gateway capability only after
+            # the shared commitment mark and durable worker-entry claim.
+            execution = None
+            if job.resolved.get("dispatch_occurrence") is None:
+                execution = issue_execution(self.platform, session, job, fence=lease.fence,
+                    workload=principal.workload_id, now=now, deadline=deadline)
             response = {"state": "started", "job_id": job.id, "generation": job.generation,
                 "fence": lease.fence, "lease_until": job.lease_until, "deadline": deadline}
             if execution is not None:

@@ -91,6 +91,25 @@ def test_remote_proof_only_observes_started_native_lease(native):
     _denied(client.post(CHECK, headers=bearer(TOKEN), json=check))
 
 
+def test_pinned_recipient_is_local_only_until_remote_contract_carries_trust(native, tmp_path):
+    platform, client = native
+    bundle, _ = policy.load_bundle(ROOT / "config/platform.ollama.yaml")
+    harness = next(h for h in bundle["harnesses"] if h["id"] == "native-codex")
+    harness.update(endpoint="https://native-harness:8443/run-fenced",
+                   cancel_endpoint="https://native-harness:8443/cancel", tls_trust="recipient-harness")
+    path = tmp_path / "pinned.yaml"
+    path.write_text(yaml.safe_dump(bundle))
+    platform.reload(str(path))
+    platform.submit("native-code-review", "private", "operations", "pinned", input_class="C2")
+    pull = {"instance_id": "remote-instance", "operation_id": "pull-pinned"}
+    response = client.post(EXECUTE + "pull", headers=bearer(WORKER), json=pull)
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "execution_profile_unavailable"
+    job = Worker(platform).claim()
+    assert job is not None
+    assert client.post(CHECK, headers=bearer(TOKEN), json=_check(job, job.execution_fence)).status_code == 200
+
+
 @pytest.mark.parametrize("limit", ["lease_seconds", "job_timeout_seconds"])
 def test_local_owner_caps_lifetime_and_refuses_expiry(native, monkeypatch, limit):
     platform, client = native

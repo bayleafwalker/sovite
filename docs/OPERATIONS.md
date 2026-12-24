@@ -655,6 +655,26 @@ The database remains at schema 7. Source tests and release packaging do not
 establish deployment, a separate native VM, model qualification, or production
 serving. Existing schema migration and rollback requirements still apply.
 
+### Candidate 0.1.26
+
+This candidate adds durable route preferences and exact structured release
+selection, operator recipe validation and idempotent trigger admission, scoped
+private review packets, private owner dispatch coordination, and private
+interactive session lifecycle intent and projection. An uncomposed authority
+refuses new effects or attachment. See the [private owner dispatch design](private-owner-dispatch.md)
+and [interactive session verification](../verification/interactive-sessions/README.md).
+
+The database requires explicit schema 10 migration. The
+[synthetic schema 6 to 10 restore exercise](qualification/sovite-v6-to-v10-synthetic-fixture.md)
+retained prior Jobs, artifact digests and audit history. Before an installed
+migration, qualify a coherent backup and restore of that installation's real
+state. The older runtime refuses the newer schema; rollback uses its coherent
+restored state pair. The [native recipient chart profile](../deploy/helm/sovite/NATIVE_PERMIT.md)
+is limited to disposable development C0 qualification until independently
+separated command execution and credential boundaries are commissioned. Route
+preferences, provider observations and the source release do not activate any
+new dispatch authority.
+
 ### Repository execution host composition
 
 The optional [installed repository runtime](repository-runtime.md) connects a
