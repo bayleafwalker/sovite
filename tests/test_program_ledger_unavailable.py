@@ -79,18 +79,19 @@ def test_legacy_binding_rejects_job_purpose_scope_and_empty_identity():
             _validate_locked_legacy_binding(*case)
 
 
-def test_private_fixture_core_is_not_imported_by_product_modules():
+def test_private_ledger_writers_are_not_imported_by_product_modules():
     import ast
     from pathlib import Path
     import sovite
     root = Path(sovite.__file__).parent
-    for path in root.glob("*.py"):
-        if path.name == "program_ledger_core.py":
-            continue
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                assert all(not alias.name.endswith("program_ledger_core") for alias in node.names), path
-            if isinstance(node, ast.ImportFrom):
-                assert not (node.module or "").endswith("program_ledger_core"), path
-                assert all(alias.name != "program_ledger_core" for alias in node.names), path
+    # The Work writer builds on the core. Both are private: nothing else may use either.
+    private = {"program_ledger_core", "program_work_ledger"}
+    allowed = {("program_work_ledger.py", "program_ledger_core")}
+    found = set()
+    for path in root.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = [alias.name for alias in node.names] + [getattr(node, "module", None) or ""]
+                found |= {(str(path.relative_to(root)), name.rpartition(".")[2]) for name in names
+                          if name.rpartition(".")[2] in private}
+    assert found == allowed

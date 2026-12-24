@@ -21,6 +21,7 @@ from typing import Any, Mapping, Protocol
 
 from .adapters import RuntimeFailure
 from .db import Base, ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease
+from .provider_effects import UnavailableOwner, governed
 from .repository_sessions import RepositorySessionManager, RepositoryWorkspace
 from .service import Platform, PlatformError
 
@@ -459,7 +460,8 @@ class RepositoryRunBudget:
 
     def __init__(self, maximum_usd: float, maximum_concurrency: int, *, used_usd: float,
                  reservations: list[dict], active_slots: list[str], peak_concurrency: int,
-                 authorization_check, persist, quota_persist=None):
+                 authorization_check, persist, quota_persist=None, effect_persist=None,
+                 governed=None, provider_owner=None):
         self.maximum_usd = maximum_usd
         self.maximum_concurrency = maximum_concurrency
         self.used_usd = used_usd
@@ -468,6 +470,14 @@ class RepositoryRunBudget:
         self.peak_concurrency = peak_concurrency
         self.authorization_check, self.persist = authorization_check, persist
         self.quota_persist=quota_persist
+        # New provider effects are stored through this writer, which refuses
+        # them once the program ledger governs spending.
+        self.effect_persist = effect_persist or persist
+        self._governed, self.provider_owner = governed, provider_owner
+
+    def governed(self) -> bool:
+        """Whether provider calls now need the canonical owner instead."""
+        return self._governed is not None and self._governed()
 
     @staticmethod
     def _call_id(value: Any) -> str:
@@ -525,7 +535,7 @@ class RepositoryRunBudget:
             record['quota']=quota
             self.quota_persist(mutate,quota)
         else:
-            self.persist(mutate)
+            self.effect_persist(mutate)
         self.reservations.append(record)
 
     def settle_cost(self, call_id: str, actual_usd: float, *, quota_actual=None, provider_observation=None) -> None:
@@ -572,7 +582,7 @@ class RepositoryRunBudget:
             raise RuntimeFailure("repository_concurrency_limit_exceeded")
         active = [*self.active_slots, slot_id]
         peak = max(self.peak_concurrency, len(active))
-        self.persist(lambda run: run.update(active_slots=active, peak_concurrency=peak))
+        self.effect_persist(lambda run: run.update(active_slots=active, peak_concurrency=peak))
         self.active_slots, self.peak_concurrency = active, peak
 
     def release_slot(self, slot_id: str) -> None:
@@ -622,12 +632,16 @@ class RepositoryRunAttemptExecutor:
 
     def _persist(self, job_id: str, fence: str, mutate, *, quota=None,
                  uncertain_attempt_id: str | None = None,
-                 reject_cancel_requested: bool = False) -> None:
+                 reject_cancel_requested: bool = False, provider_effect: bool = False) -> None:
         if uncertain_attempt_id is not None:
             return self._persist_uncertain(job_id, fence, mutate, uncertain_attempt_id,
                                            quota=quota)
         with self.platform.db.sessions.begin() as session:
-            if quota is not None:self.platform.db.authority_lock(session)
+            if quota is not None or provider_effect:
+                # The lock orders this against a gate change.
+                self.platform.db.authority_lock(session)
+                if governed(session):
+                    raise RuntimeFailure("program_ledger_required")
             job = session.get(Job, job_id, with_for_update=True)
             lease = session.get(WorkerExecutionLease, job_id, with_for_update=True)
             if (job is None or lease is None or job.status != "running"
@@ -1023,13 +1037,19 @@ class RepositoryRunAttemptExecutor:
                     self._persist(job.id, fence, mutate)
                 def persist_quota(mutate,quota):
                     self._persist(job.id,fence,mutate,quota=quota)
+                def persist_effect(mutate):
+                    self._persist(job.id, fence, mutate, provider_effect=True)
+                def ledger_governs():
+                    with self.platform.db.sessions() as session:
+                        return governed(session)
                 budget = RepositoryRunBudget(
                     run_record["max_cost_usd"], run_record["concurrency"],
                     used_usd=run_record.get("usage_usd", 0.0),
                     reservations=run_record.get("budget_reservations", []),
                     active_slots=run_record.get("active_slots", []),
                     peak_concurrency=run_record.get("peak_concurrency", 0),
-                    authorization_check=authorization_check, persist=persist_budget,quota_persist=persist_quota)
+                    authorization_check=authorization_check, persist=persist_budget,quota_persist=persist_quota,
+                    effect_persist=persist_effect, governed=ledger_governs, provider_owner=UnavailableOwner())
                 authorization_check()
                 kwargs = {}
                 if "repair" in run_record:
