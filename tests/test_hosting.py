@@ -510,8 +510,15 @@ def test_hosted_cli_reload_refused_for_all_roles(hosted, monkeypatch, capsys):
 
 def test_nonhosted_generation_hashes_and_operator_qualification_unchanged(tmp_path):
     pins = {"local": "2758d96f24d9d89fd23d34b247bafa871983572b4d276f426f80c299ee81b8fe", "ollama": "58fffe62a9c72afcd022ac562d691d4991c3d94dd23933bbb121d899e9074204", "kubernetes": "8a676c0d9470acb39c3f30a039ac34242735c0d8ab5617b7174f47aeeb35976d"}
+    native_metadata_pins = {"ollama": "d002750466666129131f03c34e053811090638c65cee68cf55c39a03631aabb7", "kubernetes": "ed323a7e2dc56eeaf2f1cb031bfc3f2d051f2a56f58b9af13b7a37ee125c8a1e"}
     for name, pin in pins.items():
         bundle = policy.load_bundle(ROOT / ("config/platform." + name + ".yaml"))[0]
+        if name in native_metadata_pins:
+            assert compile_bundle(bundle)[1] == "sha256:" + native_metadata_pins[name]
+            # The newly reviewed example carries explicit pinned CLI metadata.
+            # Previously installed bundles retain their original generation.
+            for model in bundle["models"]:
+                model.pop("native_codex_catalog", None)
         assert compile_bundle(bundle)[1] == "sha256:" + pin
     settings = Settings(database_url=f"sqlite:///{tmp_path}/legacy.db", artifact_path=str(tmp_path / "artifacts"), bundle_path=str(ROOT / "config/platform.local.yaml"), qualification_private_key=str(tmp_path / "operator.pem"), qualification_public_keys=[str(tmp_path / "operator.pub")])
     from sovite.qualification import initialize_keys
