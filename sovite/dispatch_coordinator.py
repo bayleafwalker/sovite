@@ -278,14 +278,19 @@ class DispatchCoordinator:
     """Durable, idempotent route selection and pre-dispatch commitment fence."""
     def __init__(self, platform, *, policy_id: str, evidence: EvidenceResolver,
                  budget: CommitmentBudget, worker: DispatchWorker,
-                 owner_proof: OwnerProofResolver | None = None, clock=time.time):
+                 owner_proof: OwnerProofResolver | None = None, clock=time.time, review_only: bool = False):
         self.platform, self.policy_id = platform, policy_id
         self.evidence, self.budget, self.worker = evidence, budget, worker
         self.owner_proof, self.clock = owner_proof, clock
+        if type(review_only) is not bool:
+            raise ValueError("Review-only dispatch must be explicit")
+        self.review_only = review_only
 
-    def admit(self, proof: OwnerOccurrenceProof, task: str):
+    def admit(self, proof: OwnerOccurrenceProof, task: str, *, review=None):
+        if self.review_only != (review is not None):
+            raise PlatformError("review_dispatch_scope", "The private dispatcher requires its enrolled task class", 403)
         from .dispatch_admission import admit
-        return admit(self, proof, task)
+        return admit(self, proof, task, review=review)
 
     def dispatch(self, job_id: str, proof: OwnerRunProof):
         if (self.platform.settings.hosting_envelope_path or self.owner_proof is None or not isinstance(proof, OwnerRunProof)
@@ -299,6 +304,9 @@ class DispatchCoordinator:
             if job is None or (job.status != "running" and not (prior and prior["state"] == "completed")):
                 raise PlatformError("dispatch_job_unavailable", "Running owner job is unavailable", 409)
             generation = job.generation
+            occurrence = job.resolved.get("dispatch_occurrence")
+            if self.review_only != (type(occurrence) is dict and "review_occurrence_digest" in occurrence):
+                raise PlatformError("review_dispatch_scope", "The private dispatcher requires its enrolled task class", 403)
         if prior is not None:
             if (prior.get("schema") != "sovite.dispatch-state/v2"
                     or prior.get("proof_digest") != proof_digest(proof)

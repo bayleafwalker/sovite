@@ -476,7 +476,8 @@ def create_c0_app():
     platform = Platform(settings)
     keep = KeepScopeOwner.from_env(platform)
     castle = CastleSupervisorClient(os.environ["SOVITE_CASTLE_RECIPIENT_ORIGIN"], os.environ["SOVITE_CASTLE_RECIPIENT_TOKEN"],
-                                    verify=pinned_ca(os.environ["SOVITE_CASTLE_RECIPIENT_CA"]))
+                                    verify=pinned_ca(os.environ["SOVITE_CASTLE_RECIPIENT_CA"]),
+                                    transition_timeout=int(os.getenv("SOVITE_CASTLE_TRANSITION_TIMEOUT_SECONDS", "3")))
     sessions = InteractiveSessionOwner(castle, keep)
     direct = None
     if os.getenv("SOVITE_DIRECT_C0_PROFILE"):

@@ -243,6 +243,7 @@ SCHEMA = {
                     "source_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$(?!\n)"},
                     "schedule_utc": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"},
                     "event_enabled": {"type": "boolean"},
+                    "owner_dispatch_policy": ID,
                     "review_packet": obj(["caller", "cluster_uid", "source_name", "collector_version",
                                              "collector_source_digest", "collector_dependency_digests", "base_revision", "max_age_seconds"], {
                         "caller": ID, "cluster_uid": {"type": "string", "minLength": 1, "maxLength": 256},
@@ -653,6 +654,8 @@ def validate_bundle(bundle: dict) -> dict:
         except FlowError as exc:
             _fail(f"{recipe['id']}: {exc}")
         packet = recipe.get("review_packet")
+        if recipe.get("owner_dispatch_policy") is not None and packet is None:
+            _fail(f"{recipe['id']}: owner dispatch policy requires an enrolled review packet")
         if packet is not None:
             grant = idx["grants"][recipe["grant_id"]]
             if packet["caller"] not in grant["callers"]:

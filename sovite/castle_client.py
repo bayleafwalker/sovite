@@ -50,7 +50,10 @@ class CastleSupervisorClient:
     profile = PROFILE
     supported_operations = OPERATIONS
 
-    def __init__(self, origin, token, *, verify, transport=None):
+    def __init__(self, origin, token, *, verify, transport=None, transition_timeout=3):
+        if type(transition_timeout) is not int or not 3 <= transition_timeout <= 30:
+            raise ValueError("Castle transition timeout must be between 3 and 30 seconds")
+        self.transition_timeout = transition_timeout
         self.origin = _origin(origin)
         self.headers = _headers(token)
         if (not isinstance(verify, ssl.SSLContext) or verify.verify_mode != ssl.CERT_REQUIRED or not verify.check_hostname):
@@ -58,7 +61,8 @@ class CastleSupervisorClient:
         self.verify, self.transport = verify, transport
 
     def _post(self, path, payload):
-        with httpx.Client(verify=self.verify, transport=self.transport, timeout=3.0,
+        with httpx.Client(verify=self.verify, transport=self.transport,
+                          timeout=self.transition_timeout if path == "/transition" else 3.0,
                           trust_env=False, follow_redirects=False) as client:
             with client.stream("POST", self.origin + PREFIX + path, json=payload, headers=self.headers) as response:
                 _response(response)

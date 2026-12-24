@@ -1048,7 +1048,7 @@ wheels = [
 
 [[package]]
 name = "sovite-platform"
-version = "0.1.31"
+version = "0.1.32"
 source = { editable = "." }
 dependencies = [
     { name = "attrs" },

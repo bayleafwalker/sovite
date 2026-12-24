@@ -200,7 +200,8 @@ def token_identity(token: str, settings: Settings) -> tuple[str, str] | None:
 
 def create_app(settings: Settings | None = None, platform: Platform | None = None,
                repository_run_owner=None, candidate_publication_service=None,
-               *, repository_currentness_authorizer=None, interactive_session_owner=None, direct_c0_owner=None) -> FastAPI:
+               *, repository_currentness_authorizer=None, interactive_session_owner=None, direct_c0_owner=None,
+               review_dispatch_owner=None) -> FastAPI:
     settings = settings or Settings.from_env()
     if platform is None:
         platform = Platform(settings, repository_currentness_authorizer=repository_currentness_authorizer)
@@ -216,6 +217,11 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             candidate_publication_service = runtime.publication
     if direct_c0_owner is not None and (direct_c0_owner.platform is not platform or direct_c0_owner.sessions is not interactive_session_owner):
         raise ValueError("Direct C0 requires its exact composed session owner")
+    if review_dispatch_owner is not None:
+        from .review_dispatch import ReviewDispatchOwner
+        if (not isinstance(review_dispatch_owner, ReviewDispatchOwner) or review_dispatch_owner.platform is not platform
+                or settings.hosting_envelope_path):
+            raise ValueError("Review dispatch requires its exact private owner composition")
     active_worker: Worker | None = None
     worker_task: asyncio.Task | None = None
 
@@ -250,7 +256,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 worker_task.cancel()
                 await asyncio.gather(worker_task, return_exceptions=True)
 
-    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.31", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.32", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     interactive_session_owner = interactive_session_owner or InteractiveSessionOwner()
     app.state.interactive_session_owner = interactive_session_owner
     app.state.platform = platform
@@ -860,14 +866,15 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         return job_dict(row, detail=True)
 
     @app.post("/api/operator-recipes/{recipe_id}/review-packets", status_code=201)
-    async def review_packet_occurrence(recipe_id: str, body: ReviewPacketOccurrence, auth=Depends(identity)):
+    def review_packet_occurrence(recipe_id: str, body: ReviewPacketOccurrence, auth=Depends(identity)):
         if auth[1] != "caller":
             raise PlatformError("forbidden", "A named collector caller is required", 403)
         from .operator_recipes import run_review_occurrence
         from .results import result_status
         values = body.model_dump()
         packet, packet_digest = values.pop("packet"), values.pop("packet_digest")
-        row = run_review_occurrence(platform, recipe_id, values, packet, packet_digest, caller=auth[0])
+        row = run_review_occurrence(platform, recipe_id, values, packet, packet_digest, caller=auth[0],
+                                    dispatch_owner=review_dispatch_owner)
         projection = result_status(platform, row.receipt, auth[0])
         return {key: projection[key] for key in ("receipt", "status")}
 
@@ -982,7 +989,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             if "protocolVersion" in params and not isinstance(requested, str):
                 return rpc_error(-32602, "Invalid parameters")
             version = requested if requested in {"2025-03-26", "2025-06-18", "2025-11-25"} else "2025-11-25"
-            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.31"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
+            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.32"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
         if method == "ping":
             return reply({})
         if method == "tools/list":

@@ -456,3 +456,45 @@ actual catalog/account issuer enrollment remain deployment requirements.
 The reviewed source may be used for newer catalog models once an independently
 authorized catalog issuer has gathered and signed the actual positive evidence.
 There is no Claude or Codex model API collector in this increment.
+
+## Typed private review packet admission
+
+An enrolled `operator_recipes` definition may add `owner_dispatch_policy`, the exact name of the installed private route policy. This is available only for the existing typed `review_packet` recipe with its one fixed no-tools private grant. The collector continues to call `POST /api/operator-recipes/{recipe_id}/review-packets` using the existing authenticated named caller body. It supplies no Work identifier, proof, lease, fence, budget or route preference. Ordinary operator and caller tasks cannot use this dedicated grant. An installation without the explicitly composed review owner refuses every new such occurrence before any budget effect. Existing review recipes without the field keep their fixed-grant behavior.
+
+Compose `DispatchCoordinator` with `review_only=True` and its actual owner proof resolver, route evidence store, commitment budget and scoped worker. Create `ReviewDispatchOwner(coordinator, ReviewDispatchEnrollment(recipe_id, caller, workspace_id, repository_id))` and pass it as `review_dispatch_owner` to the existing `create_app` factory. The proof resolver must additionally implement `resolve_review_occurrence(request: ReviewOwnerRequest)` to locate the server-side, independently enrolled Work occurrence. The closed request includes the exact recipe ID, caller, workspace and repository, logical occurrence digest, source generation, canonical task digest and class. Only an exact authenticated `OwnerOccurrenceProof` with the same scope and non-operator principal can proceed. The original owner resolver independently rechecks it through ordinary `resolve_occurrence` and `resolve` before budget and dispatch operations. No field in the collector's request can create the proof or its Work enrollment.
+
+A routed review preserves the existing packet grammar, recipe provenance, freshness, source and caller checks, pause and due slot. The coordinator accepts only the recipe's exact enrolled grant through the saved preference; a different grant cannot become a fallback for this fixed typed packet. Its reservation journal is keyed to the same exact recipe/caller occurrence, independent of which Work item the issuer claims. A changed Work lineage or request cannot create another reservation. The normal Job admission transaction binds both the exact review occurrence provenance and the reserved dispatch journal. It preserves the existing recipe receipt idempotency domain so a confirmed repeat can recover the same receipt without a new Work lease or reserve. The authenticated result projection remains reference only. Ordinary workers exclude the dispatched Job, and the dedicated review dispatcher refuses other Jobs. A response timeout leaves the same pending or held reserve identity for reconciliation.
+
+The API factory is an explicit private composition seam. The ordinary startup path has no review proof issuer, route evidence or budget context. A Work owner enrollment must map the exact server-generated occurrence/task digest to a current authorized Work item, run, invocation, attempt, lease ID/generation and owner scope. Use the actual served `work.run.resolve-v2`, `work.run.invocation-receipt-get-v1` and `work.lease.read-v1` operations from the enrolled owner credential to verify those facts. The correlated run registration must be issued by its verified gateway identity. The direct caller cannot obtain correlation by supplying invocation/attempt JSON. Neither current Work owner reads nor the Sovite API creates this occurrence mapping automatically. The deployment must separately establish enrollment/claim authority, the exact scoped shared budget and attestor, the dedicated lease service/worker and the operator-peer host-root witness before opening a C3 collector. No production deployment is enabled by the composition seam.
+
+### Work occurrence proof verification
+
+A reviewed `WorkProofEnrollment` binds one logical recipe occurrence to the
+exact local caller, workspace/repository, task digest, configuration generation,
+remote Work principal and client/grant, correlated run/invocation/attempt receipt,
+work item and current lease generation. The enrolled fence is derived from these
+exact Work lease fields. The enrollment is supplied by the trusted owner
+composition. `VuoroWorkProofResolver` verifies current Work owner facts before
+issuing the same typed occurrence proof, and verifies the exact admitted local
+Job occurrence journal, current owner authorization and execution fence before
+and after each remote read of the run proof.
+
+The reader must return the actual owner run, immutable invocation receipt and
+current Work lease. A superseded run, stale or ended lease, changed identity,
+foreign receipt, altered task, duplicate remote attempt enrollment or missing
+owner response refuses proof. Current budget and provider authorization remain
+mandatory at their respective effect boundaries.
+
+`ScopedWorkAuthorityReader` is the client for the narrowly commissioned
+budget-scope Work proof endpoint. It uses the installed exact OAuth resource,
+issuer key, TLS CA, owner scope and catalog revision, and verifies response
+scope, original request digest, nonce, and at most five-second owner proof
+lifetime. It accepts no endpoint other than the fixed work-proof subresource.
+The separately released owner and Cloud gateway must implement and enable that
+exact endpoint; the existing generic PAT or runner invocation routes do not
+supply the correlated owner authority. The optional direct Work reader is
+suitable only for an owner path that preserves the full verified correlation
+and grants the necessary read authority. Neither reader creates Work items,
+runs, claims, credentials or enrollments. Scheduled production admission still
+requires the trusted owner to create and renew those records under its approved
+scope. The ordinary default composition has no proof resolver installed.
