@@ -18,20 +18,29 @@ drivers and a restored session have no rights to use this endpoint.
    An HTTP service address requires independent transport protection.
    Keep the same agent, unique enabled grant, private execution pool and
    no tool bindings. Qualify the resulting new configuration generation.
-2. On the owner and that harness only, supply the same new
+2. On the owner and the dedicated recipient permit relay, supply the same new
    `SOVITE_NATIVE_PERMIT_TOKEN` from the secret manager. Use 32 random
    bytes encoded as hex. The owner registers `POST /internal/native/v1/check`
    only when configured. The token grants a yes/no check on a bound
    attempt. It cannot pull, start, extend, cancel or complete work.
    Never reuse a harness, worker, caller, provider or admin secret.
-3. On the harness set `SOVITE_NATIVE_PERMIT_ORIGIN` to the private HTTPS
-   origin, for example `https://permit.internal.invalid`. The client appends
-   the fixed path. Set `SOVITE_NATIVE_PERMIT_CA` to a mounted private CA
-   file if system trust is insufficient. Verify the service name.
-   No redirects or environment proxy. Expose only this method and path at
-   an authenticated internal proxy. Deny direct owner, database, artifact,
-   Kubernetes and external caller routes. Exclude headers and bodies from
-   logging. Do not mount execution credentials in the recipient.
+3. Set `SOVITE_NATIVE_PERMIT_ORIGIN` and `SOVITE_NATIVE_PERMIT_CA` only on
+   the recipient permit relay. It uses the private HTTPS origin and exact
+   mounted owner CA, without redirects or environment proxy. The recipient
+   uses `SOVITE_NATIVE_PERMIT_SOCKET=/recipient-permit/permit.sock`; the
+   socket volume is writable only in the relay and mounted read-only in the
+   native container. Mixed local and owner credential configuration refuses
+   startup. The relay accepts a bounded check with a fresh nonce and checks
+   the actual owner over the existing four-field protocol. A digest of the
+   recipient bearer detects accidental reuse of the permit token without
+   placing that permit token in the recipient. The socket exposes a check
+   capability only; its callers still need the exact owner-validated proof.
+   The recipient TLS proxy is a third container mounting the harness key
+   and certificate, forwarding only `/run-fenced`, `/cancel` and health
+   requests to the native service's loopback listener. The pod has separate
+   container PID/mount namespaces, drops all capabilities and disables
+   privilege escalation. Exclude headers and bodies from logging. Deny
+   direct owner, database, artifact, Kubernetes and external caller routes.
 4. Keep a single ASGI process, replica and persistent ledger per agent
    binding. Reject multi-writer startup and overlapping rollouts at the
    site. Preserve the ledger on restart. The worker receives no permit
@@ -73,11 +82,40 @@ Three seconds bounds local permission on a progressing clock. It does
 not bound process death. Scheduling stalls, process suspension, termination
 grace, escaped descendants and already accepted upstream calls remain
 outside the guarantee. The native process path sends TERM and can wait up
-to three more seconds before KILL. This pilot assumes a trusted harness
-and worker, isolated from guest-controlled processes and secrets. Verify
-that assumption at installation, including process visibility. A captured
-memory image cannot serve as authority. Never restore the verifier or
-worker journal into a guest. Recheck each protected effect at its owner.
+to three more seconds before KILL. The sidecar arrangement separates the TLS
+private key and the dedicated permit credential from the native subprocess.
+The subprocess still shares its recipient container's UID, bearer, attempt
+memory, private ledger and
+provider credential placement. The local socket permits only owner checks
+and remains accessible from that container. Whole-guest isolation therefore
+requires the [separate supervised guest architecture](../native-recipient-guest-boundary.md).
+Preserve the C0 qualification-only gate and verify actual process and mount
+visibility before any rollout. A captured memory image cannot serve as
+authority. Never restore the verifier or worker journal into a guest.
+Recheck each protected effect at its owner.
+
+## Synthetic credential separation measurement
+
+The disposable Docker fixture exercises the exact rendered TLS proxy and
+real relay/client/recipient with a synthetic owner and native subprocess.
+It uses separate PID namespaces, an isolated common loopback network, a
+read-only socket mount in the native container, UID 10001, read-only root
+filesystems, dropped capabilities and no privilege escalation. Run it with
+locally reviewed Sovite and nginx images.
+
+```bash
+PYTHONPATH=. python tests/probes/native_recipient_credentials.py \
+  --runtime-image "$SOVITE_IMAGE" --nginx-image "$NGINX_IMAGE"
+```
+
+The baseline deliberately exposes synthetic TLS and permit
+credentials to a same-UID child whose environment is sanitized. In the
+separated fixture both markers are absent, while the harness bearer remains
+visible as a positive control for the residual same-UID boundary. The socket
+is visible and its directory cannot be written through the guest mount. The
+fixture also verifies HTTPS ingress, the owner check exchange and refusal
+of a cached result after revocation. No account login, provider call or
+qualification follows from this measurement.
 
 ## Qualification and rollback
 

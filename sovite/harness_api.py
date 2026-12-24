@@ -85,6 +85,8 @@ def create_app() -> FastAPI:
         executable = recipe["harness"].get("executable", {"native-codex": "codex", "native-claude": "claude", "native-opencode": "opencode"}[native_kind])
         if not shutil.which(executable):
             return JSONResponse({"status": "unavailable", "code": "native_runtime_unavailable"}, status_code=503)
+        if verifier and not verifier.ready():
+            return JSONResponse({"status": "unavailable", "code": "native_permit_unavailable"}, status_code=503)
         return {"status": "ready", "scope": "Native binary and fixed configuration only; provider compatibility requires a real request"}
 
     @app.post(RUN_PATH if verifier else "/run")

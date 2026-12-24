@@ -297,7 +297,7 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
     legacy = render(tmp_path, {'nativeHarness': {'enabled': True}})
     assert legacy.returncode == 0, legacy.stderr
     legacy_rows = [r for r in yaml.safe_load_all(legacy.stdout) if r]
-    assert not any(r['metadata']['name'].endswith('-native-permit-verifier') for r in legacy_rows)
+    assert not any(r['metadata']['name'].endswith(('-native-permit-verifier', '-native-recipient-tls')) for r in legacy_rows)
     old_service = next(r for r in legacy_rows if r['kind'] == 'Service' and r['metadata']['name'] == 'sovite-native-harness')
     assert old_service['spec']['ports'] == [{'name': 'http', 'port': 8090, 'targetPort': 'http'}]
 
@@ -312,9 +312,36 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
     hcontainer = harness['containers'][0]
     henv = {e['name']: e for e in hcontainer['env']}
     assert henv["SOVITE_NATIVE_QUALIFICATION_ONLY"]["value"] == "1"
-    assert henv['SOVITE_NATIVE_PERMIT_ORIGIN']['value'] == 'https://sovite-control.sovite.svc.cluster.local:8443'
-    assert henv['SOVITE_NATIVE_PERMIT_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-permit-token'
+    assert henv['SOVITE_NATIVE_PERMIT_SOCKET']['value'] == '/recipient-permit/permit.sock'
+    assert not {'SOVITE_NATIVE_PERMIT_ORIGIN', 'SOVITE_NATIVE_PERMIT_TOKEN', 'SOVITE_NATIVE_PERMIT_CA'} & henv.keys()
     assert henv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-harness-token'
+    assert harness['shareProcessNamespace'] is False and harness['hostPID'] is False and harness['hostNetwork'] is False
+    assert hcontainer['args'] == ['sovite.harness_api:create_app', '--factory', '--host', '127.0.0.1', '--port', '8090']
+    assert {'name': 'recipient-permit', 'mountPath': '/recipient-permit', 'readOnly': True} in hcontainer['volumeMounts']
+    assert not {'harness-tls', 'owner-trust', 'recipient-tls-nginx'} & {m['name'] for m in hcontainer['volumeMounts']}
+    tls = next(c for c in harness['containers'] if c['name'] == 'native-recipient-tls')
+    permit = next(c for c in harness['containers'] if c['name'] == 'native-recipient-permit')
+    assert tls['ports'] == [{'name': 'https', 'containerPort': 8443}]
+    assert {m['name'] for m in tls['volumeMounts']} == {'harness-tls', 'recipient-tls-nginx', 'recipient-nginx-tmp'}
+    assert not tls.get('env')
+    assert not permit.get('ports')
+    assert permit['command'] == ['python', '-m', 'sovite.native_permit_relay']
+    assert {m['name'] for m in permit['volumeMounts']} == {'owner-trust', 'recipient-permit'}
+    assert {'name': 'recipient-permit', 'mountPath': '/recipient-permit'} in permit['volumeMounts']
+    penv = {e['name']: e for e in permit['env']}
+    assert set(penv) == {'SOVITE_NATIVE_PERMIT_SOCKET', 'SOVITE_NATIVE_PERMIT_ORIGIN', 'SOVITE_NATIVE_PERMIT_TOKEN', 'SOVITE_NATIVE_PERMIT_CA'}
+    assert penv['SOVITE_NATIVE_PERMIT_ORIGIN']['value'] == 'https://sovite-control.sovite.svc.cluster.local:8443'
+    assert penv['SOVITE_NATIVE_PERMIT_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-permit-token'
+    assert penv['SOVITE_NATIVE_PERMIT_CA']['value'] == '/owner-trust/ca.crt'
+    for sidecar in (tls, permit):
+        assert sidecar['securityContext'] == {'readOnlyRootFilesystem': True, 'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}, 'seccompProfile': {'type': 'RuntimeDefault'}}
+    tls_config = resources[('ConfigMap', 'sovite-native-recipient-tls')]['data']['nginx.conf']
+    for route in ('/run-fenced', '/cancel', '/health/live', '/health/ready'):
+        assert f'location = {route}' in tls_config
+        assert f'proxy_pass http://127.0.0.1:8090{route}' in tls_config
+    assert 'location / { return 404; }' in tls_config
+    assert 'access_log off;' in tls_config
+    assert 'proxy_next_upstream off;' in tls_config
     wenv = {e['name']: e for e in worker['containers'][0]['env']}
     assert wenv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef'] == henv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef']
     assert all(not name.startswith('SOVITE_NATIVE_PERMIT') for name in wenv)
