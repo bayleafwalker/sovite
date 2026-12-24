@@ -1,5 +1,7 @@
 # Private Keep C0 owner
 
+The optional [direct synthetic C0 Sessions owner](direct-c0.md) uses the same protected scope and receipt authority through a dedicated exact admitted lease.
+
 Keep provides the current scope and protected material receipts required by the
 existing private interactive-session owner. The first concrete profile supports
 one explicitly enrolled private synthetic C0 target on a local owner store or

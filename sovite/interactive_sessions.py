@@ -204,6 +204,11 @@ class InteractiveSessionOwner:
             elif (lease.workload_id != platform.settings.execution_workload_identity
                   or lease.instance_id != hashlib.sha256(job.lease_owner.encode()).hexdigest()):
                 _deny("session_authority_stale", 403)
+            from .direct_c0 import is_direct, scoped_lease, owner_id
+            if is_direct(session, job):
+                if job.lease_owner != owner_id(job.id):
+                    _deny("session_authority_stale", 403)
+                service.leases, _, _ = scoped_lease(platform, job.id)
             recipe = service.leases._authorize_current(session, job, time.time())
             if (any(job.resolved.get(key) != value for key, value in recipe.items())
                     or recipe["compute"]["id"] != platform.settings.compute_id
@@ -304,12 +309,20 @@ class InteractiveSessionOwner:
                 "pending_operation": None if pending is None else {key: pending[key] for key in ("operation_id", "operation", "attempt_id", "turn_id")},
                 "updated_at_ms": record["updated_at_ms"]}
 
+    def _owner_projection(self, session, record, current):
+        from .direct_c0 import is_direct
+        projection = self._projection(record, current)
+        job = session.get(Job, record["binding"]["job_id"])
+        if job is not None and is_direct(session, job):
+            projection["direct_c0"] = True
+        return projection
+
     def read(self, platform, *, principal_id, session_id):
         self._require(platform)
         with platform.db.sessions.begin() as session:
             platform.db.authority_lock(session)
             _, record = self._load(session, principal_id, session_id)
-            projection = self._projection(record, self._current(platform, session, record, effect=False))
+            projection = self._owner_projection(session, record, self._current(platform, session, record, effect=False))
         if self._synthetic_recipient():
             subject = {"principal_id": principal_id, "session_id": session_id,
                        "binding_digest": record["binding_digest"], "attempt_id": record["attempt_id"]}
@@ -334,7 +347,7 @@ class InteractiveSessionOwner:
                     if exc.status == 403:
                         continue
                     raise
-                projection = self._projection(record, current)
+                projection = self._owner_projection(session, record, current)
                 if self._synthetic_recipient():
                     projection["runtime_observation"] = "unobserved"
                 results.append(projection)
@@ -356,8 +369,11 @@ class InteractiveSessionOwner:
                 _, prior = self._load(session, principal_id, sid)
                 if prior["open_digest"] != request_digest:
                     _deny("session_idempotency_conflict")
-                return self._projection(prior, self._current(platform, session, prior, effect=False))
+                return self._owner_projection(session, prior, self._current(platform, session, prior, effect=False))
             job, lease = self._job(session, job_id)
+            from .direct_c0 import is_direct
+            if is_direct(session, job) and idempotency_key != "direct-" + job.id:
+                _deny("session_forbidden", 403)
             scope = self._scope(session, job=job, lease=lease, principal_id=principal_id, target_id=target_id)
             binding = self._binding(platform, session, job, lease, scope)
             self._recipient_binding(job, binding)
@@ -374,7 +390,7 @@ class InteractiveSessionOwner:
             session.add(MetadataRow(key=_session_key(principal_id, sid), value=record))
             session.add(MetadataRow(key=_binding_key(binding), value={"session_id": sid, "binding_digest": record["binding_digest"]}))
             _audit(platform, session, record, "opened")
-            return self._projection(record, True)
+            return self._owner_projection(session, record, True)
 
     def _receipt(self, session, record, ref, *, kind, attempt_id, operation_id, data_class):
         binding = record["binding"]
@@ -436,7 +452,7 @@ class InteractiveSessionOwner:
                 if prior["status"] != "confirmed" and (record["pending"] is None or
                         prior != {**record["pending"], "status": record["state"]}):
                     _deny("session_state_invalid", 503)
-                return self._projection(record, True), None
+                return self._owner_projection(session, record, True), None
             if record["revision"] != expected_revision:
                 _deny("session_revision_conflict")
             if record["state"] not in TRANSITIONS[operation][0]:

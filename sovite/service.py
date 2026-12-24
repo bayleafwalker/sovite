@@ -293,7 +293,7 @@ class Platform:
                transfer_id: str | None = None, previous_attempt: str | None = None,
                selection_reason: str | None = None,
                repository_run: dict | None = None, operator_occurrence: dict | None = None,
-               dispatch_occurrence: dict | None = None) -> Job:
+               dispatch_occurrence: dict | None = None, direct_c0: dict | None = None) -> Job:
         from .attempts import previous, validate_metadata
         validate_metadata(previous_attempt, selection_reason)
         try:
@@ -361,6 +361,14 @@ class Platform:
                         source_release, transfer_id, previous_attempt, selection_reason))):
                 raise PlatformError("invalid_dispatch_occurrence", "Private owner occurrence metadata is required", 422)
             request["dispatch_occurrence"] = dispatch_occurrence
+        if direct_c0 is not None:
+            from .direct_c0 import check_submission
+            if any(value is not None for value in (workflow_binding, workflow_role, repository_run, operator_occurrence,
+                    dispatch_occurrence, source_release, transfer_id, previous_attempt, selection_reason)):
+                raise PlatformError("direct_c0_binding_denied", "Private direct C0 admission requires an exact owner occurrence", 403)
+            check_submission(self, direct_c0, task=task, caller=caller, key=idempotency_key, grant_id=grant_id,
+                             input_class=input_class, generation=expected_generation, is_operator=is_operator)
+            request["direct_c0"] = direct_c0
         if expected_generation is not None:
             request["expected_generation"] = expected_generation
         try:
@@ -370,12 +378,20 @@ class Platform:
                 key_material["domain"] = "operator-occurrence/v1"
             if dispatch_occurrence is not None:
                 key_material["domain"] = "dispatch-occurrence/v1"
+            if direct_c0 is not None:
+                key_material["domain"] = "direct-c0/v1"
             key = digest(key_material)
         except (ValueError, TypeError, RecursionError):
             raise PlatformError("invalid_request", "The task request must contain valid UTF-8 values", 422) from None
         try:
             with self.db.sessions.begin() as session:
                 self.db.authority_lock(session)
+                from .direct_c0 import enrollment_key, require_enrollment, profile_for
+                enrolled = session.get(MetadataRow, enrollment_key(grant_id))
+                if direct_c0 is None and (enrolled is not None or getattr(getattr(self, "direct_c0_profile", None), "grant_id", None) == grant_id):
+                    raise PlatformError("direct_c0_binding_denied", "The dedicated C0 grant requires owner session admission", 403)
+                if direct_c0 is not None:
+                    require_enrollment(session, profile_for(self))
                 existing = session.scalar(select(Job).where(Job.idempotency_key == key))
                 if existing:
                     same_role = existing.resolved.get("submission_role", "caller") == ("operator" if is_operator else "caller")
@@ -385,6 +401,10 @@ class Platform:
                     # Receipt recovery never re-admits or executes work. The result
                     # projection independently rechecks current release authority.
                     return existing
+                if direct_c0 is not None:
+                    from .direct_c0 import unretired
+                    if session.scalar(select(Job.id).where(unretired()).limit(1)) is not None:
+                        raise PlatformError("direct_c0_busy", "A direct C0 occurrence must retire before starting another", 409)
                 if operator_occurrence is not None:
                     from .operator_recipes import check_admission
                     check_admission(self, session, operator_occurrence, grant_id=grant_id,
@@ -425,6 +445,10 @@ class Platform:
                     raise PlatformError("workflow_binding_required", "Output transfers require a bound workflow role", 422)
                 recipe = self.authorize(session, grant_id, caller, input_class, generation=expected_generation, is_operator=is_operator,
                                         workflow_bound=workflow_binding is not None)
+                if direct_c0 is not None:
+                    from .direct_c0 import check_recipe, profile_for
+                    check_recipe(profile_for(self), recipe)
+                    recipe["direct_c0"] = copy.deepcopy(direct_c0)
                 prior = previous(self, session, previous_attempt, caller, role="operator" if is_operator else "caller")
                 if prior is not None:
                     recipe["previous_attempt"] = prior
@@ -453,6 +477,9 @@ class Platform:
                 row = Job(id=uuid.uuid4().hex, receipt="rcpt_" + secrets.token_urlsafe(24), idempotency_key=key, request_digest=request_digest, caller=caller, grant_id=grant_id, generation=recipe["generation"], resolved=recipe, task=task, status="queued", attempts=0, next_attempt_at=time.time())
                 currentness.bind_job(self, row, admission)
                 session.add(row)
+                if direct_c0 is not None:
+                    from .direct_c0 import job_index
+                    session.add(MetadataRow(key=job_index(row.id), value=copy.deepcopy(direct_c0)))
                 audit_detail = {"grant_id": grant_id, "generation": row.generation}
                 if operator_occurrence is not None:
                     audit_detail.update(recipe_id=operator_occurrence["recipe_id"],

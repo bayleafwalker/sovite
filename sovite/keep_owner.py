@@ -136,6 +136,11 @@ class KeepScopeOwner:
                 or job.caller != principal_id or job.resolved.get("submission_role") != "operator"
                 or route_for(job.resolved) != "synthetic" or job.resolved.get("tools") != []):
             _deny("keep_scope_unavailable", 403)
+        from .direct_c0 import is_direct, check_job
+        if is_direct(session, job):
+            marker = check_job(self.platform, session, job)
+            if (marker["owner_id"], marker["target_id"], marker["material_store_revision"]) != (self.owner_id, self.target_id, self.store_revision):
+                _deny("keep_scope_unavailable", 403)
         binding = InteractiveSessionOwner._binding(self.platform, session, job, lease, scope)
         bundle, _ = self.platform.active(session)
         if (binding["input_class"] != "C0" or binding["checkpoint_class"] != "C0"
@@ -472,7 +477,12 @@ def create_c0_app():
     keep = KeepScopeOwner.from_env(platform)
     castle = CastleSupervisorClient(os.environ["SOVITE_CASTLE_RECIPIENT_ORIGIN"], os.environ["SOVITE_CASTLE_RECIPIENT_TOKEN"],
                                     verify=pinned_ca(os.environ["SOVITE_CASTLE_RECIPIENT_CA"]))
-    return create_app(settings, platform, interactive_session_owner=InteractiveSessionOwner(castle, keep))
+    sessions = InteractiveSessionOwner(castle, keep)
+    direct = None
+    if os.getenv("SOVITE_DIRECT_C0_PROFILE"):
+        from .direct_c0 import DirectC0Owner, DirectC0Profile
+        direct = DirectC0Owner(platform, sessions, keep, DirectC0Profile.from_file(os.environ["SOVITE_DIRECT_C0_PROFILE"]))
+    return create_app(settings, platform, interactive_session_owner=sessions, direct_c0_owner=direct)
 
 
 def main():

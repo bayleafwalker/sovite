@@ -140,7 +140,8 @@ class RemoteExecution:
         job = session.execute(
             select(Job).where(Job.id == context.job_id).with_for_update()
         ).scalar_one_or_none()
-        if job is None:
+        from .direct_c0 import is_direct
+        if job is None or is_direct(session, job):
             raise PlatformError("execution_scope_denied", "Execution owner scope is not permitted", 403)
         lease = session.get(WorkerExecutionLease, context.job_id, with_for_update=True)
         if lease is None:
@@ -265,7 +266,8 @@ class RemoteExecution:
                 select(Job).where(Job.id == context.job_id).with_for_update()
             ).scalar_one_or_none()
             lease = session.get(WorkerExecutionLease, context.job_id, with_for_update=True)
-            if job is None or lease is None:
+            from .direct_c0 import is_direct
+            if job is None or lease is None or is_direct(session, job):
                 raise PlatformError("execution_scope_denied", "Execution owner scope is not permitted", 403)
             self.leases._check_lease_finite(job, lease)
             if lease.workload_id != principal.workload_id or lease.instance_id != context.instance_id:
@@ -504,6 +506,12 @@ class RemoteExecution:
             ))
             if row is None:
                 raise PlatformError("not_found", "Execution operation was not found", 404)
+            if row.job_id is not None:
+                from .direct_c0 import is_direct, job_index
+                from .db import MetadataRow
+                job = session.get(Job, row.job_id)
+                if session.get(MetadataRow, job_index(row.job_id)) is not None or (job is not None and is_direct(session, job)):
+                    raise PlatformError("execution_scope_denied", "Execution owner scope is not permitted", 403)
             if row.operation_kind not in _OPERATION_KINDS or not isinstance(row.result, dict):
                 raise PlatformError("owner_unavailable", "Execution owner state is unavailable", 503)
             if row.operation_kind == "pull":
