@@ -22,6 +22,18 @@ from .service import PlatformError
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
+def _valid_budget_scope_digest(value):
+    return value is None or (type(value) is str and bool(re.fullmatch(r"[a-f0-9]{64}", value)))
+
+
+def proof_digest(proof):
+    """Preserve recorded lineage of proofs made before the Cloud adjunct."""
+    value = asdict(proof)
+    if value.get("budget_dispatch_scope_digest") is None:
+        value.pop("budget_dispatch_scope_digest", None)
+    return digest(value)
+
+
 class DispatchRefused(Exception):
     """A positive, pre-effect refusal. Only this permits trying another route."""
 
@@ -49,12 +61,14 @@ class OwnerRunProof:
     occurrence_id: str | None = None
     job_fence: str | None = None
     task_digest: str | None = None
+    budget_dispatch_scope_digest: str | None = None
 
     def valid(self) -> bool:
         return (all(type(v) is str and bool(_TOKEN.fullmatch(v)) for v in
                     (self.run_id, self.attempt_id, self.invocation_id,
                      self.lease_id, self.job_id, self.fence, self.generation,
                      self.principal_id, self.workspace_id, self.repository_id))
+                and _valid_budget_scope_digest(self.budget_dispatch_scope_digest)
                 and type(self.work_item_id) is int and self.work_item_id > 0
                 and type(self.job_fence) is str and bool(re.fullmatch(r"[a-f0-9]{32}", self.job_fence))
                 and type(self.task_digest) is str and bool(re.fullmatch(r"[a-f0-9]{64}", self.task_digest))
@@ -85,12 +99,14 @@ class OwnerOccurrenceProof:
     is_operator: bool
     lease_active: bool
     authenticated: bool
+    budget_dispatch_scope_digest: str | None = None
 
     def valid(self) -> bool:
         return (all(type(v) is str and bool(_TOKEN.fullmatch(v)) for v in
                     (self.occurrence_id, self.run_id, self.attempt_id, self.invocation_id,
                      self.lease_id, self.fence, self.principal_id, self.workspace_id,
                      self.repository_id, self.input_class))
+                and _valid_budget_scope_digest(self.budget_dispatch_scope_digest)
                 and type(self.generation) is str and bool(re.fullmatch(r"sha256:[a-f0-9]{64}", self.generation))
                 and type(self.task_digest) is str and bool(re.fullmatch(r"[a-f0-9]{64}", self.task_digest))
                 and type(self.work_item_id) is int and self.work_item_id > 0
@@ -285,7 +301,7 @@ class DispatchCoordinator:
             generation = job.generation
         if prior is not None:
             if (prior.get("schema") != "sovite.dispatch-state/v2"
-                    or prior.get("proof_digest") != digest(asdict(proof))
+                    or prior.get("proof_digest") != proof_digest(proof)
                     or prior.get("generation") != generation):
                 raise DispatchUncertain("Stored dispatch lineage does not match the authenticated attempt")
             if prior["state"] in {"worker_uncertain", "refused", "held_stale"}:
@@ -355,7 +371,7 @@ class DispatchCoordinator:
     def _new_state(self, job, proof, route, revision, evidence, reserve_key, dispatch_key, reservation):
         return {"schema": "sovite.dispatch-state/v2", "job_id": job.id,
                 "attempt_id": proof.attempt_id, "run_id": proof.run_id,
-                "proof_digest": digest(asdict(proof)), "generation": job.generation,
+                "proof_digest": proof_digest(proof), "generation": job.generation,
                 "grant_id": evidence.grant_id, "route_id": route["id"],
                 "policy_revision": revision, "route_snapshot": dict(route),
                 "evidence_digest": evidence_identity(evidence),
@@ -430,7 +446,7 @@ class DispatchCoordinator:
             job = session.get(Job, job_id)
             if (job is None or job.status != "running" or job.cancel_requested or journal is None
                     or journal.value != state or state["state"] != "worker_uncertain"
-                    or state["proof_digest"] != digest(asdict(proof))):
+                    or state["proof_digest"] != proof_digest(proof)):
                 raise DispatchUncertain("Private owner worker-entry claim is no longer current")
             previous_authority = session.get(ExecutionAuthority, job_id)
             if previous_authority is not None and previous_authority.capability_digest:

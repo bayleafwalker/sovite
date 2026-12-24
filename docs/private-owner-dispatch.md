@@ -156,6 +156,51 @@ route, environment and TLS trust.
 
 The installed resolver binds each exact operation key and grant to durable owner enrollment. A receipt must confirm `held` for reserve or `dispatched` for mark and report `cancel_requested: false` before routing advances. This also applies to a successful write response, since replay may return a historical result. Missing receipts stay unknown.
 
+### Enrolled Vuoro Cloud budget dispatch
+
+An explicitly installed `CloudCommitmentBudgetContext` selects the optional
+Cloud adjunct instead of the direct owner client. Its `BudgetDispatchScope`
+represents the owner-managed `budget-dispatch-scope/v1` enrollment. The exact
+scope digest is carried in both authenticated occurrence and run proofs as
+`budget_dispatch_scope_digest`, and becomes part of the durable lineage and
+signed route-evidence scope. Proofs without this field retain their original
+lineage digests. The trusted proof resolver must verify the live lease ID and
+generation, the owner enrollment and the mapping from the local Sovite caller
+to the external principal. The installation must also enroll the precise
+execution grant and budget route. The external OAuth client/grant is bound
+separately because it is an identity of the Cloud resource, while the Sovite
+grant authorizes an execution route. No user policy supplies these bindings.
+The supported repository identifier must satisfy both the enrolled Cloud scope
+and the current Vuoro assertion verifier (`[a-z0-9][a-z0-9._-]{0,127}`).
+
+The context fixes the exact HTTPS MCP resource URI, dedicated CA PEM, AS
+issuer and Ed25519 public key/key ID, environment, credential reference and
+resolver, and optionally the qualified catalog revision. The resolver supplies
+an access token for that resource, client, grant, workspace, principal epoch
+and `vuoro:work.claim` scope. The transport verifies the signature and claims
+before sending; the Cloud resource independently checks current OAuth grant,
+workspace role, repository admission and mutation freeze, obtains a fresh
+owner authorization observation and rechecks the grant before issuing the
+body-bound dispatch assertion. The budget owner again checks current
+scope/enrollment/lease before any effect. No generic budget authority or
+access to status, cancel, finish or unrelated operations is required.
+
+The client sends `budget-dispatch-request/v1` only to the exact resource's
+`/budget-dispatch/v1` adjunct, with matching `X-Request-ID` and invocation
+correlation. TLS trust is restricted to the installed CA, proxy trust and
+redirects are disabled, and the response is bounded with an exact matching
+`invocation-result/v1` envelope. Stable reserve and mark keys and the
+receipt-only reconciliation rules above apply to both transports. A proof with
+an enrolled adjunct scope cannot select the direct-owner transport; an
+unavailable or ambiguous outcome leaves the attempt held for reconciliation.
+
+Deployment requires the released Vuoro budget owner and service with the
+explicit scoped verifier, the immutable budget-enabled owner composition,
+Cloud's opt-in adjunct release, an owner-managed enrollment and qualified
+resource path, and installed proof/context resolvers with independently
+provisioned exact access-token and TLS trust. Application startup remains
+independent of this optional composition.
+
 
 
 ## Installed owner evidence snapshots
