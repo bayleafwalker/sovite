@@ -123,6 +123,15 @@ def test_ledger_allowance_counts_toward_the_root_allowance(run):
     spend("fits", 6)
 
 
+def test_a_reservation_with_an_allowance_still_obeys_the_cost_limit(run):
+    reserve(run.db)
+    settle(run.db)  # 3 micro-USD
+    run.gate("disabled")
+    quota = {"unit": "opencode-go-allowance", "reserved": 1e-6, "limit": 1e-5, "actual": None}
+    refused("repository_cost_limit_exceeded", lambda: run.budget.reserve_cost("over", 8 / 1e6, quota=quota))
+    run.budget.reserve_cost("fits", 7 / 1e6, quota=quota)
+
+
 def test_damaged_ledger_calls_stop_new_effects(run):
     reserve(run.db)
     run.gate("disabled")
