@@ -338,6 +338,7 @@ class Platform:
                     or repository_run.get("input_class") != input_class):
                 raise PlatformError("invalid_repository_run", "Repository-run owner binding is invalid", 422)
             request["repository_run"] = repository_run
+        packet_path = False
         if operator_occurrence is not None:
             owner_metadata = isinstance(operator_occurrence, dict)
             operator_path = (owner_metadata and is_operator and caller == "operator"
@@ -349,15 +350,19 @@ class Platform:
                 raise PlatformError("invalid_operator_occurrence", "Occurrence metadata is restricted to its owner admission path", 422)
             from .operator_recipes import occurrence_identity
             try:
-                if idempotency_key != digest(occurrence_identity(operator_occurrence)):
+                occurrence_key = digest(occurrence_identity(operator_occurrence))
+                if dispatch_occurrence is None and idempotency_key != occurrence_key:
                     raise ValueError("Trigger identity mismatch")
+                if dispatch_occurrence is not None and not packet_path:
+                    raise ValueError("Dispatch is restricted to typed review packet admission")
             except (KeyError, TypeError, ValueError):
                 raise PlatformError("invalid_operator_occurrence", "Occurrence identity is invalid", 422) from None
             request["operator_occurrence"] = operator_occurrence
         if dispatch_occurrence is not None:
             if (self.settings.hosting_envelope_path or type(dispatch_occurrence) is not dict
                     or dispatch_occurrence.get("key") != idempotency_key
-                    or any(value is not None for value in (workflow_binding, repository_run, operator_occurrence,
+                    or (operator_occurrence is not None and not packet_path)
+                    or any(value is not None for value in (workflow_binding, repository_run,
                         source_release, transfer_id, previous_attempt, selection_reason))):
                 raise PlatformError("invalid_dispatch_occurrence", "Private owner occurrence metadata is required", 422)
             request["dispatch_occurrence"] = dispatch_occurrence
@@ -376,7 +381,10 @@ class Platform:
             key_material = {"caller": caller, "key": idempotency_key}
             if operator_occurrence is not None:
                 key_material["domain"] = "operator-occurrence/v1"
-            if dispatch_occurrence is not None:
+                # Preserve the typed recipe's original occurrence receipt key.
+                # The dispatch journal has its own exact key and Work lineage.
+                key_material["key"] = occurrence_key
+            elif dispatch_occurrence is not None:
                 key_material["domain"] = "dispatch-occurrence/v1"
             if direct_c0 is not None:
                 key_material["domain"] = "direct-c0/v1"
@@ -405,21 +413,22 @@ class Platform:
                     from .direct_c0 import unretired
                     if session.scalar(select(Job.id).where(unretired()).limit(1)) is not None:
                         raise PlatformError("direct_c0_busy", "A direct C0 occurrence must retire before starting another", 409)
-                if operator_occurrence is not None:
-                    from .operator_recipes import check_admission
-                    check_admission(self, session, operator_occurrence, grant_id=grant_id,
-                                    task=task, input_class=input_class, expected_generation=expected_generation,
-                                    caller=caller)
                 dispatch_row = None
                 if dispatch_occurrence is not None:
                     from .dispatch_admission import check_submission
                     dispatch_row = check_submission(session, dispatch_occurrence, task=task, caller=caller,
                         grant_id=grant_id, input_class=input_class, generation=expected_generation,
-                        is_operator=is_operator, key=idempotency_key)
-                if not is_operator and operator_occurrence is None:
+                        is_operator=is_operator, key=idempotency_key, operator_occurrence=operator_occurrence)
+                if operator_occurrence is not None:
+                    from .operator_recipes import check_admission
+                    check_admission(self, session, operator_occurrence, grant_id=grant_id,
+                                    task=task, input_class=input_class, expected_generation=expected_generation,
+                                    caller=caller, dispatch_policy_id=(dispatch_row.value["policy_id"] if dispatch_row else None))
+                if operator_occurrence is None:
                     bundle, _ = self.active(session)
-                    if any(item.get("review_packet", {}).get("caller") == caller and item["grant_id"] == grant_id
-                           for item in bundle.get("operator_recipes", [])):
+                    if any(item["grant_id"] == grant_id and (item.get("owner_dispatch_policy") is not None
+                        or (not is_operator and item.get("review_packet", {}).get("caller") == caller))
+                        for item in bundle.get("operator_recipes", [])):
                         raise PlatformError("review_packet_required", "The collector grant requires enrolled review packet admission", 403)
                 if workflow_binding is not None:
                     selected = self._check_workflow_binding(session, workflow_binding, workflow_role)

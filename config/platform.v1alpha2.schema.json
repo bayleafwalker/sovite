@@ -231,6 +231,10 @@
           "event_enabled": {
             "type": "boolean"
           },
+          "owner_dispatch_policy": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+          },
           "review_packet": {
             "type": "object",
             "required": [

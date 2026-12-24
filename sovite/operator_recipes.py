@@ -147,7 +147,7 @@ def _validate_review_packet(recipe, binding, packet, packet_digest, *, fresh=Fal
         raise PlatformError("review_packet_invalid", "The review packet does not match the configured live evidence binding", 422) from None
 
 
-def run_review_occurrence(platform, recipe_id, binding, packet, packet_digest, *, caller):
+def run_review_occurrence(platform, recipe_id, binding, packet, packet_digest, *, caller, dispatch_owner=None):
     _private(platform)
     generation = binding.get("expected_generation")
     with platform.db.sessions() as session:
@@ -168,6 +168,14 @@ def run_review_occurrence(platform, recipe_id, binding, packet, packet_digest, *
                        "source_revision": occurrence["source_revision"], "source_basis": occurrence["source_basis"],
                        "review_packet": packet}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     key = digest(occurrence_identity(occurrence))
+    if recipe.get("owner_dispatch_policy") is not None:
+        from .review_dispatch import recover_review_job
+        existing = recover_review_job(platform, recipe, occurrence, task, caller)
+        if existing is not None:
+            return existing
+        if dispatch_owner is None:
+            raise PlatformError("review_dispatch_unavailable", "The private review dispatch owner is unavailable", 503)
+        return dispatch_owner.admit(recipe, occurrence, task, caller)
     return platform.submit(recipe["grant_id"], task, caller, key, recipe["input_class"],
                            is_operator=False, expected_generation=generation,
                            operator_occurrence=occurrence)
@@ -268,11 +276,13 @@ def check_binding(platform, session, occurrence: dict, *, grant_id: str, task: s
 
 def check_admission(platform, session, occurrence: dict, *, grant_id: str, task: str,
                     input_class: str | None, expected_generation: str | None,
-                    caller: str | None = None) -> None:
+                    caller: str | None = None, dispatch_policy_id: str | None = None) -> None:
     """Revalidate under Platform.submit's authority lock, after replay lookup."""
     recipe = check_binding(platform, session, occurrence, grant_id=grant_id, task=task,
                            input_class=input_class, expected_generation=expected_generation,
                            caller=caller)
+    if recipe.get("owner_dispatch_policy") != dispatch_policy_id:
+        raise PlatformError("review_dispatch_required", "The installed recipe requires its exact private dispatch owner", 403)
     if recipe.get("review_packet") is not None:
         record = occurrence["review_packet"]
         _validate_review_packet(recipe, occurrence, record["packet"], record["digest"], fresh=True)

@@ -35,7 +35,11 @@ def _lineage(proof):
             "task_digest": proof.task_digest, "input_class": proof.input_class, "is_operator": proof.is_operator}
 
 
-def _key(proof):
+def _key(proof, review=None):
+    if review is not None:
+        from .operator_recipes import occurrence_identity
+        return _PREFIX + digest({"schema": "sovite.dispatch-review-occurrence/v1",
+            "principal_id": proof.principal_id, "occurrence": occurrence_identity(review.occurrence)})
     return _PREFIX + digest({"schema": _SCHEMA, "occurrence_id": proof.occurrence_id,
         "work_item_id": proof.work_item_id, "principal_id": proof.principal_id,
         "workspace_id": proof.workspace_id, "repository_id": proof.repository_id})
@@ -55,7 +59,7 @@ def _require_proof(coordinator, proof):
         raise PlatformError("dispatch_owner_proof_required", "Authenticated private owner occurrence proof is required", 403)
 
 
-def _candidate_recipe(coordinator, session, proof, grant_id):
+def _candidate_recipe(coordinator, session, proof, grant_id, review=None):
     platform = coordinator.platform
     recipe = platform.authorize(session, grant_id, proof.principal_id, proof.input_class,
         generation=proof.generation, is_operator=proof.is_operator)
@@ -67,16 +71,26 @@ def _candidate_recipe(coordinator, session, proof, grant_id):
         raise PlatformError("dispatch_binding_unavailable", "Current model binding cannot admit this task", 403)
     # These caller grants have an independent, typed packet admission path.
     bundle, _ = platform.active(session)
-    if not proof.is_operator and any(item.get("review_packet", {}).get("caller") == proof.principal_id
-            and item["grant_id"] == grant_id for item in bundle.get("operator_recipes", ())):
+    if review is not None:
+        from .operator_recipes import check_admission
+        if grant_id != review.grant_id:
+            raise PlatformError("review_grant_mismatch", "The review requires its exact enrolled grant", 403)
+        check_admission(platform, session, review.occurrence, grant_id=grant_id, task=review.task,
+                        input_class=proof.input_class, expected_generation=proof.generation,
+                        caller=proof.principal_id, dispatch_policy_id=coordinator.policy_id)
+    elif any(item["grant_id"] == grant_id and (item.get("owner_dispatch_policy") is not None
+            or (not proof.is_operator and item.get("review_packet", {}).get("caller") == proof.principal_id))
+            for item in bundle.get("operator_recipes", ())):
         raise PlatformError("review_packet_required", "The grant requires enrolled packet admission", 403)
     return recipe
 
 
-def _resolve(coordinator, proof, route, grant_id):
+def _resolve(coordinator, proof, route, grant_id, review=None):
     _require_proof(coordinator, proof)
-    with coordinator.platform.db.sessions() as session:
-        recipe = _candidate_recipe(coordinator, session, proof, grant_id)
+    with coordinator.platform.db.sessions.begin() as session:
+        if review is not None:
+            coordinator.platform.db.authority_lock(session)
+        recipe = _candidate_recipe(coordinator, session, proof, grant_id, review)
     selector = route.get("selector", {})
     if (recipe["model"]["id"] not in selector.get("model_ids", [recipe["model"]["id"]])
             or recipe["harness"]["id"] not in selector.get("harness_ids", [recipe["harness"]["id"]])
@@ -89,7 +103,7 @@ def _resolve(coordinator, proof, route, grant_id):
     return evidence
 
 
-def _select(coordinator, proof, policy):
+def _select(coordinator, proof, policy, review=None):
     with coordinator.platform.db.sessions() as session:
         bundle, generation = coordinator.platform.active(session)
         if generation != proof.generation:
@@ -108,7 +122,7 @@ def _select(coordinator, proof, policy):
             if grant_id not in route.get("grant_ids", [grant_id]):
                 continue
             try:
-                evidence = _resolve(coordinator, proof, route, grant_id)
+                evidence = _resolve(coordinator, proof, route, grant_id, review)
             except DispatchRefused:
                 continue
             except PlatformError as exc:
@@ -140,9 +154,10 @@ def _read(platform, key):
         return row.value if row is not None else None
 
 
-def _validate(record, key, proof, policy_id):
+def _validate(record, key, proof, policy_id, review=None):
     if (type(record) is not dict or record.get("schema") != _SCHEMA or record.get("key") != key
             or record.get("lineage") != _lineage(proof) or record.get("policy_id") != policy_id
+            or record.get("review_occurrence_digest") != (digest(review.occurrence) if review is not None else None)
             or type(record.get("candidates")) is not list or not record["candidates"]
             or type(record.get("candidate_index")) is not int
             or not 0 <= record["candidate_index"] <= len(record["candidates"])
@@ -192,20 +207,23 @@ def _effect_keys(record):
 
 def _metadata(record):
     candidate = _candidate(record)
-    return {"key": record["key"], "policy_revision": record["policy_revision"],
+    value = {"key": record["key"], "policy_revision": record["policy_revision"],
             "route_id": candidate["route"]["id"], "grant_id": candidate["grant_id"],
             "evidence_digest": candidate["evidence_digest"]}
+    if "review_occurrence_digest" in record:
+        value["review_occurrence_digest"] = record["review_occurrence_digest"]
+    return value
 
 
-def _current_evidence(coordinator, proof, record):
+def _current_evidence(coordinator, proof, record, review=None):
     candidate = _candidate(record)
-    evidence = _resolve(coordinator, proof, candidate["route"], candidate["grant_id"])
+    evidence = _resolve(coordinator, proof, candidate["route"], candidate["grant_id"], review)
     if evidence is None or evidence_identity(evidence) != candidate["evidence_digest"]:
         raise DispatchUncertain("Exact owner route evidence is unavailable or changed")
     return evidence
 
 
-def admit(coordinator, proof, task):
+def admit(coordinator, proof, task, *, review=None):
     _require_proof(coordinator, proof)
     platform = coordinator.platform
     try:
@@ -216,11 +234,15 @@ def admit(coordinator, proof, task):
         valid_task = False
     if not valid_task:
         raise PlatformError("dispatch_task_mismatch", "Task differs from authenticated occurrence", 403)
-    key = _key(proof)
+    if review is not None:
+        from .review_dispatch import ReviewAdmission
+        if type(review) is not ReviewAdmission or not review.matches(proof, coordinator) or review.task != task:
+            raise PlatformError("review_dispatch_mismatch", "The exact enrolled review occurrence is required", 403)
+    key = _key(proof, review)
     record = _read(platform, key)
     if record is None:
         policy = read_policy(platform, coordinator.policy_id)
-        candidates = _select(coordinator, proof, policy)
+        candidates = _select(coordinator, proof, policy, review)
         if not candidates:
             raise PlatformError("dispatch_route_unavailable", "No owner-qualified route is currently available", 503)
         _require_proof(coordinator, proof)
@@ -228,6 +250,8 @@ def admit(coordinator, proof, task):
                     "policy_id": coordinator.policy_id, "policy_revision": policy["revision"],
                     "candidates": candidates, "candidate_index": 0, "state": "ready",
                     "reservation_id": None, "job_id": None, "created_at": coordinator.clock()}
+        if review is not None:
+            selected["review_occurrence_digest"] = digest(review.occurrence)
         with platform.db.sessions.begin() as session:
             platform.db.authority_lock(session)
             row = session.get(MetadataRow, key)
@@ -236,7 +260,7 @@ def admit(coordinator, proof, task):
                 record = selected
             else:
                 record = row.value
-    _validate(record, key, proof, coordinator.policy_id)
+    _validate(record, key, proof, coordinator.policy_id, review)
     while record["state"] != "refused":
         if record["state"] == "admitted":
             with platform.db.sessions() as session:
@@ -248,7 +272,7 @@ def admit(coordinator, proof, task):
             _require_proof(coordinator, proof)
             record = _advance_refused(platform, key, record)
             continue
-        evidence = _current_evidence(coordinator, proof, record)
+        evidence = _current_evidence(coordinator, proof, record, review)
         reserve_key, _ = _effect_keys(record)
         if record["state"] == "ready":
             record = _transition(platform, key, record, "reserve_pending")
@@ -280,12 +304,12 @@ def admit(coordinator, proof, task):
                 reservation = None
             if not coordinator._reservation_valid(reservation):
                 raise DispatchUncertain("Original occurrence reservation is uncertain")
-            _current_evidence(coordinator, proof, record)
+            _current_evidence(coordinator, proof, record, review)
             record = _transition(platform, key, record, "held", reservation_id=reservation)
-        _current_evidence(coordinator, proof, record)
+        _current_evidence(coordinator, proof, record, review)
         return platform.submit(_candidate(record)["grant_id"], task, proof.principal_id, key,
             proof.input_class, proof.is_operator, expected_generation=proof.generation,
-            dispatch_occurrence=_metadata(record))
+            dispatch_occurrence=_metadata(record), operator_occurrence=review.occurrence if review is not None else None)
     raise PlatformError("dispatch_pre_dispatch_refused", "Every captured route expired or was positively refused before dispatch", 503)
 
 
@@ -296,16 +320,22 @@ def _job_matches(job, record):
             and job.resolved.get("input_class") == lineage["input_class"]
             and job.resolved.get("submission_role") == ("operator" if lineage["is_operator"] else "caller")
             and job.resolved.get("dispatch_occurrence") == _metadata(record)
+            and _review_digest(job.resolved.get("operator_occurrence")) == record.get("review_occurrence_digest")
             and digest(job.task) == lineage["task_digest"])
 
 
-def check_submission(session, metadata, *, task, caller, grant_id, input_class, generation, is_operator, key):
+def _review_digest(occurrence):
+    return digest(occurrence) if occurrence is not None else None
+
+
+def check_submission(session, metadata, *, task, caller, grant_id, input_class, generation, is_operator, key, operator_occurrence=None):
     """Called exclusively by the owning Job admission transaction under its lock."""
     row = session.get(MetadataRow, key)
     record = row.value if row else None
     if (type(record) is not dict or record.get("schema") != _SCHEMA or record.get("state") != "held"
             or record.get("key") != key or record.get("reservation_id") is None
-            or metadata != _metadata(record) or grant_id != _candidate(record)["grant_id"]):
+            or metadata != _metadata(record) or grant_id != _candidate(record)["grant_id"]
+            or _review_digest(operator_occurrence) != record.get("review_occurrence_digest")):
         raise PlatformError("dispatch_occurrence_required", "Current reserved owner occurrence is required", 403)
     lineage = record["lineage"]
     if (caller, input_class, generation, is_operator, digest(task)) != (
