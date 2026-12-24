@@ -11,8 +11,8 @@ import json
 import re
 import time
 
-from .flow import FlowError, resolve_input_class
-from .policy import native_harness_kind
+from .flow import FlowError, destination_boundary, resolve_input_class
+from .policy import NATIVE_HARNESSES, native_harness_kind
 from .service import PlatformError
 
 VERSION = "sovite.route-policy/v1"
@@ -96,7 +96,7 @@ def _validate_routes(routes):
     _need(type(routes) is list and 1 <= len(routes) <= 64, "routes must contain 1 to 64 entries")
     allowed = {"id", "grant_ids", "selector", "required_harness_capabilities", "model_id",
                "model_adapter", "model_family", "model_class", "required_billing_basis",
-               "selection", "priority_override", "trial"}
+               "harness_kind", "native_harness_kind", "model_boundary", "selection", "priority_override", "trial"}
     seen = set()
     for route in routes:
         _need(type(route) is dict and set(route) <= allowed and {"id", "selection"} <= set(route),
@@ -119,6 +119,12 @@ def _validate_routes(routes):
         for key in ("model_id", "model_adapter", "model_family", "model_class"):
             if key in route:
                 _need(_identifier(route[key]), f"Invalid {key}")
+        for key, choices in (
+                ("harness_kind", {"demo", "tool-agent", "agent-http", *NATIVE_HARNESSES}),
+                ("native_harness_kind", NATIVE_HARNESSES),
+                ("model_boundary", {"private", "public"})):
+            if key in route:
+                _need(_choice(route[key], choices), f"Invalid {key}")
         if "required_billing_basis" in route:
             basis = route["required_billing_basis"]
             _need(known_billing_basis(basis), "Invalid required billing basis")
@@ -205,13 +211,29 @@ def _matches_selection(route, grant_id, model, harness):
             and harness["id"] in selector.get("harness_ids", [harness["id"]]))
 
 
-def _route_exclusion(route, model, harness, observation, generation, now):
+def installed_binding_exclusion(route, model, harness, destinations):
+    """Apply the same installed binding restrictions in preview and admission."""
     if set(route.get("required_harness_capabilities", [])) - set(harness.get("capabilities", [])):
         return "harness_capability_mismatch"
     if route.get("model_id", model["id"]) != model["id"]:
         return "model_id_mismatch"
     if route.get("model_adapter", model["adapter"]) != model["adapter"]:
         return "model_adapter_mismatch"
+    if route.get("harness_kind", harness["kind"]) != harness["kind"]:
+        return "harness_kind_mismatch"
+    if "native_harness_kind" in route and route["native_harness_kind"] != native_harness_kind(harness):
+        return "native_harness_kind_mismatch"
+    if "model_boundary" in route:
+        matched = [item for item in destinations if item["id"] == model["destination"]]
+        if len(matched) != 1 or destination_boundary(matched[0]) != route["model_boundary"]:
+            return "model_boundary_mismatch"
+    return None
+
+
+def _route_exclusion(route, model, harness, destinations, observation, generation, now):
+    reason = installed_binding_exclusion(route, model, harness, destinations)
+    if reason is not None:
+        return reason
     if observation is not None:
         if (observation["model_id"], observation["harness_id"]) != (model["id"], harness["id"]):
             return "observation_identity_mismatch"
@@ -300,6 +322,7 @@ def preview(platform, document: dict, *, input_class: str | None = None,
         agents = {agent["id"]: agent for agent in bundle["agents"]}
         models = {model["id"]: model for model in bundle["models"]}
         harnesses = {harness["id"]: harness for harness in bundle["harnesses"]}
+        destinations = {item["id"]: item for item in bundle["destinations"]}
         bindings = {}
         for grant in sorted(bundle["grants"], key=lambda grant: grant["id"]):
             agent = agents[grant["agent"]]
@@ -347,7 +370,7 @@ def preview(platform, document: dict, *, input_class: str | None = None,
                     # otherwise eligible trial as conditional, never admitted.
                     trial_reason = None
                 reason = authorization_denials[grant_id] or trial_reason or _route_exclusion(
-                    route, model, harness, observation, generation, evaluated_at)
+                    route, model, harness, bundle["destinations"], observation, generation, evaluated_at)
                 if reason:
                     exclusions.append({"route_id": route["id"], "grant_id": grant_id, "reason": reason})
                     continue
@@ -358,6 +381,7 @@ def preview(platform, document: dict, *, input_class: str | None = None,
                     "model_id": model["id"], "provider_model": model["model"], "model_adapter": model["adapter"],
                     "harness_id": harness["id"], "harness_kind": harness["kind"],
                     "native_harness_kind": native_harness_kind(harness), "input_class": selected_class,
+                    "model_boundary": destination_boundary(destinations[model["destination"]]),
                     **({"trial_eligibility": "conditional_occurrence_required"} if "trial" in route else {}),
                     "owner_admission": "permitted_at_observation",
                     "installation_qualification": installation_qualification,

@@ -399,3 +399,28 @@ def test_observation_identity_and_freshness_refusals_precede_claims(installed):
     assert preview(platform, policy_doc, now=20)["exclusions"][0]["reason"] == "observation_stale"
     policy_doc["observations"][0]["harness_id"] = "foreign"
     assert preview(platform, policy_doc, now=20)["exclusions"][0]["reason"] == "observation_identity_mismatch"
+
+
+def test_installed_route_boundary_preview_matches_actual_model_destination(installed):
+    platform, _ = installed
+    routes = [{"id": "private", "selector": {}, "harness_kind": "demo", "model_boundary": "private", "selection": "specific"},
+              {"id": "public", "selector": {}, "harness_kind": "demo", "model_boundary": "public", "selection": "specific"}]
+    result = preview(platform, document([], routes=routes), input_class="C0")
+    assert result["candidates"]
+    assert all(c["route_id"] == c["model_boundary"] for c in result["candidates"])
+    assert any(e["reason"] == "model_boundary_mismatch" for e in result["exclusions"])
+    routes = [{"id": "claude", "selector": {}, "native_harness_kind": "native-claude", "selection": "specific"}]
+    result = preview(platform, document([], routes=routes), input_class="C0")
+    assert result["zero_candidates"]
+    assert any(e["reason"] == "native_harness_kind_mismatch" for e in result["exclusions"])
+
+
+@pytest.mark.parametrize("kind,capabilities", [("native-claude", []), ("agent-http", ["native-claude"])])
+def test_native_selector_survives_installed_harness_instance_and_transport(kind, capabilities):
+    from sovite.route_policy import installed_binding_exclusion
+    route = {"native_harness_kind": "native-claude", "model_boundary": "public"}
+    model = {"id": "new-release", "adapter": "claude-subscription", "destination": "claude-public"}
+    harness = {"id": "new-harness-instance", "kind": kind, "capabilities": capabilities}
+    destination = [{"id": "claude-public", "kind": "cloud", "boundary": "public"}]
+    assert installed_binding_exclusion(route, model, harness, destination) is None
+    assert installed_binding_exclusion({**route, "native_harness_kind": "native-codex"}, model, harness, destination) == "native_harness_kind_mismatch"

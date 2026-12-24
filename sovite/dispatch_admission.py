@@ -13,7 +13,7 @@ from .dispatch_coordinator import (
     _matches, _priority, _release_key, evidence_identity, exact_evidence, check_live_job_fence, proof_digest,
 )
 from .route_policy_store import read_policy
-from .route_policy import trial_exclusion
+from .route_policy import installed_binding_exclusion, trial_exclusion
 from .service import PlatformError
 
 _SCHEMA = "sovite.dispatch-occurrence/v1"
@@ -80,8 +80,7 @@ def _resolve(coordinator, proof, route, grant_id):
     selector = route.get("selector", {})
     if (recipe["model"]["id"] not in selector.get("model_ids", [recipe["model"]["id"]])
             or recipe["harness"]["id"] not in selector.get("harness_ids", [recipe["harness"]["id"]])
-            or route.get("model_id", recipe["model"]["id"]) != recipe["model"]["id"]
-            or route.get("model_adapter", recipe["model"]["adapter"]) != recipe["model"]["adapter"]):
+            or installed_binding_exclusion(route, recipe["model"], recipe["harness"], recipe["destinations"]) is not None):
         return None
     evidence = coordinator.evidence.resolve_occurrence(grant_id=grant_id,
         generation=proof.generation, input_class=proof.input_class, recipe=recipe, proof=proof)

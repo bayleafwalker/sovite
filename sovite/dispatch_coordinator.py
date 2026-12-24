@@ -16,7 +16,7 @@ from typing import Protocol
 from .db import BindingState, ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, digest
 from .provider_effects import route_allowed
 from .route_policy_store import read_policy
-from .route_policy import known_billing_basis, trial_exclusion
+from .route_policy import installed_binding_exclusion, known_billing_basis, trial_exclusion
 from .service import PlatformError
 
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -359,6 +359,8 @@ class DispatchCoordinator:
             if current_job is None or current_job.status != "running" or current_job.cancel_requested:
                 raise PlatformError("dispatch_job_unavailable", "Running owner job is unavailable", 409)
             recipe = self.platform.authorize_existing_job(session, current_job)
+        if installed_binding_exclusion(route, recipe["model"], recipe["harness"], recipe["destinations"]) is not None:
+            raise PlatformError("dispatch_route_unavailable", "No exact owner-qualified route is currently available", 503)
         evidence = self.evidence.resolve(grant_id=job.grant_id, generation=job.generation,
             input_class=recipe["input_class"], job=job, proof=proof)
         if (not exact_evidence(evidence, recipe, job.generation, self.clock())
