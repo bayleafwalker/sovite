@@ -103,6 +103,7 @@ EFFECT_MODULES = {
     "repository_native_git.py", "repository_sessions.py", "resource_gateway_service.py", "resource_gateway_v2.py",
     "resource_target_executors.py", "vuoro_adapter.py", "vuoro_commitment_budget.py",
     "vuoro_budget_dispatch.py",
+    "opencode_catalog.py",
     # Witness traffic observes scoped owner, engine and model identity only.
     "model_peer_host.py", "model_peer_witness.py", "model_peer_scope.py",
 }

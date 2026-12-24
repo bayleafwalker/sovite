@@ -758,3 +758,11 @@ optional budget-dispatch transport binds each request to the exact independently
 enrolled scope and authenticates the dedicated Cloud adjunct. See
 `docs/operations/keep-owner.md` and `docs/private-owner-dispatch.md` for the
 configuration and operational qualification requirements.
+
+### Candidate 0.1.29
+
+The standalone OpenCode catalog collector can combine an actual bounded
+credential-free inventory or separately signed reviewed catalog evidence
+with an independent positive account entitlement assertion. It supplies
+signed route attestor facts for an explicit enrollment and expiry. See
+`docs/private-owner-dispatch.md` for the operational qualification.
