@@ -59,9 +59,8 @@ def record_intent(platform, session, request, recipe, occurrence, task):
                       {"intent_digest": value["intent_digest"], "generation": request.generation})
 
 
-def _validated(row, owner):
-    """Only return the exact closed metadata shape for the installed issuer scope."""
-    value = row.value
+def validate_intent(value):
+    """Validate the closed digest-only handoff independently of the installed owner."""
     if type(value) is not dict or set(value) != {"intent", "intent_digest"}:
         raise ValueError("Invalid review enrollment intent journal")
     intent = value["intent"]
@@ -69,7 +68,7 @@ def _validated(row, owner):
             or len(canonical(intent)) > 4096 or digest(intent) != value["intent_digest"]):
         raise ValueError("Invalid review enrollment intent journal")
     request = intent["request"]
-    if (type(request) is not dict or set(request) != _REQUEST_FIELDS or row.key != _key(request["caller"], request["occurrence_id"])
+    if (type(request) is not dict or set(request) != _REQUEST_FIELDS
             or not all(type(v) is str and 0 < len(v) <= 128 for v in request.values())):
         raise ValueError("Invalid review enrollment intent request")
     if (not all(_HEX.fullmatch(request[field]) for field in ("occurrence_id", "task_digest"))
@@ -86,6 +85,16 @@ def _validated(row, owner):
             raise ValueError("Invalid review enrollment schedule slot")
     elif intent["schedule_slot"] is not None:
         raise ValueError("Invalid review enrollment trigger binding")
+    return intent
+
+
+def _validated(row, owner):
+    """Only return exact metadata for the installed issuer scope."""
+    value = row.value
+    intent = validate_intent(value)
+    request = intent["request"]
+    if row.key != _key(request["caller"], request["occurrence_id"]):
+        raise ValueError("Invalid review enrollment intent request")
     enrollment = owner.enrollment
     if ((request["recipe_id"], request["caller"], request["workspace_id"], request["repository_id"], intent["policy_id"])
             != (enrollment.recipe_id, enrollment.caller, enrollment.workspace_id, enrollment.repository_id, owner.coordinator.policy_id)):

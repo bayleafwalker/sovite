@@ -577,3 +577,103 @@ and grants the necessary read authority. Neither reader creates Work items,
 runs, claims, credentials or enrollments. Scheduled production admission still
 requires the trusted owner to create and renew those records under its approved
 scope. The ordinary default composition has no proof resolver installed.
+
+### Independent Work issuer actuator
+
+The optional `sovite-review-issuer` CLI is a separate owner process. It uses
+one occurrence at a time and implements the exact four `tools/call` contracts
+from the reviewed Vuoro service 0.1.120 source (`a85c2de7`), with Sprintctl 0.35.0
+Work leases and the restricted Cloud issuer scope. It requires the separately
+installed Cloud `review-issuer-scope/v1` grant binding and journal admission.
+It neither obtains OAuth credentials nor authorizes a budget reservation or
+Sovite dispatch. Its inputs contain reviewed metadata and no review packet,
+model prompt or provider credential.
+
+The independently provisioned `sovite.review-issuer-config/v1` JSON file has
+these exact top-level fields:
+
+| Fields | Authority |
+| --- | --- |
+| `schema`, `environment_id`, `resource`, `oauth_issuer`, `client_id`, `owner_id`, `workspace_id`, `repo_id`, `grant_id`, `principal_epoch` | Exact installed OAuth identity and current dedicated owner grant. `client_id` is `sovite-budget-commissioning`, `resource` is the canonical HTTPS `/mcp` resource. |
+| `scope_binding_sha256` | Canonical SHA-256 of the current immutable Cloud issuer scope, excluding only `approved_calls`. |
+| `access_token_key_id`, `access_token_key_sha256`, `ca_sha256` | Issuer AS Ed25519 key ID, exact PEM key bytes SHA-256 and exact CA PEM SHA-256. The TLS context trusts that CA and verifies the resource hostname. |
+| `local_review` | Closed object with `recipe_id`, `caller`, `grant_id`, `policy_id`, `target_id`, `input_class` matching the private Sovite owner intent. The local execution grant is distinct from the OAuth grant. |
+| `sprint_id`, `track_name`, `priority`, `require_review` | Reviewed Work sprint, track and acceptance policy. |
+| `run_manifest` | Exact object with `harness_id`, `harness_build`, `model_id`, `recipe_id`, `observed_profile` (`instruction_digest` and ordered `skill_digests` containing `skill_id`/`digest` pairs). Review the declaration for the actual issuer run. No model selection or provider call is inferred from this manifest. |
+| `observation_max_age_seconds`, `max_lease_ttl_seconds` | Reviewed observation age (1–60 seconds) and bound on actual owner-advertised lease TTL (30–3600 seconds). |
+| `scope_owner_uid`, `observation_owner_uid` | Trusted independent Unix owners of the transferred files. Neither may be the actuator UID. |
+
+Use a dedicated unprivileged process UID. A root-owned, non-peer-writable
+configuration and pinned trust files, an owner-only journal directory and
+access-token file, and the separately owner-written scope and observation files
+are required. Use absolute paths to actual files, not symlinks. The observation
+must be the exact current `sovite review-enrollment-intents --occurrence-id`
+result for a single occurrence, with `state: pending`, original digest and
+expiry. Arrange fresh owner-to-owner delivery; an old observation is refused.
+The current scope must be the current separately authorized owner scope, with
+unchanged immutable grant binding. Input transfer and custody remain existing
+owner provisioning responsibilities.
+
+An operator or separately authorized owner process can run the same command
+with `plan`, `step` and `reconcile` in turn, passing these paths:
+
+```sh
+sovite-review-issuer plan \
+  --config /etc/sovite-issuer/config.json \
+  --observation /var/lib/sovite-issuer-input/observation.json \
+  --scope /var/lib/sovite-issuer-input/cloud-scope.json \
+  --journal-root /var/lib/sovite-issuer/journal \
+  --access-token /var/lib/sovite-issuer/access-token \
+  --access-token-key /etc/sovite-issuer/as-public.pem \
+  --ca /etc/sovite-issuer/gateway-ca.pem \
+  --occurrence-id <64-hex-occurrence-id>
+```
+
+`plan` returns the exact reviewed MCP parameters and their canonical SHA-256,
+with the proposed short-lived `approval` row. Compare those parameters and copy
+only the reviewed approval into the independently managed Cloud owner's scope
+file. That owner's scope publication and current OAuth grant are separate from
+this CLI. No approval is written by `plan`. A `step` requires the same fresh
+owner observation and current scope approval and performs at most one call.
+The full exact issuer JWT is checked against the pinned AS key, resource,
+issuer, owner/client/workspace/grant/principal epoch and three exact issuer
+scopes. The HTTP client has a 12-second absolute network deadline and bounded response bytes, no redirects and
+no environment proxy or credential fallback. The Cloud gateway independently
+rechecks its current stored grant and exact call approval.
+
+Each step is bound to the same immutable intent/config digest and one stable
+idempotency key. A private fsynced journal records the pending call before
+transmission and the authenticated response before a subsequent step can be
+planned. Independent owner observation and scope are reopened after pending is
+persisted, immediately before transmission. The fixed sequence is `create_task`
+with digest-only title/description, journal-correlated `register_run` (legacy
+unbound run responses are refused), then `claim_work` for that exact item/run.
+Any mismatched, missing or uncertain response leaves the pending slot in place.
+`step` cannot continue while uncertainty exists. `reconcile` requires current
+approval for the exact same pending operation and reuses the same key and
+parameters. Cloud may refuse a run retry while its invocation journal still
+requires independent owner readback. `plan` reports the latest bounded refusal
+category, including `gateway_resolution_required`; it never includes raw gateway
+error text. Retain the pending journal, reconcile at
+that owner and retry only the same operation. A different key would violate the
+owner contract. The dedicated claim assertion has only `work:claim`, so the
+0.1.120 edge's exact optional reclaim-observation warning is accepted without
+requesting read or evidence authority. A takeover, foreign lease or unexpected
+warning cannot produce an enrollment receipt.
+
+On an observed active claim, the journal retains the exact task, bound run
+invocation receipt and lease ID/generation. The receipt is expressly a last
+authenticated Work owner observation requiring independent current Work proof
+readback. `plan` reports the owner-advertised heartbeat due time. While the
+original intent remains pending and current, an explicitly approved `step`
+may heartbeat exactly that same lease/run with the prescribed no-key heartbeat
+contract. The CLI has no background renewal, refuses changed/expired leases
+and stops when the original intent is admitted, paused, held, superseded or
+expired. The Work owner chooses lease TTL. A last owner lease can outlive the
+intent until it expires or the independently authorized Work owner retires it.
+The actuator cannot end leases, report outcomes, recreate lost owner lineage,
+retire the grant or mint replacement authority. Retain its private journal for
+owner-led reconciliation and expiry/retirement. Existing budget enrollment,
+current Work proof and budget receipt readback, route evidence, scoped worker
+credentials and runtime projection are still independently required before
+Sovite dispatch. No synthetic source test qualifies these live steps.

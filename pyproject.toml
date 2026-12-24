@@ -41,6 +41,7 @@ sovite-operator-peer-host-helper = "sovite.model_peer_host_ipc:main"
 sovite-operator-peer-witness-owner = "sovite.model_peer_witness_owner:main"
 sovite-route-evidence-attestor = "sovite.route_evidence_attestor:main"
 sovite-opencode-catalog = "sovite.opencode_catalog:main"
+sovite-review-issuer = "sovite.review_issuer_actuator:main"
 
 [tool.setuptools.packages.find]
 include = ["sovite*"]
