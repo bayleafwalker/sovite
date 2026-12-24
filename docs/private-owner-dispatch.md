@@ -130,3 +130,44 @@ resolver are absent. Deployment must supply and qualify those actual owner
 interfaces, including native recipient authorization and fault recovery. Keep
 application startup and the ordinary execution API independent of this private
 seam until those dependencies are available.
+
+
+## Installed owner evidence snapshots
+
+`OwnerRouteEvidence` is an optional private Keep-side implementation of the
+coordinator's evidence resolver. Its installed enrollment binds a distinct
+Ed25519 public key, attestor ID, installation ID, principal, workspace,
+repository and allowed grant IDs. Exactly one attestor is enrolled for that
+scope; ambiguity or absent enrollment is refused. Hosted composition and
+ordinary operator policy edits have no publication path. The signing key and
+upstream account observations remain with the independent attestor.
+
+For an authenticated occurrence or its actual routed running Job proof, the
+attestor computes `route_evidence_scope(proof, input_class)`. The scope digest
+binds the authenticated run, attempt, invocation, logical occurrence, input
+class, generation, task digest, lease and fence. Raw task, lease and fence
+strings are not stored in the signed snapshot. The attestor supplies a complete
+signed `sovite.owner-route-evidence/v1` payload with installation, issuer,
+scope digest, generation, positive monotonic revision, observation/expiry
+epochs and a bounded list of candidates. Every candidate has the
+`TrustedRouteEvidence` fields plus distinct SHA-256 reference fields for the
+verified qualification, account entitlement and pricing observations. The
+attestor establishes these owner facts before signing. A model's structured
+release and class/family are owner-declared against the exact installed grant,
+model and harness. The resolver never parses model display strings.
+
+The whole canonical signed payload is stored under the existing database
+authority lock with an audit event. Identical replay at the same revision is
+idempotent. Stale and differing same-revision snapshots are refused. A higher
+revision replaces the complete candidate set. An omission or empty set
+revokes prior evidence. Invalid signatures, expiry, owner scope loss, new
+configuration, grant inhibition or changed runtime binding fail closed. An
+admitted occurrence cannot change its reserved quote or route identity when
+new observations arrive.
+
+The fixture establishes these boundaries using the existing real dispatch
+coordinator, scoped lease service and SQLite/PostgreSQL owner transactions.
+The deployed attestor, signed observation collection from provider account
+and harness owners, and production credential enrollment are separate
+installation requirements. The optional store issues no provider or budget
+requests by itself.
