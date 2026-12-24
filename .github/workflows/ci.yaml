@@ -191,7 +191,7 @@ jobs:
           tests/test_dispatch_coordinator.py tests/test_owner_route_evidence.py tests/test_vuoro_commitment_budget.py
           tests/test_provider_gate_owner_boundaries.py
           tests/test_castle_recipient.py tests/test_interactive_sessions.py
-          tests/test_castle_sig.py tests/test_review_dispatch.py tests/test_vuoro_work_proof.py
+          tests/test_castle_sig.py tests/test_review_dispatch.py tests/test_vuoro_work_proof.py tests/test_scoped_review_worker.py tests/test_review_dispatch_runtime.py
           tests/test_direct_c0.py
           tests/test_keep_owner.py tests/test_keep_s3.py tests/test_route_evidence_attestor.py
           tests/test_vuoro_budget_dispatch.py

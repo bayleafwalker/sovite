@@ -380,6 +380,18 @@ def main():
         elif args.command == "worker":
             logging.basicConfig(level=logging.INFO)
             async def run_worker():
+                if settings.review_dispatch_runtime_config:
+                    from .review_dispatch_runtime import ReviewRuntimeFile
+                    runtime = ReviewRuntimeFile(settings, platform)
+                    stop = asyncio.Event()
+                    loop = asyncio.get_running_loop()
+                    def begin_review_shutdown():
+                        stop.set()
+                        runtime.request_stop()
+                    for sig in (signal.SIGTERM, signal.SIGINT):
+                        loop.add_signal_handler(sig, begin_review_shutdown)
+                    await runtime.run(stop)
+                    return
                 from .repository_runtime import compose_repository_runtime
                 runtime = compose_repository_runtime(settings, platform)
                 worker = Worker(platform, **({"repository_run_executor": runtime.execution}
