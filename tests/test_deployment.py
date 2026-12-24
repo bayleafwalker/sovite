@@ -320,7 +320,7 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
     assert worker_secret_names == {'sovite-native-harness-ca'}
     assert 'SOVITE_NATIVE_PERMIT_TOKEN' in {e['name'] for e in control['containers'][0]['env']}
     verifier = next(c for c in control['containers'] if c['name'] == 'native-permit-verifier')
-    assert verifier['ports'] == [{'name': 'native-permit-https', 'containerPort': 8443}]
+    assert verifier['ports'] == [{'name': 'permit-https', 'containerPort': 8443}]
     assert verifier['command'] == ['nginx']
     assert verifier['resources'] == {'requests': {'cpu': '10m', 'memory': '16Mi'}, 'limits': {'cpu': '200m', 'memory': '64Mi'}}
     assert verifier['securityContext']['readOnlyRootFilesystem'] is True
