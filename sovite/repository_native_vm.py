@@ -449,7 +449,7 @@ class BoundNativeVM:
         try:
             async with bridge.listen(),relay.listen():
                 app = NativeAppServer(self.driver.native,native_home,context.model['model'],bridge.origin,
-                                      bridge.token,context.deadline,authorization_check)
+                                      bridge.token,execution)
                 await app.start()
                 operation = asyncio.create_task(app.run(relay,environment_id='attempt-'+root.name[:32],
                     guest_cwd=self.descriptor.guest_cwd,goal=goal,repair_context=repair_context))

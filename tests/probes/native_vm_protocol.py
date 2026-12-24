@@ -204,7 +204,7 @@ async def probe(args):
     model=SyntheticModel(runtime,args.guest_cwd);deadline=time.time()+90
     relay=runtime.ExecutorRelay(process,work(deadline))
     async with model.listen(),relay.listen():
-        app=runtime.NativeAppServer(args.codex,HOME,MODEL,model.origin,TOKEN,deadline,lambda:True)
+        app=runtime.NativeAppServer(args.codex,HOME,MODEL,model.origin,TOKEN,work(deadline))
         try:
             await app.start()
             await app.run(relay,environment_id='disposable-kvm-fixture',guest_cwd=args.guest_cwd,goal=GOAL)
