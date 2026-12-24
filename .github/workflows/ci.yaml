@@ -197,7 +197,7 @@ jobs:
     timeout-minutes: 30
     env:
       # Vuoro's contract toolchain. The retained releases were generated with it.
-      VUORO_SHA: c13b3654fd1834fd5021cccfdb80d185a8f09648
+      VUORO_SHA: b4fab4b50cb17e88814631372910d645d5b43871
     steps:
       - uses: actions/checkout@v4
       - name: Check out the pinned contract toolchain
