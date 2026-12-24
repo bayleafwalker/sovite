@@ -203,3 +203,42 @@ jobs:
           tests/test_resource_owner_low_clearance.py tests/test_resource_owner_poll_progress.py
           tests/test_program_ledger_v9_oracle.py tests/test_program_relational_v10_migration.py
           -rs -o faulthandler_timeout=120
+
+  contract-support:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Vuoro's contract toolchain. The retained releases were generated with it.
+      VUORO_SHA: b4fab4b50cb17e88814631372910d645d5b43871
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the pinned contract toolchain
+        run: |
+          git init -q "$RUNNER_TEMP/vuoro"
+          git -C "$RUNNER_TEMP/vuoro" fetch -q --depth 1 https://github.com/bayleafwalker/vuoro.git "$VUORO_SHA"
+          git -C "$RUNNER_TEMP/vuoro" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/vuoro" rev-parse HEAD)" = "$VUORO_SHA"
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          version: '0.13.1'
+      - uses: cachix/install-nix-action@3c6342b75005b9cc7c7d4069c3e9179247c89012 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Restore the locked generator tools
+        working-directory: ${{ runner.temp }}/vuoro
+        run: |
+          set -euo pipefail
+          # The generator accepts only this Python archive (toolchain/source-pins.json).
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/python.tar.gz" \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20261001/cpython-3.13.16%2B20261001-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz'
+          echo "ffcb50e716789d1a6e1db5e745d4d194ac8ed9b015ccf5eabcaccb179a25e4a8  $RUNNER_TEMP/python.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/python-root"
+          tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$RUNNER_TEMP/python-root"
+          python="$RUNNER_TEMP/python-root/python/bin/python3.13"
+          nix develop ./tools/contracts/toolchain --command \
+            npm ci --prefix tools/contracts --ignore-scripts --no-audit --no-fund
+          uv sync --project tools/contracts --python "$python" --locked --no-install-project
+          uv sync --python "$python" --all-packages --all-extras --locked
+          echo "VUORO_CONTRACT_NODE=$(nix develop ./tools/contracts/toolchain --command bash -c 'command -v node')" >> "$GITHUB_ENV"
+      - run: python3 scripts/check_contract_support.py --vuoro "$RUNNER_TEMP/vuoro"
