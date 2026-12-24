@@ -621,3 +621,96 @@ implemented by trusting the relay's static environment, sharing the observer's
 credential with the relay, or mounting the host Docker socket into the relay or
 worker. The owner adapter and continuous runtime-identity evidence require
 separate operational qualification before enabling an enforced binding.
+
+#### Independent signed witness transport and host reader
+
+The optional private worker composition reads an explicitly set
+`SOVITE_OPERATOR_PEER_WITNESS_CONFIG` file. Omit the variable to retain the
+existing unavailable enforced-witness behavior. The JSON file contains only
+credential references, the independent owner identity and exact HTTPS origin:
+
+```json
+{
+  "schema_version": "sovite.operator-peer-witness-client/v1",
+  "origin": "https://witness-peer.internal:8445",
+  "client_id": "private-worker",
+  "owner_id": "workstation-witness-owner",
+  "token_file": "/owner-witness/token",
+  "ca_file": "/owner-witness/ca.pem",
+  "signing_public_key_file": "/owner-witness/owner-ed25519.pem"
+}
+```
+
+This listener and its credential are independent of the model relay. The
+worker's `SignedWitnessResolver` requests `POST
+/internal/operator-peer/v1/witness` over pinned TLS 1.3, using a fresh random
+nonce, scoped bearer reference and exact resolved binding. It validates a
+canonical Ed25519-signed reply against the enrolled owner public key, client,
+request digest, nonce, current Job authorization observation, runtime witness
+and expiry. Only the closed `sovite.operator-peer-witness/v1` document enters
+the adapter. The resolver ignores ambient proxy/CA configuration. Missing,
+malformed, replayed or unverifiable evidence refuses execution.
+
+`WitnessOwner` composes a dedicated signing key, enrolled client token digests,
+exact static route/class/generation scopes, a current Job owner reader and an
+independent host observer. The network listener accepts only the fixed
+TLS route and bounded reference-only JSON. It checks the exact enrollment and
+Job authorization before and after the host read, and signs only while both
+observations remain current. A single expensive host read is admitted at a
+time. The existing `SoviteJobScopeAuthorizer` implementation runs at the actual
+trusted Job owner: it checks the exact worker workload/instance/fence, active
+Job, grant/qualification, class, placement and resolved peer binding under the
+owner lock. It returns a short-lived authorization observation containing the
+binding digest. A workstation-based TLS witness listener needs an authenticated,
+read-only adapter to this owner observation interface. Its production remote
+transport and per-workload owner enrollment still need qualification. Do not
+provide the workstation listener with a general-purpose control database
+credential or accept a caller's asserted currentness as evidence.
+
+The host-side `HostModelObserver` is tailored to the installed llama-swap
+Docker/GGUF lane. It requires the already-ready enrolled router alias from
+`GET /running`, its expanded command and loopback proxy port, pinned service
+invocations and router/relay configuration hashes. It compares the actual
+running container ID, pinned image ID and manifest reference, process arguments,
+process executable content digest, kernel process start identity, read-only
+model bind mount and exact loopback port. Its full file read walks every path
+component without following symlinks, verifies the expected bytes and digest,
+and confirms the same device/inode/size/mode/timestamps before and afterward.
+The current engine must have that exact inode mapped read-only. On Btrfs,
+`/proc/PID/maps` may report a different device from the subvolume's file stat.
+The host helper resolves the kernel-owned `/proc/PID/map_files/<range>` object
+and compares its device and inode in that case. Permission failure refuses the
+witness. This operation may require `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN`
+in the initial user namespace in addition to the applicable process access
+checks. The displayed mapping pathname is never used as identity evidence. The model,
+process, router, relay and mount evidence are checked again after hashing and
+bound into a stable runtime epoch. The observer publishes only bounded digests
+and opaque runtime identifiers. An unloaded model, changed alias, process,
+mount, artifact or runtime epoch refuses observation. It never starts an engine.
+
+For this owner-side read, `UnixHostObserver` communicates with the separate
+`python -m sovite.model_peer_host_ipc <trusted-profile.json>` helper. The helper
+accepts only an inherited systemd Unix socket and the enrolled local caller UID;
+both peers check kernel `SO_PEERCRED`. The profile declares the exact model alias,
+container name, pinned image reference and image ID, expected engine executable
+path and content SHA-256, model root/file/size/digest, peer HTTPS endpoint and CA
+byte digest, router executable/configuration path and digest, relay executable/
+script path and digest, listen host and its public TLS credential file. The
+helper config has `schema_version: sovite.operator-peer-host-helper/v1`,
+`profile`, `allowed_uid`, `docker`, and `systemctl`. The latter two are fixed
+owner-approved absolute command paths. Socket activation must be explicit, with
+a protected filesystem socket and exact service UID. The network TLS witness
+listener can run without Docker socket or privileged procfs/file authority.
+The host helper requires appropriately scoped host-owner read authority; a
+Docker-capable helper belongs inside that trusted boundary and must be kept
+separate from the inference relay and worker. The worker trusts the independent
+TLS listener and Ed25519 key, not the host socket directly.
+
+Commissioning requires narrowly scoped host-owner observation of the engine
+mapping and relay configuration, an independently approved engine executable
+digest, independent signer/TLS enrollment and authenticated cross-host Job
+owner reads. An opportunistic lane that unloads when idle needs an
+owner-qualified way to arrange readiness before protected inference. Full
+hashing on every witness has no cached shortcut in this implementation. Hash
+latency, lease renewal, contention and cache/immutability semantics require
+performance qualification before production use.

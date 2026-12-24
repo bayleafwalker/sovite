@@ -40,7 +40,16 @@ def healthy_worker_count(platform: Platform, hostname: str | None = None) -> int
 class Worker:
     def __init__(self, platform: Platform, runner: AdapterRunner | None = None,
                  repository_run_executor=None):
-        self.platform, self.runner = platform, runner or AdapterRunner()
+        if runner is None:
+            config = os.environ.get("SOVITE_OPERATOR_PEER_WITNESS_CONFIG")
+            resolver = None
+            if config:
+                from .model_peer_witness import SignedWitnessResolver
+                if platform.settings.hosting_envelope_path:
+                    raise ValueError("Operator-peer witness configuration requires a private installation")
+                resolver = SignedWitnessResolver.from_file(config)
+            runner = AdapterRunner(operator_peer_witness_resolver=resolver)
+        self.platform, self.runner = platform, runner
         self.repository_run_executor = repository_run_executor
         self.id = f"{worker_scope(platform)}{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self.stop = asyncio.Event()
