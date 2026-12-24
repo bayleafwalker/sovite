@@ -20,7 +20,7 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from .native_event_receipt import CLI_VERSION, NativeEventProtocolError, invalid_constant, parse_receipt, unique_object
-from .native_permit import PROOF_HEADER, attempt_proof, fenced_harness
+from .native_permit import PROOF_HEADER, attempt_proof, fenced_harness, pinned_harness_urls
 from .policy import GO_ENDPOINT, go_endpoint_matches, native_codex_responses_external, native_harness_kind
 
 
@@ -375,6 +375,9 @@ class AdapterRunner:
         endpoint = harness.get("endpoint")
         if not endpoint:
             raise RuntimeFailure("agent_endpoint_missing")
+        if harness.get("tls_trust") and not pinned_harness_urls(harness):
+            raise RuntimeFailure("upstream_protocol_error")
+        verify = harness_verify(harness)
         payload = {"task_id": job_id, "agent_id": recipe["agent"]["id"],
                    "configuration_revision": recipe["generation"], "input": {"task": task}}
         headers = {**token_headers(harness), "Idempotency-Key": job_id}
@@ -386,7 +389,7 @@ class AdapterRunner:
         try:
             result = await self.request_json("POST", endpoint, payload=payload, headers=headers,
                 timeout=int(recipe["grant"].get("timeout_seconds", 300)),
-                verify=harness_verify(harness), native_dispatch=witness)
+                verify=verify, native_dispatch=witness)
             if native_external:
                 # Preserve the exact fixed Responses harness result contract;
                 # an arbitrary successful HTTP dictionary is not a completion.
@@ -411,7 +414,7 @@ class AdapterRunner:
                 # This is best-effort remote cancellation. Release authorization is
                 # checked locally even when a disconnected runtime cannot be stopped.
                 try:
-                    async with self.client(timeout=5) as client:
+                    async with self.client(timeout=5, verify=verify) as client:
                         await client.post(cancel_endpoint, json={"task_id": job_id, "agent_id": recipe["agent"]["id"], "configuration_revision": recipe["generation"]}, headers=token_headers(harness))
                 except Exception:
                     pass

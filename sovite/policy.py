@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import yaml
 from jsonschema import Draft202012Validator
-from .native_permit import PERMIT_TOKEN, RUN_PATH, fenced_harness
+from .native_permit import PERMIT_TOKEN, RUN_PATH, fenced_harness, pinned_harness_urls
 
 from .flow import (FlowError, check_destination, check_role_input, resolve_input_class,
                    validate_output_contracts)
@@ -499,8 +499,8 @@ def validate_bundle(bundle: dict) -> dict:
             if not harness.get("endpoint"):
                 _fail(f"{harness['id']}: agent-http requires an endpoint")
             _endpoint(harness["endpoint"], harness["id"], local=True)
-            if harness.get("tls_trust") and urlsplit(harness["endpoint"]).scheme != "https":
-                _fail(f"{harness['id']}: tls_trust requires an HTTPS endpoint")
+            if harness.get("tls_trust") and not pinned_harness_urls(harness):
+                _fail(f"{harness['id']}: tls_trust requires HTTPS and the same enrolled cancellation origin")
             if urlsplit(harness["endpoint"]).path == RUN_PATH and (
                     not fenced_harness(harness) or not native_harness_kind(harness)):
                 _fail("The fenced route requires a fixed native harness and its dedicated credential")

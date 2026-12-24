@@ -477,8 +477,12 @@ class LeaseService:
         return (lease.workload_id == principal.workload_id and lease.instance_id == instance_id
             and job.lease_owner == owner and lease.generation == job.generation)
 
-    def _agent_http_recipe(self, job: Job) -> dict:
-        """Project only the first admitted external recipe from owner state."""
+    def _agent_http_recipe(self, job: Job, *, local_permit: bool = False) -> dict:
+        """Project only the first admitted external recipe from owner state.
+
+        Local permit verification checks the shape without exporting a recipe.
+        The released remote recipe has no field for a pinned harness CA.
+        """
         resolved = job.resolved
         try:
             harness = resolved["harness"]
@@ -492,6 +496,7 @@ class LeaseService:
         except (AttributeError, KeyError, TypeError):
             _fail("owner_unavailable", 503, "Execution owner state is unavailable")
         if (harness.get("kind") != "agent-http" or connection.get("kind") == "model-gateway"
+            or (harness.get("tls_trust") is not None and not local_permit)
             or not isinstance(agent_id, str) or not 1 <= len(agent_id) <= 96
             or not isinstance(endpoint, str) or not 1 <= len(endpoint) <= 16000
             or (cancel_endpoint is not None and (not isinstance(cancel_endpoint, str) or not 1 <= len(cancel_endpoint) <= 16000))

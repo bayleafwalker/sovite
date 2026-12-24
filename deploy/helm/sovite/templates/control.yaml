@@ -69,12 +69,17 @@ spec:
         {{- if .Values.nativePermit.enabled }}
         - name: native-permit-verifier
           image: {{ .Values.nativePermit.verifierImage | quote }}
+          command: [nginx]
+          args: [-c, /etc/nginx/native-permit.conf, -g, "daemon off;"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
           ports: [{name: native-permit-https, containerPort: 8443}]
           securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           readinessProbe: {httpGet: {scheme: HTTPS, path: /healthz, port: native-permit-https}, periodSeconds: 10}
           livenessProbe: {httpGet: {scheme: HTTPS, path: /healthz, port: native-permit-https}, periodSeconds: 20}
           volumeMounts:
-            - {name: native-permit-nginx, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf, readOnly: true}
+            - {name: native-permit-nginx, mountPath: /etc/nginx/native-permit.conf, subPath: nginx.conf, readOnly: true}
             - {name: owner-verifier-tls, mountPath: /verifier-tls, readOnly: true}
             - {name: nginx-tmp, mountPath: /tmp}
         {{- end }}

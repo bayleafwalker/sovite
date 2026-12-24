@@ -183,7 +183,7 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: worker}
-        {{- if .Values.remoteWorker.enabled }}
+        {{- if and .Values.remoteWorker.enabled (not .Values.nativePermit.enabled) }}
         - podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: remote-worker}
         {{- end }}

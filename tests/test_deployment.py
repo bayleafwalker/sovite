@@ -313,12 +313,21 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
     assert henv['SOVITE_NATIVE_PERMIT_ORIGIN']['value'] == 'https://sovite-control.sovite.svc.cluster.local:8443'
     assert henv['SOVITE_NATIVE_PERMIT_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-permit-token'
     assert henv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-harness-token'
-    assert all(not e['name'].startswith('SOVITE_NATIVE_PERMIT') for e in worker['containers'][0]['env'])
+    wenv = {e['name']: e for e in worker['containers'][0]['env']}
+    assert wenv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef'] == henv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef']
+    assert all(not name.startswith('SOVITE_NATIVE_PERMIT') for name in wenv)
     worker_secret_names = {v['secret']['secretName'] for v in worker['volumes'] if 'secret' in v}
     assert worker_secret_names == {'sovite-native-harness-ca'}
     assert 'SOVITE_NATIVE_PERMIT_TOKEN' in {e['name'] for e in control['containers'][0]['env']}
-    assert next(c for c in control['containers'] if c['name'] == 'native-permit-verifier')['ports'] == [{'name': 'native-permit-https', 'containerPort': 8443}]
-    config = resources[('ConfigMap', 'sovite-native-permit-verifier')]['data']['default.conf']
+    verifier = next(c for c in control['containers'] if c['name'] == 'native-permit-verifier')
+    assert verifier['ports'] == [{'name': 'native-permit-https', 'containerPort': 8443}]
+    assert verifier['command'] == ['nginx']
+    assert verifier['resources'] == {'requests': {'cpu': '10m', 'memory': '16Mi'}, 'limits': {'cpu': '200m', 'memory': '64Mi'}}
+    assert verifier['securityContext']['readOnlyRootFilesystem'] is True
+    assert control['securityContext']['runAsUser'] == 10001
+    config = resources[('ConfigMap', 'sovite-native-permit-verifier')]['data']['nginx.conf']
+    assert 'pid /tmp/nginx.pid' in config and 'client_body_temp_path /tmp/client_body' in config
+    assert 'if ($request_uri != "/internal/native/v1/check") { return 404; }' in config
     assert 'location = /internal/native/v1/check' in config
     assert 'location / { return 404; }' in config
     assert 'proxy_pass http://127.0.0.1:8080/internal/native/v1/check' in config
@@ -327,8 +336,16 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
     assert policies['sovite-native-harness']['egress'][-1]['ports'] == [{'protocol': 'TCP', 'port': 8443}]
     assert policies['sovite-control-ingress']['ingress'][0]['ports'] == [{'protocol': 'TCP', 'port': 8443}]
 
+    import itertools
+    keys = ('harnessTokenSecret', 'permitTokenSecret', 'harnessTlsSecret', 'harnessTrustSecret', 'ownerTlsSecret', 'ownerTrustSecret')
+    for first, second in itertools.combinations(keys, 2):
+        assert render(tmp_path, {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, first: 'shared-secret', second: 'shared-secret'}}).returncode != 0
+    for key in keys:
+        assert render(tmp_path, {'runtimeSecret': 'shared-secret', 'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, key: 'shared-secret'}}).returncode != 0
+
     for bad in (
         {'nativePermit': {'enabled': True}},
+        {'remoteWorker': {'enabled': True}, 'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True}},
         {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, 'harnessTokenSecret': 'bad_name'}},
         {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, 'harnessTokenSecret': 'shared', 'permitTokenSecret': 'shared'}},
     ):
@@ -356,6 +373,15 @@ def test_deployment_contract_requires_pinned_https_fenced_native_binding():
         validate_bindings(bundle, values, 'sovite')
     native['endpoint'] = 'http://sovite-native-harness.sovite.svc.cluster.local:8443/run-fenced'
     with pytest.raises(ValueError, match='HTTPS'):
+        validate_bindings(bundle, values, 'sovite')
+    native['endpoint'] = 'https://sovite-native-harness.sovite.svc.cluster.local:8443/run-fenced'
+    native['cancel_endpoint'] = 'https://other-host:8443/cancel'
+    values['networkPolicy']['harnessPeers'] = [{'hosts': ['other-host'], 'ports': [8443], 'namespaceSelector': {'matchLabels': {'role': 'peer'}}, 'podSelector': {'matchLabels': {'app': 'peer'}}}]
+    with pytest.raises(ValueError, match='same enrolled HTTPS origin'):
+        validate_bindings(bundle, values, 'sovite')
+    native['cancel_endpoint'] = 'https://sovite-native-harness.sovite.svc.cluster.local:8443/cancel'
+    values['remoteWorker']['enabled'] = True
+    with pytest.raises(ValueError, match='remoteWorker recipe'):
         validate_bindings(bundle, values, 'sovite')
 
 

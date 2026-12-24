@@ -28,13 +28,14 @@
 {{- if not .Values.nativeHarness.enabled -}}{{ fail "nativePermit requires nativeHarness.enabled" }}{{- end -}}
 {{- if or (not .Values.networkPolicy.enabled) (not .Values.networkPolicy.ciliumDns) -}}{{ fail "nativePermit requires enforced NetworkPolicy and Cilium DNS" }}{{- end -}}
 {{- if ne .Values.networkPolicy.clusterDomain "cluster.local" -}}{{ fail "nativePermit requires the exact cluster.local recipient and owner DNS origins" }}{{- end -}}
+{{- if .Values.remoteWorker.enabled -}}{{ fail "nativePermit does not support the bundled remoteWorker lease recipe without recipient TLS trust" }}{{- end -}}
+{{- $secretNames := list .Values.runtimeSecret -}}
 {{- range $key := list "harnessTokenSecret" "permitTokenSecret" "harnessTlsSecret" "harnessTrustSecret" "ownerTlsSecret" "ownerTrustSecret" -}}
 {{- $secret := index $.Values.nativePermit $key -}}
-{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $secret) -}}{{ fail (printf "nativePermit.%s must name a pre-provisioned Secret" $key) }}{{- end -}}
+{{- if or (gt (len $secret) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $secret)) -}}{{ fail (printf "nativePermit.%s must name a pre-provisioned Secret" $key) }}{{- end -}}
+{{- if has $secret $secretNames -}}{{ fail "nativePermit requires six distinct Secrets, each separate from runtimeSecret" }}{{- end -}}
+{{- $secretNames = append $secretNames $secret -}}
 {{- end -}}
-{{- if eq .Values.nativePermit.harnessTokenSecret .Values.nativePermit.permitTokenSecret -}}{{ fail "nativePermit harness and permit tokens must use distinct Secrets" }}{{- end -}}
-{{- if eq .Values.nativePermit.harnessTlsSecret .Values.nativePermit.ownerTlsSecret -}}{{ fail "nativePermit harness and owner TLS keys must use distinct Secrets" }}{{- end -}}
-{{- if eq .Values.nativePermit.harnessTrustSecret .Values.nativePermit.ownerTrustSecret -}}{{ fail "nativePermit owner and recipient CA bundles must use distinct Secrets" }}{{- end -}}
 {{- if and (eq .Values.mode "enforced") (not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.nativePermit.verifierImage)) -}}
 {{- fail "enforced mode requires nativePermit.verifierImage to use an immutable digest" -}}
 {{- end -}}

@@ -5,12 +5,11 @@ kind: Service
 metadata: {name: {{ $name }}-native-harness}
 spec:
   selector: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: native-harness}
-  ports:
-    {{- if .Values.nativePermit.enabled }}
-    - {name: https, port: 8443, targetPort: https}
-    {{- else }}
-    - {name: http, port: 8090, targetPort: http}
-    {{- end }}
+  {{- if .Values.nativePermit.enabled }}
+  ports: [{name: https, port: 8443, targetPort: https}]
+  {{- else }}
+  ports: [{name: http, port: 8090, targetPort: http}]
+  {{- end }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -66,28 +65,13 @@ spec:
         - name: native-harness
           image: {{ include "sovite.image" .Values.nativeHarness.image | quote }}
           command: [uvicorn]
-          args:
-            - sovite.harness_api:create_app
-            - --factory
-            - --host
-            - 0.0.0.0
-            {{- if .Values.nativePermit.enabled }}
-            - --port
-            - "8443"
-            - --ssl-certfile
-            - /harness-tls/tls.crt
-            - --ssl-keyfile
-            - /harness-tls/tls.key
-            {{- else }}
-            - --port
-            - "8090"
-            {{- end }}
-          ports:
-            {{- if .Values.nativePermit.enabled }}
-            - {name: https, containerPort: 8443}
-            {{- else }}
-            - {name: http, containerPort: 8090}
-            {{- end }}
+          {{- if .Values.nativePermit.enabled }}
+          args: [sovite.harness_api:create_app, --factory, --host, 0.0.0.0, --port, "8443", --ssl-certfile, /harness-tls/tls.crt, --ssl-keyfile, /harness-tls/tls.key]
+          ports: [{name: https, containerPort: 8443}]
+          {{- else }}
+          args: [sovite.harness_api:create_app, --factory, --host, 0.0.0.0, --port, "8090"]
+          ports: [{name: http, containerPort: 8090}]
+          {{- end }}
           env:
             - {name: SOVITE_BUNDLE_PATH, value: /config/bundle.yaml}
             - {name: SOVITE_HARNESS_AGENT_ID, value: {{ .Values.nativeHarness.agentId | quote }}}

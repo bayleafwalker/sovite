@@ -41,6 +41,9 @@ spec:
               value: {{ int .Values.worker.jobTimeoutSeconds | quote }}
             {{- if .Values.nativePermit.enabled }}
             - {name: SOVITE_HARNESS_TRUST_DIR, value: /harness-trust}
+            - name: SOVITE_HARNESS_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.nativePermit.harnessTokenSecret }}, key: token}
             {{- end }}
             {{- with include "sovite.modelCredentialEnv" . }}{{ . | nindent 12 }}{{- end }}
             {{- with include "sovite.modelTrustEnv" . }}{{ . | nindent 12 }}{{- end }}
