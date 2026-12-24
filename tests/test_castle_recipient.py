@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 import asyncio
+import json
 import sqlite3
 import ssl
 import time
@@ -44,18 +45,26 @@ class OwnerTransport(httpx.AsyncBaseTransport):
     def __init__(self):
         self.app = None
         self.partition = False
+        self.effect_delay = 0.0
         self.checks = []
         self.observations = []
 
     async def handle_async_request(self, request):
         self.checks.append(request.content)
-        if self.partition:
-            # A hung transport must not extend local permit lifetime.
-            await asyncio.sleep(10)
         began = time.monotonic()
-        response = await httpx.ASGITransport(app=self.app).handle_async_request(request)
-        self.observations.append((response.status_code, round(time.monotonic() - began, 3)))
-        return response
+        status = "interrupted"
+        effect = json.loads(request.content)["operation_id"] is not None
+        try:
+            if self.partition:
+                # A hung transport must not extend local permit lifetime.
+                await asyncio.sleep(10)
+            if effect and self.effect_delay:
+                await asyncio.sleep(self.effect_delay)
+            response = await httpx.ASGITransport(app=self.app).handle_async_request(request)
+            status = response.status_code
+            return response
+        finally:
+            self.observations.append((status, round(time.monotonic() - began, 3), "effect" if effect else "resident"))
 
 
 @pytest.fixture
@@ -141,6 +150,8 @@ def test_exact_receipt_path_and_explicit_capability(composition):
     assert all(b"C0-content-canary" not in request for request in owner_transport.checks)
     assert b"C0-content-canary" not in (directory / "recipient.db").read_bytes()
     assert platform.db.verify_audit()["valid"]
+    durations = [item[1] for item in owner_transport.observations if item[0] == 200]
+    print(f"Castle healthy permit round trips: {len(durations)} samples, min={min(durations):.3f}s max={max(durations):.3f}s")
 
 
 def test_concurrent_exact_intent_and_read_only_reconciliation(composition):
@@ -247,6 +258,35 @@ def test_pending_owner_refusal_never_reissues_recipient_intent(composition):
     with sqlite3.connect(directory / "recipient.db") as journal:
         assert journal.execute("SELECT count(*) FROM operations WHERE acknowledgement IS NULL").fetchone()[0] == 1
         assert journal.execute("SELECT count(*) FROM residents").fetchone()[0] == 0
+
+
+def test_delayed_turn_permit_holds_unknown_without_replaying(composition):
+    platform, owner, scope, args, api, recipient, transport, owner_transport, directory = composition
+    row = opened(owner, platform, args)
+    active = transition(owner, platform, row, "attach")
+    with platform.db.sessions() as db:
+        record = db.get(MetadataRow, _session_key("operator", row["id"])).value
+    ref = scope.prepare(record | {"session_id": row["id"]}, receipt_id="delayed-input", kind="turn-input",
+                        attempt_id=active["attempt_id"], operation_id=None, data_class="C0")
+    # Owner still has a current Job and independent heartbeat. The exact
+    # effect-permit check is delayed beyond its fixed one-second deadline.
+    owner_transport.effect_delay = 1.2
+    began = time.monotonic()
+    unknown = transition(owner, platform, active, "turn", input_receipt=ref)
+    elapsed = time.monotonic() - began
+    assert unknown["state"] == "unknown" and unknown["pending_operation"]["operation"] == "turn"
+    interrupted = [item[1] for item in owner_transport.observations if item[0] == "interrupted" and item[2] == "effect"]
+    assert interrupted and 0.9 <= interrupted[-1] < 1.2
+    print(f"Castle delayed turn: permit interrupted after {interrupted[-1]:.3f}s; owner returned unknown after {elapsed:.3f}s")
+    owner_transport.effect_delay = 0
+    wait_for(lambda: owner.read(platform, principal_id="operator", session_id=row["id"])["runtime_observation"] == "absent")
+    reconciled = owner.reconcile(platform, principal_id="operator", session_id=row["id"], expected_revision=unknown["revision"],
+                                 operation_id=unknown["pending_operation"]["operation_id"])
+    assert reconciled["state"] == "unknown" and reconciled["runtime_observation"] == "absent"
+    assert transition(owner, platform, active, "turn", input_receipt=ref)["state"] == "unknown"
+    assert len(transport.operations) == 2
+    with sqlite3.connect(directory / "recipient.db") as journal:
+        assert journal.execute("SELECT count(*) FROM operations WHERE acknowledgement IS NULL").fetchone()[0] == 1
 
 
 def test_job_cancellation_revokes_resident(composition):

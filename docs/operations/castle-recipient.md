@@ -46,8 +46,9 @@ from all normal operator, caller, execution and native harness identities.
 The recipient checks the owner before applying an effect. A resident refreshes
 within a quarter second or half the remaining permitted lifetime, whichever is
 shorter, with a one-second HTTP deadline bounded by the previous permit expiry.
-Elapsed transport time consumes the permit. Denial, timeout or malformed response
-removes the synthetic resident. A fresh reply cannot revive an expired resident.
+Elapsed transport time consumes the permit. The initial profile fixes these
+upper bounds in source, with no operator-configurable extension. Denial, timeout
+or malformed response removes the synthetic resident. A fresh reply cannot revive an expired resident.
 This watchdog runs in the separate recipient ASGI process, independently of the
 initiating control request. Closing the recipient process destroys its synthetic
 residents. One recipient owns an exclusive journal directory, mode 0700, with a
@@ -122,7 +123,8 @@ Set `SOVITE_TEST_POSTGRES_URL` to an owned disposable PostgreSQL instance to run
 both owner databases. The tests use real control/recipient ASGI routes and actual
 owner persistence with a synthetic scope/receipt fixture and in-process transport.
 They exercise concurrency, exact changed identity refusal, bounded partition
-revocation, current scope withdrawal, response loss, independent receipt-only
-turn, and receiver restart. Live qualification still requires TLS and network
+revocation, current scope withdrawal, actual Job cancellation, response loss,
+receipt-only turn, receiver restart and a delayed operation permit that holds the
+owner unknown without reissuing the effect. Live qualification still requires TLS and network
 partition tests in the site, protected Keep composition, and independently
 witnessed isolated runtime cleanup before enabling an external backend.
