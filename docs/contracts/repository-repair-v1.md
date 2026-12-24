@@ -237,3 +237,20 @@ older owners without it must refuse cohost startup. API, worker, artifact store,
 mirror and state remain the same canonical Platform, with no new queue or lease
 ledger. Source tests use actual SQLite/PostgreSQL owners and explicitly
 unqualified fixture drivers; they do not qualify a deployed native service.
+
+## Supported releases
+
+Sovite supports the current release and the one before it: 1.4.0 (Sovite 0.1.25) and
+1.3.0 (Sovite 0.1.24). [`support.json`](../../contracts/support/repository-repair-v1/support.json)
+declares them, next to their retained generated bundles. The `contract-support` CI job
+generates the contract with Vuoro's pinned toolchain and requires that:
+
+- an older client works with the new server, and a new client with the older server;
+- the contract cannot change without a new version;
+- two deliberate breaking changes are refused.
+
+For a new release, raise `contractVersion`, generate the bundle with the same toolchain
+into `contracts/support/repository-repair-v1/<version>/`, and add it to `support.json`.
+Retained bundles cover the wire contract. The packaged Python client under `sovite/` was
+generated with an earlier toolchain commit, named in its
+[provenance file](repository-repair-v1.provenance.json).
