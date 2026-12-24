@@ -127,10 +127,11 @@ def _review_packet(now=None, *, kind="live", head=HEAD, cluster="cluster-fixture
                     "exceptions_changed": False}},
         "runtime": {"cluster_uid": cluster, "source_name": source,
             "source_artifact_before": "a" * 40, "source_artifact_after": "a" * 40,
-            "source_artifact_stable": True, "kustomizations": [], "images": [], "scanner_coverage": {}},
+            "source_artifact_stable": True, "kustomizations": [], "images": [], "scanner": {}},
         "collector": {"observation_kind": kind, "started_at": stamp, "finished_at": stamp,
-            "version": "appservice-update-review/exact-basis-v1", "source_digest": "sha256:" + "5" * 64}}
-    raw = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
+            "version": "appservice-update-review/exact-basis-v1", "source_digest": "sha256:" + "5" * 64,
+            "dependency_digests": {"docs/scripts/helper.py": "sha256:" + "6" * 64}, "wire_limit_bytes": 49152}}
+    raw = json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return packet, "sha256:" + __import__("hashlib").sha256(raw).hexdigest()
 
 
@@ -138,10 +139,12 @@ def _enable_review_packet(platform, recipe, *, max_age=300):
     bundle, _ = load_bundle(ROOT / "config/platform.local.yaml")
     bundle["restricted_class"] = "C2"
     recipe = copy.deepcopy(recipe)
-    recipe["source_revision"] = HEAD
+    recipe.pop("source_revision", None)
     recipe["review_packet"] = {"caller": "operations", "cluster_uid": "cluster-fixture",
         "source_name": "flux-system/cluster", "collector_version": "appservice-update-review/exact-basis-v1",
-        "collector_source_digest": "sha256:" + "5" * 64, "max_age_seconds": max_age}
+        "collector_source_digest": "sha256:" + "5" * 64,
+        "collector_dependency_digests": {"docs/scripts/helper.py": "sha256:" + "6" * 64},
+        "base_revision": HEAD, "max_age_seconds": max_age}
     bundle["operator_recipes"] = [recipe]
     path = Path(platform.settings.bundle_path)
     path.write_text(yaml.safe_dump(bundle))
@@ -152,10 +155,12 @@ def _enable_review_packet(platform, recipe, *, max_age=300):
 def test_review_packet_admission_is_caller_scoped_and_replay_safe(installed):
     platform, _, recipe = installed
     recipe, generation = _enable_review_packet(platform, recipe, max_age=1)
-    packet, packet_digest = _review_packet()
-    body = {**binding(platform, recipe, trigger="event", trigger_id="packet-1", source_revision=HEAD),
+    packet, packet_digest = _review_packet(head="b" * 40)
+    body = {**binding(platform, recipe, trigger="event", trigger_id="packet-1", source_revision="b" * 40),
             "packet": packet, "packet_digest": packet_digest}
     path = "/api/operator-recipes/update-review/review-packets"
+    with pytest.raises(PlatformError, match="requires enrolled review packet admission"):
+        platform.submit(recipe["grant_id"], "arbitrary task", "operations", "unbound", recipe["input_class"])
     async def scenario():
         transport = httpx.ASGITransport(app=create_app(platform.settings, platform))
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -200,7 +205,7 @@ def test_review_packet_concurrent_replay_has_one_owner_receipt(installed):
         assert row.resolved["operator_occurrence"]["review_packet"]["digest"] == packet_digest
 
 
-@pytest.mark.parametrize("mutation", ["fixture", "target", "target_binding", "revision", "sha", "source", "unstable", "stale"])
+@pytest.mark.parametrize("mutation", ["fixture", "target", "target_binding", "revision", "sha", "source", "unstable", "stale", "dependency", "missing", "wire"])
 def test_review_packet_rejections(installed, mutation):
     platform, _, recipe = installed
     recipe, _ = _enable_review_packet(platform, recipe)
@@ -214,10 +219,13 @@ def test_review_packet_rejections(installed, mutation):
     elif mutation == "sha": packet["runtime"]["source_artifact_before"] = "invalid"
     elif mutation == "source": packet["runtime"]["source_name"] = "other"
     elif mutation == "unstable": packet["runtime"]["source_artifact_after"] = "b" * 40
+    elif mutation == "dependency": packet["collector"]["dependency_digests"] = {}
+    elif mutation == "missing": del packet["schema"]
+    elif mutation == "wire": packet["collector"]["wire_limit_bytes"] = 1
     elif mutation == "stale":
         old = datetime.now(timezone.utc).replace(year=datetime.now(timezone.utc).year - 1)
         packet["generated_at"] = old.isoformat().replace("+00:00", "Z")
-    raw = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
+    raw = json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     body["packet_digest"] = "sha256:" + __import__("hashlib").sha256(raw).hexdigest()
     async def scenario():
         transport = httpx.ASGITransport(app=create_app(platform.settings, platform))

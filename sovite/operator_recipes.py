@@ -83,7 +83,7 @@ def _utc(value):
 
 def _packet_bytes(packet):
     try:
-        return json.dumps(packet, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return json.dumps(packet, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, UnicodeError):
         raise PlatformError("review_packet_invalid", "The review packet is not compact UTF-8 JSON", 422) from None
 
@@ -102,13 +102,16 @@ def _validate_review_packet(recipe, binding, packet, packet_digest, *, fresh=Fal
                 or packet["collector"]["observation_kind"] != "live"
                 or packet["collector"]["version"] != config["collector_version"]
                 or packet["collector"]["source_digest"] != config["collector_source_digest"]
+                or packet["collector"]["dependency_digests"] != config["collector_dependency_digests"]
+                or type(packet["collector"]["wire_limit_bytes"]) is not int
+                or not len(raw) + 1 <= packet["collector"]["wire_limit_bytes"] <= 65536
                 or packet["runtime"]["cluster_uid"] != config["cluster_uid"]
                 or packet["runtime"]["source_name"] != config["source_name"]
                 or packet["runtime"]["source_artifact_stable"] is not True
                 or not isinstance(packet["runtime"]["kustomizations"], list)
                 or not isinstance(packet["runtime"]["images"], list)
-                or not isinstance(packet["runtime"]["scanner_coverage"], dict)
-                or packet["git"]["base"] != recipe.get("source_revision")
+                or not isinstance(packet["runtime"]["scanner"], dict)
+                or packet["git"]["base"] != config["base_revision"]
                 or packet["git"]["head"] != binding.get("source_revision")
                 or packet["git"]["policy_basis"]["revision"] != packet["git"]["base"]
                 or packet["git"]["policy_basis"]["role"] != "supplied_comparison_basis"
@@ -136,7 +139,7 @@ def _validate_review_packet(recipe, binding, packet, packet_digest, *, fresh=Fal
         generated = _utc(packet["generated_at"])
         if (packet["runtime"]["source_artifact_before"] != packet["runtime"]["source_artifact_after"]
                 or not started <= finished <= generated <= now
-                or (fresh and (now - generated).total_seconds() > config["max_age_seconds"])):
+                or (fresh and (now - started).total_seconds() > config["max_age_seconds"])):
             raise ValueError("freshness")
     except (KeyError, TypeError, ValueError):
         raise PlatformError("review_packet_invalid", "The review packet does not match the configured live evidence binding", 422) from None
@@ -156,11 +159,12 @@ def run_review_occurrence(platform, recipe_id, binding, packet, packet_digest, *
     if not isinstance(packet, dict):
         raise PlatformError("review_packet_invalid", "The review packet must be a JSON object", 422)
     occurrence, task = _prepare(recipe, generation, binding)
+    _validate_review_packet(recipe, occurrence, packet, packet_digest)
     occurrence.update(review_packet={"version": packet["schema"], "digest": packet_digest,
                                     "generated_at": packet["generated_at"], "packet": packet})
     task = json.dumps({"instructions": recipe["task"], "target": recipe["target"],
                        "source_revision": occurrence["source_revision"], "source_basis": occurrence["source_basis"],
-                       "review_packet": packet}, ensure_ascii=False, separators=(",", ":"))
+                       "review_packet": packet}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     key = digest(occurrence_identity(occurrence))
     return platform.submit(recipe["grant_id"], task, caller, key, recipe["input_class"],
                            is_operator=False, expected_generation=generation,
@@ -189,10 +193,10 @@ def _prepare(recipe: dict, generation: str, binding: dict) -> tuple[dict, str]:
         raise PlatformError("invalid_source_revision", "Use an exact Git source revision", 422)
     if configured is not None and supplied is not None and supplied != configured:
         raise PlatformError("recipe_source_mismatch", "The source revision differs from the configured recipe")
-    if trigger == "schedule" and supplied is not None and supplied != configured:
+    if trigger == "schedule" and supplied is not None and supplied != configured and not recipe.get("review_packet"):
         raise PlatformError("recipe_source_mismatch", "Scheduled work uses only the configured source revision")
     revision = configured or supplied
-    if trigger == "event" and revision is None:
+    if (trigger == "event" or recipe.get("review_packet")) and revision is None:
         raise PlatformError("source_revision_required", "Event occurrences require an exact source revision", 422)
     occurrence = {"schema": SCHEMA, "recipe_id": recipe["id"],
                   "recipe_revision": recipe_revision(recipe), "generation": generation,
@@ -200,7 +204,7 @@ def _prepare(recipe: dict, generation: str, binding: dict) -> tuple[dict, str]:
                   "target_enrollment_revision": recipe["target"]["enrollment_revision"],
                   "trigger": trigger, "trigger_id": trigger_id,
                   "source_revision": revision,
-                  "source_basis": "configured" if configured else "operator_supplied" if supplied else "unknown"}
+                  "source_basis": "configured" if configured else "collector_supplied" if recipe.get("review_packet") else "operator_supplied" if supplied else "unknown"}
     # The caller cannot inject instructions, arbitrary context, or a destination.
     # The declared target and source are context references, not observations or
     # credentials. The selected grant must permit their data class.
@@ -247,10 +251,13 @@ def check_binding(platform, session, occurrence: dict, *, grant_id: str, task: s
         if not isinstance(packet_record, dict) or set(packet_record) != {"version", "digest", "generated_at", "packet"}:
             raise PlatformError("recipe_binding_mismatch", "Review packet provenance is invalid")
         _validate_review_packet(recipe, occurrence, packet_record["packet"], packet_record["digest"])
+        if (packet_record["version"] != packet_record["packet"]["schema"]
+                or packet_record["generated_at"] != packet_record["packet"]["generated_at"]):
+            raise PlatformError("recipe_binding_mismatch", "Review packet provenance is invalid")
         expected["review_packet"] = packet_record
         expected_task = json.dumps({"instructions": recipe["task"], "target": recipe["target"],
             "source_revision": expected["source_revision"], "source_basis": expected["source_basis"],
-            "review_packet": packet_record["packet"]}, ensure_ascii=False, separators=(",", ":"))
+            "review_packet": packet_record["packet"]}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if (expected != occurrence or task != expected_task or recipe["grant_id"] != grant_id
             or recipe["input_class"] != input_class):
         raise PlatformError("recipe_binding_mismatch", "The occurrence does not match the installed recipe")
@@ -350,7 +357,7 @@ def tick(platform) -> None:
         bundle, generation = platform.active(session)
     for recipe in bundle.get("operator_recipes", []):
         slot = scheduled_slot(recipe)
-        if slot is None:
+        if slot is None or recipe.get("review_packet"):
             continue
         try:
             run_occurrence(platform, recipe["id"], {

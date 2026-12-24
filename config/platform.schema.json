@@ -231,14 +231,59 @@
           },
           "review_packet": {
             "type": "object",
-            "required": ["caller", "cluster_uid", "source_name", "collector_version", "collector_source_digest", "max_age_seconds"],
+            "required": [
+              "caller",
+              "cluster_uid",
+              "source_name",
+              "collector_version",
+              "collector_source_digest",
+              "collector_dependency_digests",
+              "base_revision",
+              "max_age_seconds"
+            ],
             "properties": {
-              "caller": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"},
-              "cluster_uid": {"type": "string", "minLength": 1, "maxLength": 256},
-              "source_name": {"type": "string", "minLength": 1, "maxLength": 256},
-              "collector_version": {"const": "appservice-update-review/exact-basis-v1"},
-              "collector_source_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"},
-              "max_age_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}
+              "caller": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+              },
+              "cluster_uid": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "source_name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "collector_version": {
+                "const": "appservice-update-review/exact-basis-v1"
+              },
+              "collector_source_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+              },
+              "collector_dependency_digests": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 20,
+                "propertyNames": {
+                  "pattern": "^[A-Za-z0-9_./-]{1,256}$"
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+                }
+              },
+              "base_revision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$(?!\\n)"
+              },
+              "max_age_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400
+              }
             },
             "additionalProperties": false
           }

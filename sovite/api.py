@@ -751,7 +751,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         values = body.model_dump()
         packet, packet_digest = values.pop("packet"), values.pop("packet_digest")
         row = run_review_occurrence(platform, recipe_id, values, packet, packet_digest, caller=auth[0])
-        return result_status(platform, row.receipt, auth[0])
+        projection = result_status(platform, row.receipt, auth[0])
+        return {key: projection[key] for key in ("receipt", "status")}
 
     @app.post("/api/operator-recipes/{recipe_id}/pause")
     async def pause_recipe(recipe_id: str, body: OperatorRecipePause, auth=Depends(operator)):

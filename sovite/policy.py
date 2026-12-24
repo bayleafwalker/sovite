@@ -216,11 +216,14 @@ SCHEMA = {
                     "schedule_utc": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"},
                     "event_enabled": {"type": "boolean"},
                     "review_packet": obj(["caller", "cluster_uid", "source_name", "collector_version",
-                                             "collector_source_digest", "max_age_seconds"], {
+                                             "collector_source_digest", "collector_dependency_digests", "base_revision", "max_age_seconds"], {
                         "caller": ID, "cluster_uid": {"type": "string", "minLength": 1, "maxLength": 256},
                         "source_name": {"type": "string", "minLength": 1, "maxLength": 256},
                         "collector_version": {"const": "appservice-update-review/exact-basis-v1"},
                         "collector_source_digest": DIGEST,
+                        "collector_dependency_digests": {"type": "object", "minProperties": 1, "maxProperties": 20,
+                            "propertyNames": {"pattern": r"^[A-Za-z0-9_./-]{1,256}$"}, "additionalProperties": DIGEST},
+                        "base_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}$(?!\n)"},
                         "max_age_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
                     }),
                 })},
@@ -604,8 +607,10 @@ def validate_bundle(bundle: dict) -> dict:
             grant = idx["grants"][recipe["grant_id"]]
             if packet["caller"] not in grant["callers"]:
                 _fail(f"{recipe['id']}: review packet caller must already be named by its grant")
-            if grant.get("tools"):
+            if idx["agents"][grant["agent"]].get("tools"):
                 _fail(f"{recipe['id']}: review packet admission requires a fixed no-tools grant")
+            if grant["return_contract"] != "reference":
+                _fail(f"{recipe['id']}: review packet admission requires reference-only caller receipts")
             if "restricted_class" not in bundle:
                 _fail(f"{recipe['id']}: review packet admission requires an installed restricted class")
             if recipe["input_class"] != bundle["restricted_class"]:

@@ -271,13 +271,13 @@ Recipes with a `review_packet` binding report `collector_required`; the ordinary
 operator occurrence endpoint cannot admit them. A named caller from that recipe's
 existing grant submits to `POST /api/operator-recipes/{recipe_id}/review-packets`
 using the occurrence fields above plus `packet` and `packet_digest` (`sha256:`
-over compact UTF-8 JSON). The configured cluster UID, Flux source name, collector
-version and source-script digest, recipe base, requested head, target enrollment,
+over sorted-key compact UTF-8 JSON with no trailing newline). The configured cluster UID, Flux source name, collector
+version, source-script and dependency digests, enrolled `base_revision`, requested head, target enrollment,
 and freshness window are checked by the owner. Only live packets with a stable
 source artifact bracket are admitted. Packet text is treated as evidence data and
 is retained with the private task context; the packet's claims do not grant
 authority or establish approval. The caller response is the normal scoped receipt
-projection and omits the packet and task.
+projection (`receipt` and `status`). The grant must use reference-only caller receipts and an agent with no tools. Generic caller admission to the enrolled packet grant is refused.
 
 The site integration seam is a site-side scheduled, manual, or event collector:
 run the Appservice exact-basis collector against the enrolled cluster/source and

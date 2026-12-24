@@ -380,6 +380,11 @@ class Platform:
                     check_admission(self, session, operator_occurrence, grant_id=grant_id,
                                     task=task, input_class=input_class, expected_generation=expected_generation,
                                     caller=caller)
+                if not is_operator and operator_occurrence is None:
+                    bundle, _ = self.active(session)
+                    if any(item.get("review_packet", {}).get("caller") == caller and item["grant_id"] == grant_id
+                           for item in bundle.get("operator_recipes", [])):
+                        raise PlatformError("review_packet_required", "The collector grant requires enrolled review packet admission", 403)
                 if workflow_binding is not None:
                     selected = self._check_workflow_binding(session, workflow_binding, workflow_role)
                     if selected["grant_id"] != grant_id or selected["input_class"] != input_class:
