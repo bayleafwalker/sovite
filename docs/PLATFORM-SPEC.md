@@ -661,11 +661,60 @@ time. The existing `SoviteJobScopeAuthorizer` implementation runs at the actual
 trusted Job owner: it checks the exact worker workload/instance/fence, active
 Job, grant/qualification, class, placement and resolved peer binding under the
 owner lock. It returns a short-lived authorization observation containing the
-binding digest. A workstation-based TLS witness listener needs an authenticated,
-read-only adapter to this owner observation interface. Its production remote
-transport and per-workload owner enrollment still need qualification. Do not
-provide the workstation listener with a general-purpose control database
-credential or accept a caller's asserted currentness as evidence.
+binding digest. A workstation-based TLS witness listener can compose the
+`RemoteScopeAuthorizer` to obtain this observation without control database
+credentials. Remote transport and per-workload owner enrollment still require
+operational qualification.
+
+Set `SOVITE_OPERATOR_PEER_SCOPE_CONFIG` only on the private Sovite control API
+with actual Job authority. Omit it to leave the route unavailable. Hosted
+installations refuse the setting. The configured JSON document uses schema
+`sovite.operator-peer-job-scope-owner/v1` and contains `owner_id` and an
+`enrollments` array. Each enrollment has `client_id` (matching the signed
+witness client ID), `workload_id`, `token_sha256` (the dedicated Job-scope bearer
+SHA-256 in lowercase hex), `relay_token_sha256`, `witness_token_sha256`, and
+`scopes`. The latter contains exact static witness bindings for the permitted
+classes, grant, generation, compute placement, model identity, destination,
+endpoint, artifact digest and TLS pin. It excludes only the dynamic `job_id`
+and `fence_sha256` fields, which are checked against the actual owner Job and
+lease on every request. Provision three distinct credentials and verify the
+fingerprints against their actual credential owners. The API rejects reuse
+with the known general API, native permit, execution and collection credentials,
+any enrolled relay or signed-witness credentials, and other scope credentials.
+
+The witness listener uses the separately provisioned Job-scope credential and
+an enrolled owner CA. Load the client profile with
+`RemoteScopeAuthorizer.from_file(path)` and pass the result to `WitnessOwner`
+as its `authorizer`. The client profile is a closed JSON document containing:
+
+```json
+{
+  "schema_version": "sovite.operator-peer-job-scope-client/v1",
+  "origin": "https://control-owner.internal:8443",
+  "owner_id": "private-job-owner",
+  "client_id": "private-worker",
+  "workload_id": "worker",
+  "token_file": "/job-scope/token",
+  "ca_file": "/job-scope/ca.pem",
+  "relay_token_sha256": "<64 lowercase hex characters>"
+}
+```
+
+The resolver verifies the actual witness enrollment's client, workload and
+scope before requesting `POST /internal/operator-peer/v1/job-scope` over pinned
+TLS 1.3. Requests contain only an exact binding, fresh nonce and client/workload
+references. The owner returns the closed authorization observation, bound to
+the request digest, nonce, client/workload and enrolled owner ID. The resolver
+requires fresh timestamps and exact response identity, refuses redirects and
+ambient proxy settings, and returns unavailable on any denial or transport
+failure. Neither the worker nor the inference relay receives this credential;
+the route provides no task, result, lease renewal or effect operation. The
+private deployment needs an authenticated TLS listener whose ASGI request
+scheme correctly reflects the enrolled TLS boundary, synchronized clocks and
+an exact network route to the owner. The control API credential enrollment is
+explicit and loaded at process composition; changes use the owner's reviewed
+configuration and restart procedure. Do not mount the control database
+credential on the witness host or accept a caller's asserted currentness as evidence.
 
 The host-side `HostModelObserver` is tailored to the installed llama-swap
 Docker/GGUF lane. It requires the already-ready enrolled router alias from
