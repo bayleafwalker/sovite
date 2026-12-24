@@ -9,7 +9,6 @@ No product route imports this module. These functions check stored rows only:
 they do not authenticate a policy, price, permit or receipt, and a created call
 does not permit a provider request.
 """
-from decimal import Decimal
 import time
 
 from sqlalchemy import Text, cast, insert, select, update
@@ -17,7 +16,7 @@ from sqlalchemy import Text, cast, insert, select, update
 from .collection_transaction import _owner_transaction_is_active
 from .db import Base, Job
 from .program_ledger_core import _prepare_in_transaction, _record_known_in_transaction
-from .provider_effects import micro_units
+from .provider_effects import run_limit_exceeded
 from .work_projection import (MAX_I64, SCHEMA_VERSION, WorkProjectionError,
                               _compare_actual_work_projection, _raw_job_object, lock_work_projection_set,
                               projection_digest, validate_payload, work_projections_from_job)
@@ -112,33 +111,6 @@ def _store(session, job_id, payload):
     return _projections(_raw_job(session, job_id, lock=True), job_id)
 
 
-def _check_run_limits(run, projections, allowance_limit_micro):
-    """Apply the run's own cost, concurrency and allowance limits to all its calls.
-
-    Earlier legacy records still count. A repair shares limits with its parent
-    runs, which are not combined here, so a repair run is refused.
-    """
-    _need("repair" not in run, "repair run limits are unavailable")
-    maximum, concurrency = run.get("max_cost_usd"), run.get("concurrency")
-    _need(type(maximum) in (int, float) and type(concurrency) is int, "Work run limits are unavailable")
-    def owed(item, unit):
-        reserved, actual = (int(getattr(item, f"{state}_{unit}_micro") or 0) for state in ("reserved", "actual"))
-        return actual if item.reservation_state == "settled" else max(reserved, actual)
-    def micro(value):
-        return micro_units(Decimal(str(value)))
-    legacy = run.get("budget_reservations", [])
-    usd = sum(owed(item, "usd") for item in projections) + micro(run.get("usage_usd", 0)) + sum(
-        micro(row["reserved_usd"]) for row in legacy if row["state"] != "settled")
-    _need(Decimal(usd) <= Decimal(str(maximum)) * 1_000_000, "Work run cost limit exceeded")
-    held = sum(item.slot_state != "released" for item in projections) + len(run.get("active_slots", []))
-    _need(held <= concurrency, "Work run concurrency limit exceeded")
-    if allowance_limit_micro is not None:
-        quotas = [(row["state"], row["quota"]) for row in legacy if "quota" in row]
-        allowance = sum(owed(item, "allowance") for item in projections) + sum(
-            micro(quota["actual"] if state == "settled" else quota["reserved"]) for state, quota in quotas)
-        _need(allowance <= allowance_limit_micro, "Work run allowance limit exceeded")
-
-
 def _reserve_work_call_in_transaction(database, session, *, scope_id, job_id, attempt_id, lease_digest, call_id,
                                       run_allowance_limit_micro=None, **facts):
     """Create a reservation, slot and intent together with their projection.
@@ -180,7 +152,10 @@ def _reserve_work_call_in_transaction(database, session, *, scope_id, job_id, at
             audit_sequence=intent.audit_sequence))
         projections = _store(session, job_id, checked.to_payload())
         run = _raw_job_object(_raw_job(session, job_id, lock=True))["repository_run"]
-        _check_run_limits(run, projections, run_allowance_limit_micro)
+        # A repair shares limits with its parent runs, which are not combined here.
+        _need("repair" not in run, "repair run limits are unavailable")
+        exceeded = run_limit_exceeded(run, projections, run_allowance_limit_micro)
+        _need(exceeded is None, f"Work run {exceeded} limit exceeded")
     _check_bound(session, tables, job_id, projections)
     _compare_actual_work_projection(session, scope_id=scope_id, call_id=owned_call)
     return result, owned_call

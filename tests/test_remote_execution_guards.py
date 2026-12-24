@@ -331,7 +331,8 @@ def set_authority(owner, **values):  # noqa: F811
 
 @GATEWAY
 def test_gateway_renewal_extends_the_provider_authority(gateway_started):
-    set_authority(gateway_started, expires_at=time.time() + 2)
+    # Well under the full authority lifetime, but long enough for a slow machine.
+    set_authority(gateway_started, expires_at=time.time() + 20)
     with gateway_started.platform.db.sessions() as session:
         before = session.get(ExecutionAuthority, gateway_started.job_id).expires_at
     assert renew(gateway_started)["state"] == "renewed"

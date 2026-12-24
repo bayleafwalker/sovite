@@ -59,6 +59,22 @@ def test_quarantine_refuses_candidate_not_descended_from_seed(repository, tmp_pa
     assert not (worktree / 'src/result.txt').exists()
 
 
+def test_import_refuses_a_worktree_that_moved_after_the_seed(repository, tmp_path):
+    worktree, base = repository
+    bound = callback(tmp_path, base)
+    tip, bundle = candidate_bundle(tmp_path, worktree, base)
+    moved = commit(worktree, 'src/moved.txt', 'moved')
+    with pytest.raises(RuntimeFailure, match='native_seed_changed'):
+        asyncio.run(bound._import(bound.driver.state_root, worktree, base, base,
+                                  {'tip_sha': tip}, bundle, ['src'], lambda: True))
+    # Nothing was fetched, staged or written in the worktree.
+    assert _git('-C', str(worktree), 'rev-parse', 'HEAD').decode().strip() == moved
+    assert _git('-C', str(worktree), 'status', '--porcelain') == b''
+    assert not (worktree / 'src/result.txt').exists()
+    with pytest.raises(RepositorySessionError):
+        _git('-C', str(worktree), 'cat-file', '-e', tip)
+
+
 def test_quarantine_refuses_existing_bundle_file(repository, tmp_path):
     worktree, base = repository
     bound = callback(tmp_path, base)

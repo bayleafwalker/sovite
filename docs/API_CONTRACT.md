@@ -181,6 +181,10 @@ The shared program ledger is dormant: no command or setting activates it. While 
 | Native repository run | A queued run stays queued. A started run may finish, but each new provider request needs a call from the canonical ledger owner, which currently always refuses. |
 | Demo | Unchanged; it contacts no provider. |
 
+The gateway applies the same rule to every job, including one run by a worker that predates the gate: it refuses a new request with `inference_request_denied`, and stops an admitted request whose prompt has not been sent. A request already sent may finish and report its usage. A permit does not name a ledger call, so the gateway refuses prepared requests too; this must change before a production owner can prepare calls.
+
+A run's cost, concurrency and allowance limits cover its ledger calls and its own records together, whatever the gate mode. `usage_usd` holds only the cost settled outside the ledger.
+
 Hand-back, completion and cancellation keep working, and an effect recorded before the change can still be settled. The gate covers jobs in this database only. It does not stop a process that already holds a provider credential.
 
 ## Execution bounds

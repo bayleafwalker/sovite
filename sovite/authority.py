@@ -18,6 +18,7 @@ from .connector.canonical import ProtocolError
 from .connector.identity import ExpectedIdentity, Verification, verify_binding, verify_connection, verify_preparation
 from .connector.protocol import BODY_LIMIT, FRESHNESS_SECONDS, PERMIT_SECONDS
 from .db import BindingState, ExecutionAuthority, HelperEnrollment, HelperSession, Job, MetadataRow, RequestLedger, WorkerExecutionLease
+from .provider_effects import request_allowed
 from .service import PlatformError
 
 CAPABILITY_SECONDS = 60
@@ -446,6 +447,12 @@ class Authority:
             fail("binding_busy", 409)
         return execution, helper, bundle, binding, role, expected, key
 
+    @staticmethod
+    def _provider_gate(session, job_id):
+        """Refuse a new provider request while the program ledger governs spending."""
+        if not request_allowed(session, session.get(Job, job_id).resolved):
+            fail("inference_request_denied")
+
     def _permit(self, session, execution, request):
         now = time.time()
         until = min(now + PERMIT_SECONDS, request["deadline"], execution.expires_at, execution.deadline,
@@ -474,6 +481,7 @@ class Authority:
             if session.get(RequestLedger, request_id):
                 fail("request_replayed", 409)
             execution, helper, *_ = self._checks(session, gateway_id, request, capability, workload)
+            self._provider_gate(session, request["job_id"])
             now, until = self._permit(session, execution, request)
             permit = secrets.token_urlsafe(32)
             session.add(RequestLedger(id=request_id, job_id=request["job_id"], fence=execution.fence, binding_id=helper.binding_id,
@@ -490,6 +498,9 @@ class Authority:
                 fail("permit_expired")
             execution, helper, bundle, binding, role, expected, key = self._checks(session, gateway_id, row.request, capability, workload, existing=row)
             if preparation is not None:
+                # The prompt is sent after this step. Later renewals only let a
+                # request that was already sent finish and report its cost.
+                self._provider_gate(session, row.job_id)
                 try:
                     verified = verify_preparation(preparation, key, expected, Verification(helper.identity, "connection-only"), binding, role,
                         request_id=request_id, body_digest=row.request["body_digest"], now=int(now), mode=bundle["mode"])
