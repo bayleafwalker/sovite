@@ -735,3 +735,15 @@ evidence for that exact binding or keep admission held. Signing/importing
 records never clears recovery inhibits or resolves uncertain worker effects.
 Application rollout, issuer/key management and any real signing remain
 separately authorized operational work.
+
+
+### Candidate 0.1.27
+
+The integrated candidate includes timed route cohorts, signed scoped provider
+observations, the opt-in Vuoro budget transport, standalone independent model
+witness launchers and the bounded private Castle recipient protocol. Each
+external authority must be explicitly installed and independently qualified.
+The ordinary private control and worker startup remains independent of these
+optional authority components. Release archives carry source and chart version
+0.1.27; site commissioning requires immutable image pins and the reviewed
+installation-specific configuration.
