@@ -810,7 +810,7 @@ signed route attestor facts for an explicit enrollment and expiry. See
 ### Attested source releases
 
 Future version tags use the repository's `publish-release.yaml` workflow.
-The workflow requires the exact tagged commit on canonical main and all five
+The workflow requires the exact tagged commit on canonical main and all six
 CI jobs to pass. Two independent tracked-source builds must produce the same
 source archive and wheel, and an isolated locked installation must pass.
 The source manifest and wheel RECORD are independently verified, and the
@@ -876,3 +876,17 @@ The closed `sovite.private-review-runtime/v1` document contains `schema`, `polic
 The trusted owner-side process has owner-database and scoped resource access. Its reviewed production execution profile permits only a single no-tools enforced operator-peer call into the separately isolated private inference service. Development demo fixtures are synthetic. Broader native or tool execution requires its own Castle recipient boundary.
 
 The runtime requires the independently deployed scoped Work proof endpoint and actual owner enrollment, a current matching signed attestor snapshot, and current budget owner resource token. The C3 operator-peer model additionally requires the separately enrolled host-root witness before inference. Ordinary, collector and preview credentials cannot mint these owner facts. The coordinator's route preference rules remain the adjustable operator controls. Automatic creation of fresh correlated Work enrollments from new event/daily packets is a separate owner integration; this runtime consumes already reviewed, current enrollments and their independently issued resource credentials.
+
+### Candidate 0.1.34: independent Work issuer
+
+The optional independent review Work issuer consumes an exact pending
+occurrence intent plus an owner-reviewed, time-bounded call approval. It
+journals each narrowly scoped task creation, run registration and Work lease
+claim before the owner call, verifies the exact item revision and release
+basis, and reconciles uncertain responses through the same operation key.
+Heartbeats retain the original lease identity. See
+[private owner dispatch](private-owner-dispatch.md) for the separate issuer
+configuration and enrollment requirements. Provider and model authority remains
+with the qualified dispatcher and budget owner. The program census implementation
+is available for offline reconciliation fixtures; the production gate remains
+disabled until the real custody and reconciliation prerequisites pass.
