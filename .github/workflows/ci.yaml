@@ -190,6 +190,7 @@ jobs:
           tests/test_recovery_retry_viability.py tests/test_dispatch_fairness.py
           tests/test_dispatch_coordinator.py tests/test_owner_route_evidence.py tests/test_vuoro_commitment_budget.py
           tests/test_castle_recipient.py tests/test_interactive_sessions.py
+          tests/test_direct_c0.py
           tests/test_keep_owner.py tests/test_keep_s3.py tests/test_route_evidence_attestor.py
           tests/test_vuoro_budget_dispatch.py
           tests/test_opencode_catalog.py

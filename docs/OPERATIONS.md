@@ -817,3 +817,14 @@ The source manifest and wheel RECORD are independently verified, and the
 workflow attests the four release assets before publication. A retry of an
 incomplete draft verifies every existing asset and uploads only missing
 assets. A published release or mismatched draft requires operator review.
+
+### Candidate 0.1.30
+
+The optional private [direct C0 session owner](operations/direct-c0.md) supports
+fixed synthetic session admission, scoped leases and restart-safe occurrence
+replay, with protected input receipt issuance and an independently checked close.
+Use the enrolled installation profile and a separate protected owner store.
+Optional native Claude and OpenCode build targets consume the reviewed
+digest-pinned Nix tool supplies. Tool supply checks establish executable
+identity and readiness; provider access and separate guest credentials require
+site qualification.
