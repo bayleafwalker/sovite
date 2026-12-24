@@ -49,8 +49,8 @@ def bundle():
 
 @pytest.mark.parametrize("filename,generation", [
     ("platform.local.yaml", "2758d96f24d9d89fd23d34b247bafa871983572b4d276f426f80c299ee81b8fe"),
-    ("platform.ollama.yaml", "58fffe62a9c72afcd022ac562d691d4991c3d94dd23933bbb121d899e9074204"),
-    ("platform.kubernetes.yaml", "8a676c0d9470acb39c3f30a039ac34242735c0d8ab5617b7174f47aeeb35976d"),
+    ("platform.ollama.yaml", "d002750466666129131f03c34e053811090638c65cee68cf55c39a03631aabb7"),
+    ("platform.kubernetes.yaml", "ed323a7e2dc56eeaf2f1cb031bfc3f2d051f2a56f58b9af13b7a37ee125c8a1e"),
 ])
 def test_v1alpha1_generation_unchanged(filename, generation):
     path = ROOT / "config" / filename
@@ -66,6 +66,21 @@ def test_v1alpha1_generation_unchanged(filename, generation):
 def test_exported_schemas_match_compiler(filename, schema):
     assert json.loads((ROOT / "config" / filename).read_text()) == schema
     Draft202012Validator.check_schema(schema)
+
+
+def test_native_qwen_binding_requires_exact_catalog_metadata():
+    bundle = load_bundle(ROOT / "config/platform.ollama.yaml")[0]
+    model = next(item for item in bundle["models"] if item["id"] == "native-reasoner")
+    metadata = model.pop("native_codex_catalog")
+    with pytest.raises(PolicyError, match="requires exact native_codex_catalog"):
+        validate_bundle(bundle)
+    model["native_codex_catalog"] = {**metadata, "slug": "qwen3:8b"}
+    with pytest.raises(PolicyError, match="matching the installed model slug"):
+        validate_bundle(bundle)
+    model["native_codex_catalog"] = metadata
+    model["parameters"]["reasoning_effort"] = "high"
+    with pytest.raises(PolicyError, match="must be listed in native_codex_catalog"):
+        validate_bundle(bundle)
 
 
 def test_gateway_bundle_validates_without_legacy_defaults(bundle, tmp_path):

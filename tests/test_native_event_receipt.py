@@ -97,8 +97,47 @@ def recipe(monkeypatch):
         "agent": {"id": "a"}, "generation": "private-generation", "mode": "development"}
 
 
+def catalog(slug="m"):
+    return {"slug": slug, "display_name": "Synthetic model", "instructions_template": "Synthetic fixture.",
+        "shell_type": "unified_exec", "visibility": "hide", "supported_in_api": True,
+        "supported_reasoning_levels": [{"effort": "none", "description": "No reasoning."}],
+        "support_verbosity": False, "default_verbosity": None, "apply_patch_tool_type": None,
+        "truncation_policy": {"mode": "bytes", "limit": 10000},
+        "supports_reasoning_summary_parameter": True, "input_modalities": ["text"]}
+
+
+def test_qwen_local_catalog_is_exact_and_does_not_invent_capacity(tmp_path):
+    from sovite.adapters import native_codex_catalog
+    model = {"model": "qwen3:4b", "native_codex_catalog": catalog("qwen3:4b")}
+    path = native_codex_catalog(model, tmp_path)
+    value = json.loads(path.read_text())
+    assert value["models"][0]["slug"] == "qwen3:4b"
+    assert "context_window" not in value["models"][0]
+    assert "max_context_window" not in value["models"][0]
+    assert value["models"][0]["supported_reasoning_levels"] == catalog("qwen3:4b")["supported_reasoning_levels"]
+
+
+def test_qwen_metadata_mismatch_refuses_before_native_launch(monkeypatch, recipe):
+    recipe["model"]["model"] = "qwen3:4b"
+    recipe["model"]["native_codex_catalog"] = catalog("qwen3:8b")
+    calls = []
+    runner = AdapterRunner()
+    async def identity(*args, **kwargs):
+        return {}
+    async def process(command, **kwargs):
+        calls.append(command)
+        return CLI_VERSION.encode() + b"\n"
+    monkeypatch.setattr(runner, "verify_model_identity", identity)
+    monkeypatch.setattr(runner, "native_process", process)
+    with pytest.raises(RuntimeFailure, match="native_runtime_unavailable"):
+        asyncio.run(runner.native_codex(recipe, "synthetic", "job"))
+    assert calls == []
+
+
 @pytest.mark.parametrize("failure", [None, "version", "protocol", "cancel", "capture", "missing_result"])
 def test_adapter_retains_only_aggregate_and_unchanged_result(monkeypatch, caplog, recipe, failure):
+    recipe["model"]["native_codex_catalog"] = catalog()
+    recipe["model"]["parameters"] = {"reasoning_effort": "none"}
     calls = []
     runner = AdapterRunner()
     async def identity(*args, **kwargs):
@@ -110,6 +149,9 @@ def test_adapter_retains_only_aggregate_and_unchanged_result(monkeypatch, caplog
             assert "SYNTHETIC_PROVIDER_KEY" not in env and not prompt
             return b"codex-cli 0.0.0\n" if failure == "version" else CLI_VERSION.encode() + b"\n"
         assert command[:3] == ["codex", "exec", "--json"]
+        assert "model_catalog_json" in command
+        assert "model_supports_reasoning_summaries" not in command
+        assert "model_reasoning_effort=\"none\"" in command
         assert env["SYNTHETIC_PROVIDER_KEY"] == "private-key-fixture"
         assert prompt.endswith("private-task-fixture")
         if failure == "cancel":
@@ -139,3 +181,18 @@ def test_adapter_retains_only_aggregate_and_unchanged_result(monkeypatch, caplog
         assert receipt["turn_completed"] is True and receipt["command_completed"] == 0
         assert len(receipt["configuration_digest"]) == 64
         assert all(value not in caplog.text for value in ("private-", ANSWER))
+
+
+def test_missing_or_mismatched_metadata_refuses_before_native_launch(monkeypatch, recipe):
+    calls = []
+    runner = AdapterRunner()
+    async def identity(*args, **kwargs):
+        return {}
+    async def process(command, **kwargs):
+        calls.append(command)
+        return CLI_VERSION.encode() + b"\n"
+    monkeypatch.setattr(runner, "verify_model_identity", identity)
+    monkeypatch.setattr(runner, "native_process", process)
+    with pytest.raises(RuntimeFailure, match="native_runtime_unavailable"):
+        asyncio.run(runner.native_codex(recipe, "synthetic", "job"))
+    assert calls == []

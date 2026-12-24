@@ -123,6 +123,32 @@ DEFINITIONS = {
         "api_key_env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,95}$"},
         "tls_trust": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
         "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 64},
+        # Codex CLI 0.163.0 replaces its built-in model catalog when this is
+        # installed. Keep this explicit on the trusted model binding: a model
+        # name alone is not evidence for Codex capabilities or token limits.
+        "native_codex_catalog": obj(["slug", "display_name", "instructions_template", "shell_type",
+            "visibility", "supported_in_api", "supported_reasoning_levels", "support_verbosity",
+            "default_verbosity", "apply_patch_tool_type", "truncation_policy",
+            "supports_reasoning_summary_parameter", "input_modalities"], {
+            "slug": {"type": "string", "minLength": 1, "maxLength": 512},
+            "display_name": {"type": "string", "minLength": 1, "maxLength": 512},
+            "instructions_template": {"type": "string", "maxLength": 16384},
+            "shell_type": {"enum": ["unified_exec", "disabled"]},
+            "visibility": {"enum": ["list", "hide", "none"]},
+            "supported_in_api": {"type": "boolean"},
+            "supported_reasoning_levels": {"type": "array", "items": obj(["effort", "description"], {
+                "effort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+                "description": {"type": "string", "maxLength": 1024}}), "uniqueItems": True},
+            "default_reasoning_level": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+            "support_verbosity": {"type": "boolean"},
+            "default_verbosity": {"anyOf": [{"enum": ["low", "medium", "high"]}, {"type": "null"}]},
+            "apply_patch_tool_type": {"anyOf": [{"const": "freeform"}, {"type": "null"}]},
+            "truncation_policy": obj(["mode", "limit"], {"mode": {"enum": ["bytes", "tokens"]}, "limit": {"type": "integer", "minimum": 1}}),
+            "supports_reasoning_summary_parameter": {"type": "boolean"},
+            "input_modalities": {"type": "array", "minItems": 1, "items": {"enum": ["text", "image", "audio"]}, "uniqueItems": True},
+            "context_window": {"type": "integer", "minimum": 1},
+            "max_context_window": {"type": "integer", "minimum": 1},
+        }),
         "parameters": obj([], {
             "temperature": {"type": "number", "minimum": 0, "maximum": 2},
             "think": {"type": "boolean"},
@@ -537,6 +563,13 @@ def validate_bundle(bundle: dict) -> dict:
             _fail(f"{agent['id']}: native Codex Go requires Responses through the repository runtime")
         if v2 and native == "native-codex" and model["adapter"] != "codex-subscription" and (model["adapter"] not in {"openai-compatible",'opencode-go'} or model.get("wire_api") != "responses"):
             _fail(f"{agent['id']}: native Codex requires a supported wire_api responses service")
+        if native == "native-codex" and model["adapter"] == "openai-compatible":
+            catalog = model.get("native_codex_catalog")
+            if not isinstance(catalog, dict) or catalog.get("slug") != model["model"]:
+                _fail(f"{agent['id']}: native Codex Responses requires exact native_codex_catalog metadata matching the installed model slug")
+            effort = model.get("parameters", {}).get("reasoning_effort")
+            if effort is not None and effort not in {item["effort"] for item in catalog["supported_reasoning_levels"]}:
+                _fail(f"{agent['id']}: reasoning_effort must be listed in native_codex_catalog.supported_reasoning_levels")
     for grant in bundle["grants"]:
         if v2 and any("connection" in model for model in bundle["models"]):
             if grant.get("on_outage", "queue") == "queue" and "availability_wait_seconds" not in grant:

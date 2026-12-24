@@ -38,6 +38,22 @@ models:
     identity_endpoint: http://ollama:11434
     model: qwen3:4b
     destination: private-runtime
+    native_codex_catalog:
+      slug: qwen3:4b
+      display_name: Qwen3 4B
+      instructions_template: Follow the task using available tools when needed.
+      shell_type: unified_exec
+      visibility: hide
+      supported_in_api: true
+      default_reasoning_level: none
+      supported_reasoning_levels:
+        - {effort: none, description: No additional reasoning budget.}
+      support_verbosity: false
+      default_verbosity: null
+      apply_patch_tool_type: null
+      truncation_policy: {mode: bytes, limit: 10000}
+      supports_reasoning_summary_parameter: false
+      input_modalities: [text]
     parameters: {reasoning_effort: none}
 harnesses:
   - id: private-analysis
