@@ -2,7 +2,9 @@
 import asyncio
 import json
 import os
+import re
 import signal
+import ssl
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,7 +16,7 @@ import httpx
 import yaml
 
 from sovite import harness_api, policy
-from sovite.adapters import AdapterRunner, RuntimeFailure
+from sovite.adapters import AdapterRunner, RuntimeFailure, harness_verify
 from sovite.native_permit import (CHECK_PATH, PERMIT_TOKEN, PROOF_HEADER, RUN_PATH,
                                   attempt_proof, body_digest)
 from sovite.native_permit_client import Attempt, PermitClient, PermitDenied
@@ -46,6 +48,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
             "SOVITE_HARNESS_TOKEN": BEARER, "SOVITE_BUNDLE_PATH": str(self.path),
             "SOVITE_HARNESS_STATE_PATH": str(self.root / "ledger"),
             "SOVITE_NATIVE_PERMIT_ORIGIN": ORIGIN, PERMIT_TOKEN: TOKEN,
+            "SOVITE_NATIVE_PERMIT_CA": ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt",
         }, clear=True))
         self.calls, self.runs = [], []
         self.allowed = True
@@ -88,10 +91,74 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.root / "ledger/tasks.sqlite3") as db:
             return db.execute("SELECT id,state,result FROM tasks ORDER BY id").fetchall()
 
+    async def test_recipient_trust_is_one_pinned_ca_and_client_ignores_proxy_env(self):
+        source = Path(ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt").read_text()
+        ca = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", source, re.S).group(0)
+        trust = self.root / "trust"
+        trust.mkdir()
+        (trust / "recipient-harness.pem").write_text(ca + "\n")
+        with patch.dict(os.environ, {"SOVITE_HARNESS_TRUST_DIR": str(trust)}):
+            context = harness_verify({"tls_trust": "recipient-harness"})
+        self.assertEqual(len(context.get_ca_certs()), 1)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        client = AdapterRunner().client(verify=context)
+        try:
+            self.assertFalse(client.trust_env)
+        finally:
+            await client.aclose()
+
+    async def test_pinned_cancel_uses_same_context_and_rejects_mismatched_origin(self):
+        from copy import deepcopy
+        recipe = deepcopy(self.recipe)
+        harness = recipe["harness"]
+        harness.update(endpoint="https://native-harness:8443/run-fenced",
+                       cancel_endpoint="https://native-harness:8443/cancel", tls_trust="recipient-harness")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        observed, contexts = [], []
+
+        async def handler(request):
+            observed.append((str(request.url), request.headers.get("Authorization")))
+            if request.url.path == RUN_PATH:
+                raise asyncio.CancelledError()
+            return httpx.Response(200, json={})
+
+        class Runner(AdapterRunner):
+            def client(self, *, timeout=60, verify=True):
+                contexts.append(verify)
+                return super().client(timeout=timeout, verify=verify)
+
+        runner = Runner(httpx.MockTransport(handler))
+        with patch("sovite.adapters.harness_verify", return_value=context):
+            with self.assertRaisesRegex(RuntimeFailure, "external_execution_uncertain"):
+                await runner.agent_http(recipe, "task", "id", fence=FENCE)
+            self.assertEqual(contexts, [context, context])
+            self.assertEqual(observed, [(harness["endpoint"], "Bearer " + BEARER),
+                                        (harness["cancel_endpoint"], "Bearer " + BEARER)])
+            for endpoint in ("http://native-harness:8443/cancel", "https://native-harness:443/cancel",
+                             "https://other.invalid:8443/cancel", "https://native-harness:8443/other"):
+                harness["cancel_endpoint"] = endpoint
+                with self.assertRaisesRegex(RuntimeFailure, "upstream_protocol_error"):
+                    await runner.agent_http(recipe, "task", "invalid", fence=FENCE)
+            self.assertEqual(len(observed), 2)
+
+    def test_bundle_rejects_cross_origin_pinned_cancel(self):
+        bundle = yaml.safe_load(self.path.read_text())
+        harness = next(h for h in bundle["harnesses"] if h["id"] == "native-codex")
+        harness.update(endpoint="https://native-harness:8443/run-fenced", tls_trust="recipient-harness",
+                       cancel_endpoint="https://native-harness:8443/cancel")
+        policy.validate_bundle(bundle)
+        for endpoint in ("http://native-harness:8443/cancel", "https://native-harness:444/cancel",
+                         "https://localhost:8443/cancel", "https://native-harness:8443/alternate"):
+            harness["cancel_endpoint"] = endpoint
+            with self.assertRaisesRegex(policy.PolicyError, "same enrolled cancellation origin"):
+                policy.validate_bundle(bundle)
+
     def test_explicit_config_fails_before_ledger(self):
         for field, value in [(PERMIT_TOKEN, ""), (PERMIT_TOKEN, BEARER),
                              ("SOVITE_NATIVE_PERMIT_ORIGIN", "http://owner.invalid"),
-                             ("SOVITE_NATIVE_PERMIT_ORIGIN", "https://owner.invalid/other")]:
+                             ("SOVITE_NATIVE_PERMIT_ORIGIN", "https://owner.invalid/other"),
+                             ("SOVITE_NATIVE_PERMIT_CA", "")]:
             with patch.dict(os.environ, {field: value}), self.assertRaises(ValueError):
                 harness_api.create_app()
         self.assertFalse((self.root / "ledger").exists())
@@ -102,6 +169,20 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         bundle["models"][1]["api_key_env"] = PERMIT_TOKEN
         with self.assertRaises(policy.PolicyError):
             policy.validate_bundle(bundle)
+
+    def test_chart_qualification_recipient_refuses_protected_input_and_workspace(self):
+        bundle = yaml.safe_load(self.path.read_text())
+        grant = next(row for row in bundle["grants"] if row["agent"] == "code-review")
+        with patch.dict(os.environ, {"SOVITE_NATIVE_QUALIFICATION_ONLY": "1"}):
+            with self.assertRaisesRegex(ValueError, "development-mode C0"):
+                harness_api.create_app()
+            self.assertFalse((self.root / "ledger").exists())
+            grant.update(input_class="C0", output_class="C0")
+            self.path.write_text(yaml.safe_dump(bundle))
+            with patch.dict(os.environ, {"SOVITE_NATIVE_WORKSPACE": "/workspace/input"}):
+                with self.assertRaisesRegex(ValueError, "without a workspace"):
+                    harness_api.create_app()
+            self.assertIsNotNone(harness_api.create_app())
 
     async def test_no_downgrade_and_no_ledger_poisoning(self):
         async with self.client() as client:

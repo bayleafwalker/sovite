@@ -45,3 +45,7 @@ body.dialog-open{overflow:hidden}.connection-brand{color:var(--ink);padding:0 0 
 .route-saved-status .row-subtitle{max-width:none}.route-generation+.boundary-note{margin-top:8px}
 
 .route-recipe-checkbox{display:flex;align-items:center;gap:8px;font-size:12px;padding:8px 0}.route-recipe-checkbox input{margin:0;accent-color:var(--accent)}
+
+/* Private session lifecycle actions use the existing control and state styles. */
+.session-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.session-operation-note span{min-width:0;overflow-wrap:anywhere}

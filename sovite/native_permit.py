@@ -35,6 +35,24 @@ def fenced_harness(harness: dict) -> bool:
         return False
 
 
+def pinned_harness_urls(harness: dict) -> bool:
+    """Check HTTPS and exact cancellation origin before any bearer is sent."""
+    def origin(value):
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment or parsed.port == 0):
+            raise ValueError("Invalid pinned harness URL")
+        return parsed.scheme, parsed.hostname, parsed.port or 443
+
+    try:
+        run_origin = origin(harness["endpoint"])
+        cancel = harness.get("cancel_endpoint")
+        return cancel is None or (origin(cancel) == run_origin
+            and (not fenced_harness(harness) or urlsplit(cancel).path == "/cancel"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def body_digest(body: dict) -> str:
     # Same canonicalization as db.canonical, usable by a DB-free worker.
     data = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()

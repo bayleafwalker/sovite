@@ -55,7 +55,7 @@ def _check_owner(service, settings, check):
                 or not fenced_harness(recipe["harness"])
                 or native_harness_kind(recipe["harness"]) is None):
             return 0
-        service.leases._agent_http_recipe(job)
+        service.leases._agent_http_recipe(job, local_permit=not job.lease_owner.startswith("execution:"))
         expires = min(lease.lease_until, lease.execution_deadline)
     # Lock waits and authorization work must consume the available lifetime.
     return min(MAX_PERMIT_MS, int((expires - time.time()) * 1000))

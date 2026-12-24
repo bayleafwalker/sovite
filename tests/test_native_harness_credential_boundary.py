@@ -42,6 +42,17 @@ def test_own_token_provider_and_hosting_settings_reach_normal_configuration(monk
         harness_api.create_app()
 
 
+def test_native_task_environment_does_not_inherit_owner_permit_token(monkeypatch, tmp_path):
+    from sovite.adapters import AdapterRunner
+
+    canary = 'synthetic-owner-permit-token-never-for-child'
+    monkeypatch.setenv('SOVITE_NATIVE_PERMIT_TOKEN', canary)
+    env = AdapterRunner.native_environment(tmp_path / 'work', tmp_path / 'home')
+    assert canary not in env.values()
+    assert 'SOVITE_NATIVE_PERMIT_TOKEN' not in env
+    assert 'SOVITE_NATIVE_PERMIT_CA' not in env
+
+
 @pytest.mark.parametrize("variant", ["disabled", "missing", "ambiguous"])
 def test_native_binding_requires_unique_enabled_grant_before_state(monkeypatch, tmp_path, variant):
     """The synthetic configured binding is denied before any durable effect."""

@@ -23,6 +23,7 @@ from .repository_runs import RepositoryRunError
 from .service import PUBLIC_STATUS, Platform, PlatformError, job_dict
 from .settings import Settings
 from .worker import Worker
+from .interactive_sessions import InteractiveSessionOwner
 
 
 class StrictBody(BaseModel):
@@ -41,6 +42,32 @@ class NewJob(StrictBody):
     expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
     previous_attempt: str | None = Field(default=None, min_length=1, max_length=256)
     selection_reason: str | None = Field(default=None, min_length=1, max_length=500)
+
+
+class InteractiveSessionOpen(StrictBody):
+    job_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+    target_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
+    enrollment_revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    expected_attempt: int = Field(strict=True, ge=1, le=2_147_483_647)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+
+
+class InteractiveReceipt(StrictBody):
+    id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+    sha256: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class InteractiveTransition(StrictBody):
+    operation: Literal["attach", "turn", "suspend", "resume", "close"]
+    expected_revision: int = Field(strict=True, ge=0, le=768)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+    input_receipt: InteractiveReceipt | None = None
+
+
+class InteractiveReconciliation(StrictBody):
+    expected_revision: int = Field(strict=True, ge=0, le=768)
+    operation_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class OperatorRecipeBinding(StrictBody):
@@ -156,7 +183,7 @@ def token_identity(token: str, settings: Settings) -> tuple[str, str] | None:
 
 def create_app(settings: Settings | None = None, platform: Platform | None = None,
                repository_run_owner=None, candidate_publication_service=None,
-               *, repository_currentness_authorizer=None) -> FastAPI:
+               *, repository_currentness_authorizer=None, interactive_session_owner=None) -> FastAPI:
     settings = settings or Settings.from_env()
     if platform is None:
         platform = Platform(settings, repository_currentness_authorizer=repository_currentness_authorizer)
@@ -198,7 +225,9 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 worker_task.cancel()
                 await asyncio.gather(worker_task, return_exceptions=True)
 
-    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.25", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title=f"{settings.display_name} Platform", version="0.1.26", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    interactive_session_owner = interactive_session_owner or InteractiveSessionOwner()
+    app.state.interactive_session_owner = interactive_session_owner
     app.state.platform = platform
     app.state.repository_run_owner = repository_run_owner
     app.state.repository_runtime = runtime
@@ -649,6 +678,30 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             qualified = is_qualified(session, settings, generation, bundle.get("default_profile", "local"))
         return {"name": bundle.get("metadata", {}).get("display_name", settings.display_name), "mode": bundle.get("mode"), "generation": generation, "counts": counts, "workers": workers, "qualified": qualified, "qualification_required": settings.require_qualification, "audit": platform.db.verify_audit(), "storage": {"backend": settings.artifact_backend}, "security": {"public_origin": settings.public_origin, "secure_cookies": settings.secure_cookies}, "capabilities": {"receipt_only_mcp": False, "class_aware_results": True, "scoped_result_reader": True, "private_artifacts": True, "signed_qualification": True, "native_harness": "Configured separately; catalog presence is not readiness", "automatic_model_fallback": False, "config_updates": "Git/CLI; bounded setup proposals enabled" if settings.setup_api_enabled else "Git/CLI only", "live_cluster_verification": False}}
 
+    @app.get("/api/interactive-sessions/capability")
+    def interactive_session_capability(auth=Depends(operator)):
+        return interactive_session_owner.capability(platform)
+
+    @app.get("/api/interactive-sessions")
+    def interactive_session_list(limit: int = Query(100, ge=1, le=100), auth=Depends(operator)):
+        return interactive_session_owner.list(platform, principal_id=auth[0], limit=limit)
+
+    @app.post("/api/interactive-sessions")
+    def interactive_session_open(body: InteractiveSessionOpen, auth=Depends(operator)):
+        return interactive_session_owner.open(platform, principal_id=auth[0], **body.model_dump())
+
+    @app.get("/api/interactive-sessions/{session_id}")
+    def interactive_session_status(session_id: str, auth=Depends(operator)):
+        return interactive_session_owner.read(platform, principal_id=auth[0], session_id=session_id)
+
+    @app.post("/api/interactive-sessions/{session_id}/transition")
+    def interactive_session_transition(session_id: str, body: InteractiveTransition, auth=Depends(operator)):
+        return interactive_session_owner.transition(platform, principal_id=auth[0], session_id=session_id, **body.model_dump())
+
+    @app.post("/api/interactive-sessions/{session_id}/reconcile")
+    def interactive_session_reconcile(session_id: str, body: InteractiveReconciliation, auth=Depends(operator)):
+        return interactive_session_owner.reconcile(platform, principal_id=auth[0], session_id=session_id, **body.model_dump())
+
     @app.get("/api/catalog")
     async def catalog(auth=Depends(operator)):
         bundle, generation = platform.active()
@@ -875,7 +928,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             if "protocolVersion" in params and not isinstance(requested, str):
                 return rpc_error(-32602, "Invalid parameters")
             version = requested if requested in {"2025-03-26", "2025-06-18", "2025-11-25"} else "2025-11-25"
-            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.25"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
+            return reply({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": settings.display_name + " task gateway", "version": "0.1.26"}, "instructions": "This service accepts private and public work under installed class and boundary policy. Class-aware grants return content to cleared callers; otherwise results require an explicitly scoped reader. Reference grants preserve receipt-only delivery."})
         if method == "ping":
             return reply({})
         if method == "tools/list":

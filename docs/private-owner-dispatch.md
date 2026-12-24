@@ -1,0 +1,87 @@
+# Private owner dispatch composition
+
+`DispatchCoordinator` supplies a private source seam for preference-routed work.
+No application startup path or HTTP endpoint constructs it. Existing Jobs
+remain pinned to their admitted grant, generation, model, and harness. Saved
+route preference revisions supply ordering, structured release selection and
+bounded priority overrides. Preview observations are excluded from admission.
+
+Composition requires four owner interfaces.
+
+1. `OwnerProofResolver.resolve_occurrence` verifies the authenticated logical
+   occurrence, exact task digest, input class, principal, work item, workspace,
+   repository, run, invocation, attempt, active owner lease and fence. The
+   digest is `sovite.db.digest(task)`, over canonical JSON. A successful answer is
+   the same typed `OwnerOccurrenceProof`. The later `resolve` operation verifies
+   an `OwnerRunProof` bound to the exact admitted Job, task digest and current
+   Sovite execution fence as well as that external owner identity. Static proof
+   fields supplied by a caller do not establish this authority.
+2. `EvidenceResolver.resolve_occurrence` resolves the current installed grant
+   and its exact model/harness, provider entitlement, family/class, qualified
+   structured release, billing basis, expiry and conservative hold amount. The
+   coordinator applies ordinary current owner grant/class/generation/qualification
+   authorization, binding inhibition and provider effect policy before selecting
+   it. `resolve` and `recheck` supply the same exact evidence for the admitted Job
+   at execution. Evidence carries no credentials.
+3. `CommitmentBudget` adapts to the shared Vuoro budget owner. `reserve` and
+   `reconcile_reserve` accept the authenticated occurrence proof before admission
+   or the exact run proof for a legacy pinned Job. `mark_dispatched` and
+   `reconcile_dispatched` require the later run proof and the same confirmed
+   reservation. Each operation must verify the live owner scope and apply its
+   supplied immutable key idempotently. `DispatchRefused` is reserved for a
+   positively established pre-effect refusal. A timeout or missing status is
+   ambiguous and cannot advance the route. No additional budget owner is created.
+4. A scoped worker adapter executes the exact owner Job only when the coordinator
+   invokes its `dispatch`. It calls the supplied authorization callback before
+   provider entry and at subsequent provider boundaries, and commits the terminal
+   state through the existing owner lease and artifact operations. The coordinator
+   returns bounded status and Job identity; result content is stored by the owner.
+
+## Admission and execution
+
+Call `coordinator.admit(proof, task)` with a resolver-authenticated occurrence.
+The journal captures the immutable preference revision and ordered, qualified
+candidate identities. The scope of the logical occurrence includes the
+principal, workspace, repository, work item and occurrence ID. A changed
+payload, run, attempt or lease is rejected for the same occurrence. A positively
+refused reservation can advance to the next captured grant, including when the
+original reserve-status operation explicitly confirms that refusal. Raw lease
+and fence identities are represented in the journal by their binding digests. The chosen candidate
+must be freshly and exactly resolved again before the normal `Platform.submit`
+transaction. The reserved occurrence, exact Job input and stable submit identity
+are bound atomically in that existing transaction. Replays recover the same Job.
+
+Only an explicitly composed private owner lease service may claim a routed Job.
+The existing `LeaseService` supports an internal `dispatch_occurrence_key` scope.
+Ordinary local and remote selection excludes these Jobs. The private owner
+adapter acquires its exact Job through that scoped service, obtains authenticated
+run proof including the actual lease fence and invokes `coordinator.dispatch`.
+For a model-gateway route, the execution capability is issued to the injected
+worker only after the confirmed budget mark and durable worker-entry claim.
+Native recipient and remote worker endpoints still require separate qualified
+owner composition before they can execute routed work.
+
+Both admission and dispatch journals are in `platform_metadata`, serialized
+by the existing database authority lock. Reserve and mark each have a durable
+pending state before their owner operation. An uncertain or interrupted response
+is recovered only by querying the original operation key and rechecking the
+same current owner scope, evidence and fence. If status cannot be positively
+confirmed, the occurrence or attempt remains held. No fresh policy selection,
+new reservation, second mark, or worker entry can arise from that uncertainty.
+The worker-entry claim itself is durable before execution. If its result is
+uncertain, automatic provider re-entry is refused. A completed dispatch returns
+no raw result; the ordinary owner artifact remains the content authority.
+
+Legacy already-admitted Jobs can still use the private dispatch seam. This
+requires an owner resolver that confirms that exact attempt before provider
+entry. They are never rebound to a different grant, including after a refusal.
+
+## Remaining production composition
+
+The unit and integration fixtures use distinct concrete installed grants,
+SQLite and PostgreSQL, a scoped synthetic owner resolver and a synthetic shared
+budget. The live Vuoro reserve/status/mark service and scoped provider credential
+resolver are absent. Deployment must supply and qualify those actual owner
+interfaces, including native recipient authorization and fault recovery. Keep
+application startup and the ordinary execution API independent of this private
+seam until those dependencies are available.

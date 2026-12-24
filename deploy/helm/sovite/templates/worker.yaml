@@ -39,6 +39,12 @@ spec:
               value: {{ .Values.worker.computeId | quote }}
             - name: SOVITE_JOB_TIMEOUT_SECONDS
               value: {{ int .Values.worker.jobTimeoutSeconds | quote }}
+            {{- if .Values.nativePermit.enabled }}
+            - {name: SOVITE_HARNESS_TRUST_DIR, value: /harness-trust}
+            - name: SOVITE_HARNESS_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.nativePermit.harnessTokenSecret }}, key: token}
+            {{- end }}
             {{- with include "sovite.modelCredentialEnv" . }}{{ . | nindent 12 }}{{- end }}
             {{- with include "sovite.modelTrustEnv" . }}{{ . | nindent 12 }}{{- end }}
           resources: {{ toYaml .Values.worker.resources | nindent 12 }}
@@ -52,6 +58,9 @@ spec:
             - {name: workspaces, mountPath: /workspaces}
             {{- if .Values.modelTrust }}
             - {name: model-trust, mountPath: /model-trust, readOnly: true}
+            {{- end }}
+            {{- if .Values.nativePermit.enabled }}
+            - {name: harness-trust, mountPath: /harness-trust, readOnly: true}
             {{- end }}
       volumes:
         - name: bundle
@@ -67,6 +76,10 @@ spec:
         {{- if .Values.modelTrust }}
         - name: model-trust
           configMap: {name: {{ $name }}-model-trust}
+        {{- end }}
+        {{- if .Values.nativePermit.enabled }}
+        - name: harness-trust
+          secret: {secretName: {{ .Values.nativePermit.ownerTrustSecret }}, items: [{key: ca.crt, path: recipient-harness.pem}], defaultMode: 0444}
         {{- end }}
 {{- if .Values.kubernetesTools.enabled }}
 ---

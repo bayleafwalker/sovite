@@ -6,7 +6,7 @@ mode: development
 deploymentBinding: ""
 image:
   repository: sovite-platform
-  tag: "0.1.25"
+  tag: "0.1.26"
   digest: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
@@ -63,7 +63,7 @@ nativeHarness:
   agentId: code-review
   image:
     repository: sovite-platform-codex
-    tag: "0.1.25"
+    tag: "0.1.26"
     digest: ""
   storage: 10Gi
   storageClass: ""
@@ -81,6 +81,16 @@ nativeHarness:
   sandbox:
     userNamespace: false
     seccompLocalhostProfile: ""
+nativePermit:
+  # Opt-in native recipient profile. All named Secrets are provisioned by the operator.
+  enabled: false
+  harnessTokenSecret: sovite-native-harness-token
+  permitTokenSecret: sovite-native-permit-token
+  harnessTlsSecret: sovite-native-harness-tls
+  harnessTrustSecret: sovite-native-owner-ca
+  ownerTlsSecret: sovite-native-owner-verifier-tls
+  ownerTrustSecret: sovite-native-harness-ca
+  verifierImage: nginxinc/nginx-unprivileged:1.27-alpine
 postgres:
   enabled: true
   image: postgres:17.11-alpine

@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from sovite.native_permit import fenced_harness
+
 
 def merge(left, right):
     for key, value in right.items():
@@ -76,6 +78,12 @@ def validate_bindings(bundle, values, namespace, *, release="sovite", live_api_a
     domain = values["networkPolicy"]["clusterDomain"]
     ollama_hosts = service_hosts(name + "-ollama", namespace, domain)
     native_hosts = service_hosts(name + "-native-harness", namespace, domain)
+    native_permit = values.get("nativePermit", {}).get("enabled", False)
+    enrolled_recipient = f"https://{name}-native-harness.{namespace}.svc.{domain}:8443"
+    if native_permit and values["remoteWorker"]["enabled"]:
+        raise ValueError("nativePermit does not support a remoteWorker recipe without recipient TLS trust")
+    if native_permit and bundle["mode"] != "development":
+        raise ValueError("nativePermit currently requires development-mode C0 qualification")
     native_agents = set()
     checked_models, checked_tools = set(), set()
     for agent_id in active_agents:
@@ -101,15 +109,39 @@ def validate_bindings(bundle, values, namespace, *, release="sovite", live_api_a
         if harness["kind"] == "native-codex":
             raise ValueError("Kubernetes native execution requires the isolated agent-http service")
         if harness["kind"] == "agent-http":
+            if native_permit and harness.get("api_key_env") == "SOVITE_HARNESS_TOKEN":
+                if urlsplit(harness["endpoint"]).scheme != "https":
+                    raise ValueError("Native permit recipient requires HTTPS with the recipient-harness pinned CA")
+                if harness["endpoint"] != enrolled_recipient + "/run-fenced":
+                    raise ValueError("Dedicated harness token requires the exact enrolled cluster DNS recipient")
+                if harness.get("cancel_endpoint") not in (None, enrolled_recipient + "/cancel"):
+                    raise ValueError("Native permit cancellation requires the same enrolled HTTPS origin and /cancel")
+            if harness.get("tls_trust") and (not native_permit or
+                    harness["endpoint"] != enrolled_recipient + "/run-fenced"):
+                raise ValueError("The chart provisions pinned harness trust only for the exact enrolled cluster DNS recipient")
             for field in ("endpoint", "cancel_endpoint"):
                 if field not in harness:
                     continue
                 host, port = endpoint(harness[field])
                 if host in native_hosts:
-                    if not values["nativeHarness"]["enabled"] or port != 8090:
+                    expected_port = 8443 if native_permit else 8090
+                    if not values["nativeHarness"]["enabled"] or port != expected_port:
                         raise ValueError("An enabled grant references a native service that is not provisioned")
-                    if urlsplit(harness[field]).path != ("/run" if field == "endpoint" else "/cancel"):
+                    expected_path = "/run-fenced" if native_permit else "/run"
+                    if urlsplit(harness[field]).path != (expected_path if field == "endpoint" else "/cancel"):
                         raise ValueError("Native harness URL path does not match the installed handler")
+                    if native_permit and (urlsplit(harness[field]).scheme != "https" or
+                                          harness.get("tls_trust") != "recipient-harness"):
+                        raise ValueError("Native permit recipient requires HTTPS with the recipient-harness pinned CA")
+                    if native_permit and host != f"{name}-native-harness.{namespace}.svc.{domain}":
+                        raise ValueError("Native permit recipient requires its exact enrolled cluster DNS origin")
+                    if native_permit and field == "endpoint" and not fenced_harness(harness):
+                        raise ValueError("Native permit recipient must use the fixed fenced harness route and credential")
+                    if native_permit and any(
+                        grant["input_class"] != "C0" or grant["output_class"] != "C0"
+                        for grant in active if grant["agent"] == agent_id
+                    ):
+                        raise ValueError("nativePermit qualification requires C0 input and output")
                     native_agents.add(agent_id)
                     if bundle["mode"] == "enforced" and harness.get("digest") != values["nativeHarness"]["image"].get("digest"):
                         raise ValueError("Native harness digest and deployed native image disagree")
@@ -119,6 +151,8 @@ def validate_bindings(bundle, values, namespace, *, release="sovite", live_api_a
             raise ValueError("Bounded harness digest and deployed worker image disagree")
         for tool_id in agent["tools"]:
             tool = tools[tool_id]
+            if native_permit and tool.get("api_key_env") == "SOVITE_HARNESS_TOKEN":
+                raise ValueError("Dedicated harness token is unavailable to tools")
             host, port = endpoint(tool.get("endpoint", "https://kubernetes.default.svc"))
             if tool["kind"] == "kubernetes-read":
                 if not values["kubernetesTools"]["enabled"] or tool.get("namespace", "default") != values["kubernetesTools"]["namespace"]:
@@ -128,6 +162,8 @@ def validate_bindings(bundle, values, namespace, *, release="sovite", live_api_a
             elif not peer_allows(values["networkPolicy"].get("toolPeers", []), host, port):
                 raise ValueError("A tool endpoint lacks a matching explicit tool network peer")
             checked_tools.add(tool_id)
+    if native_permit and not native_agents:
+        raise ValueError("nativePermit requires an enabled grant bound to the exact fenced recipient service")
     if values["nativeHarness"]["enabled"]:
         declared_agent = values["nativeHarness"]["agentId"]
         if declared_agent not in agents or (native_agents and native_agents != {declared_agent}):

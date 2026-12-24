@@ -292,7 +292,8 @@ class Platform:
                workflow_role: str | None = None, source_release: str | None = None,
                transfer_id: str | None = None, previous_attempt: str | None = None,
                selection_reason: str | None = None,
-               repository_run: dict | None = None, operator_occurrence: dict | None = None) -> Job:
+               repository_run: dict | None = None, operator_occurrence: dict | None = None,
+               dispatch_occurrence: dict | None = None) -> Job:
         from .attempts import previous, validate_metadata
         validate_metadata(previous_attempt, selection_reason)
         try:
@@ -353,6 +354,13 @@ class Platform:
             except (KeyError, TypeError, ValueError):
                 raise PlatformError("invalid_operator_occurrence", "Occurrence identity is invalid", 422) from None
             request["operator_occurrence"] = operator_occurrence
+        if dispatch_occurrence is not None:
+            if (self.settings.hosting_envelope_path or type(dispatch_occurrence) is not dict
+                    or dispatch_occurrence.get("key") != idempotency_key
+                    or any(value is not None for value in (workflow_binding, repository_run, operator_occurrence,
+                        source_release, transfer_id, previous_attempt, selection_reason))):
+                raise PlatformError("invalid_dispatch_occurrence", "Private owner occurrence metadata is required", 422)
+            request["dispatch_occurrence"] = dispatch_occurrence
         if expected_generation is not None:
             request["expected_generation"] = expected_generation
         try:
@@ -360,6 +368,8 @@ class Platform:
             key_material = {"caller": caller, "key": idempotency_key}
             if operator_occurrence is not None:
                 key_material["domain"] = "operator-occurrence/v1"
+            if dispatch_occurrence is not None:
+                key_material["domain"] = "dispatch-occurrence/v1"
             key = digest(key_material)
         except (ValueError, TypeError, RecursionError):
             raise PlatformError("invalid_request", "The task request must contain valid UTF-8 values", 422) from None
@@ -380,6 +390,12 @@ class Platform:
                     check_admission(self, session, operator_occurrence, grant_id=grant_id,
                                     task=task, input_class=input_class, expected_generation=expected_generation,
                                     caller=caller)
+                dispatch_row = None
+                if dispatch_occurrence is not None:
+                    from .dispatch_admission import check_submission
+                    dispatch_row = check_submission(session, dispatch_occurrence, task=task, caller=caller,
+                        grant_id=grant_id, input_class=input_class, generation=expected_generation,
+                        is_operator=is_operator, key=idempotency_key)
                 if not is_operator and operator_occurrence is None:
                     bundle, _ = self.active(session)
                     if any(item.get("review_packet", {}).get("caller") == caller and item["grant_id"] == grant_id
@@ -431,6 +447,8 @@ class Platform:
                                   source_release=source_release, transfer_id=transfer_id)
                 if operator_occurrence is not None:
                     recipe["operator_occurrence"] = copy.deepcopy(operator_occurrence)
+                if dispatch_occurrence is not None:
+                    recipe["dispatch_occurrence"] = copy.deepcopy(dispatch_occurrence)
                 recipe["submission_role"] = "operator" if is_operator else "caller"
                 row = Job(id=uuid.uuid4().hex, receipt="rcpt_" + secrets.token_urlsafe(24), idempotency_key=key, request_digest=request_digest, caller=caller, grant_id=grant_id, generation=recipe["generation"], resolved=recipe, task=task, status="queued", attempts=0, next_attempt_at=time.time())
                 currentness.bind_job(self, row, admission)
@@ -440,6 +458,12 @@ class Platform:
                     audit_detail.update(recipe_id=operator_occurrence["recipe_id"],
                                         recipe_revision=operator_occurrence["recipe_revision"],
                                         trigger=operator_occurrence["trigger"])
+                if dispatch_row is not None:
+                    from .dispatch_admission import record_job
+                    record_job(dispatch_row, row)
+                    audit_detail.update(dispatch_occurrence=dispatch_occurrence["key"],
+                                        policy_revision=dispatch_occurrence["policy_revision"],
+                                        route_id=dispatch_occurrence["route_id"])
                 self.db.audit(session, caller, "task.accepted", row.id, audit_detail)
                 session.flush()
                 return row
