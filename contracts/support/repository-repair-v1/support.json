@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "vuoro-contract-support/v1",
+  "releases": [
+    {
+      "contractId": "sovite.repository-repair.v1",
+      "contractVersion": "1.3.0",
+      "status": "supported",
+      "integritySha256": "1826ddd6d72d1ac9b23c555baacd344490f582d02521b244577599bddc12bba4",
+      "bundle": "1.3.0"
+    },
+    {
+      "contractId": "sovite.repository-repair.v1",
+      "contractVersion": "1.4.0",
+      "status": "supported",
+      "integritySha256": "38f56735f01b7e7ab729fa388f1bc9a24a0b3269092633cfda4915ed02d5d280",
+      "bundle": "1.4.0"
+    }
+  ],
+  "retired": {}
+}
