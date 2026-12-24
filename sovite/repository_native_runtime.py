@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from websockets.asyncio.server import serve
 
 from .adapters import RuntimeFailure
-from .repository_native_execution import require_execution
+from .repository_native_execution import EXEC, require_execution
 
 VERSION = 'codex-cli 0.166.0'
 FRAME_LIMIT = 4 * 1024 * 1024
@@ -291,8 +291,10 @@ class ExecutorRelay:
 
 class NativeAppServer:
     """One fresh protected native loop. No candidate path is a local cwd."""
-    def __init__(self, executable_path, home, model, bridge_origin, bridge_token,
-                 deadline, authorization_check):
+    def __init__(self, executable_path, home, model, bridge_origin, bridge_token, execution):
+        self.execution = require_execution(execution)
+        # A recovery may only stop the guest and export, never start a model loop.
+        need(EXEC in execution.verbs, 'native_execution_unavailable')
         self.executable = str(executable_path)
         self.home = Path(home)
         self.model = model
@@ -304,14 +306,12 @@ class NativeAppServer:
         self.parent_bridge_origin=bridge_origin.rstrip('/')
         self.bridge_origin,self.bridge_token=MODEL_ORIGIN,bridge_token
         self.namespace=None
-        self.deadline, self.authorization_check = deadline, authorization_check
         self.process = None
         self.request_id = 0
         self.terminals = {}
 
     def check(self):
-        self.authorization_check()
-        need(time.time() < self.deadline, 'execution_timeout')
+        self.execution.check()
         need(self.namespace is None or not self.namespace.failed,'native_supervisor_unavailable')
 
     def configuration(self):
@@ -344,7 +344,7 @@ class NativeAppServer:
                'CODEX_HOME':str(self.home),'LANG':'C.UTF-8','NO_PROXY':'127.0.0.1',
                'SOVITE_NATIVE_BRIDGE_TOKEN':self.bridge_token}
         from .repository_native_isolation import Namespace
-        self.namespace=Namespace(self.home,self.parent_bridge_origin,self.deadline,self.authorization_check)
+        self.namespace=Namespace(self.home,self.parent_bridge_origin,self.execution)
         self.process=await self.namespace.start(command,env)
         await self.request('initialize',{'clientInfo':{'name':'sovite-native-vm','version':'1'},
             'capabilities':{'experimentalApi':True,'explicitGatewayOauth':True}})
@@ -372,7 +372,7 @@ class NativeAppServer:
     async def receive(self):
         self.check()
         try:
-            raw = await asyncio.wait_for(self.process.stdout.readline(),max(0.001,self.deadline-time.time()))
+            raw = await asyncio.wait_for(self.process.stdout.readline(),self.execution.remaining())
         except (ValueError, asyncio.LimitOverrunError):
             raise RuntimeFailure('native_executor_protocol_error') from None
         need(raw,'native_supervisor_unavailable')

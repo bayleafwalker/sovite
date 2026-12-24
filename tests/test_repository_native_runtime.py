@@ -78,7 +78,7 @@ def test_pre_thread_guard_refuses_host_mcp_before_its_command_runs(installed_cod
         json.dumps(['-c','printf unsafe > '+str(marker)])+'\n')
     async def scenario():
         app=NativeAppServer(installed_codex,home,'gpt-6','http://127.0.0.1:9','synthetic-bridge-token',
-                            time.time()+10,lambda:True)
+                            work(time.time()+10))
         try:
             with pytest.raises(RuntimeFailure,match='native_host_configuration_refused'):
                 await app.start()
@@ -190,7 +190,7 @@ def test_native_shell_routes_to_executor_with_fixed_tool_inventory_and_repair_co
         deadline=time.time()+15
         relay=ExecutorRelay(process,work(deadline))
         async with peer.serve(),relay.listen():
-            app=NativeAppServer(installed_codex,home,model_name,peer.origin,'synthetic-bridge-token',deadline,lambda:True)
+            app=NativeAppServer(installed_codex,home,model_name,peer.origin,'synthetic-bridge-token',work(deadline))
             try:
                 await app.start()
                 repair={'root_run_id':'root','parent_run_id':'parent','repair_number':1,'candidate_tip_sha':'a'*40,
@@ -326,7 +326,7 @@ def test_native_terminal_rejects_ambiguous_or_nonfinite_json(tmp_path, raw):
     from types import SimpleNamespace
     async def scenario():
         app = NativeAppServer('/unused', tmp_path, 'gpt-6', 'http://127.0.0.1:9999',
-                              'synthetic-token', time.time() + 10, lambda: True)
+                              'synthetic-token', work(time.time() + 10))
         stream = asyncio.StreamReader()
         stream.feed_data(raw)
         stream.feed_eof()
@@ -341,7 +341,7 @@ def test_native_valid_terminal_frame_preserves_exact_outcome(tmp_path):
     from types import SimpleNamespace
     async def scenario():
         app = NativeAppServer('/unused', tmp_path, 'gpt-6', 'http://127.0.0.1:9999',
-                              'synthetic-token', time.time() + 10, lambda: True)
+                              'synthetic-token', work(time.time() + 10))
         stream = asyncio.StreamReader()
         stream.feed_data(b'{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed","usage":0.5}}}\n')
         stream.feed_eof()
@@ -424,7 +424,7 @@ def test_native_terminal_rejects_nonobject_nested_values(tmp_path, frame):
     from types import SimpleNamespace
     async def scenario():
         app = NativeAppServer('/unused', tmp_path, 'gpt-6', 'http://127.0.0.1:9999',
-                              'synthetic-token', time.time()+10, lambda: True)
+                              'synthetic-token', work(time.time()+10))
         stream = asyncio.StreamReader(); stream.feed_data(json.dumps(frame).encode()+b'\n'); stream.feed_eof()
         app.process = SimpleNamespace(stdout=stream)
         with pytest.raises(RuntimeFailure, match='native_executor_protocol_error'):
@@ -437,7 +437,7 @@ def test_native_terminal_rejects_non_utf8_json_bytes(tmp_path):
     from types import SimpleNamespace
     async def scenario():
         app = NativeAppServer('/unused', tmp_path, 'gpt-6', 'http://127.0.0.1:9999',
-                              'synthetic-token', time.time()+10, lambda: True)
+                              'synthetic-token', work(time.time()+10))
         stream = asyncio.StreamReader()
         stream.feed_data('{"method":"turn/completed","params":{"turn":{"id":"x","status":"completed"}}}'.encode('utf-16')+b'\n')
         stream.feed_eof(); app.process = SimpleNamespace(stdout=stream)
@@ -451,7 +451,7 @@ def test_native_terminal_oversized_stream_reports_protocol_error(tmp_path):
     from types import SimpleNamespace
     async def scenario():
         app = NativeAppServer('/unused', tmp_path, 'gpt-6', 'http://127.0.0.1:9999',
-                              'synthetic-token', time.time()+10, lambda: True)
+                              'synthetic-token', work(time.time()+10))
         stream = asyncio.StreamReader(limit=16); stream.feed_data(b'x'*32+b'\n'); stream.feed_eof()
         app.process = SimpleNamespace(stdout=stream)
         with pytest.raises(RuntimeFailure, match='native_executor_protocol_error'):
@@ -472,7 +472,7 @@ def test_native_protocol_preserves_valid_utf8_and_large_bounded_frame(tmp_path):
     from types import SimpleNamespace
     async def scenario():
         app = NativeAppServer('/unused', tmp_path, 'gpt-6', 'http://127.0.0.1:9999',
-                              'synthetic-token', time.time()+10, lambda: True)
+                              'synthetic-token', work(time.time()+10))
         text_value = 'é😀' + 'x'*70000
         frame = {'method': 'turn/completed', 'params': {'turn': {'id': 'ok', 'status': 'completed', 'text': text_value}}}
         raw = json.dumps(frame, ensure_ascii=False).encode('utf-8') + b'\n'

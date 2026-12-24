@@ -70,7 +70,7 @@ async def probe(args):
     relay=runtime.ExecutorRelay(process,fixture.work(deadline))
     async with model.listen(),relay.listen():
         app=runtime.NativeAppServer(args.codex,fixture.HOME,fixture.MODEL,model.origin,
-                                    fixture.TOKEN,deadline,lambda:True)
+                                    fixture.TOKEN,fixture.work(deadline))
         operation=None
         try:
             await app.start()

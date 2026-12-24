@@ -9,11 +9,12 @@ import pytest
 
 from native_support import work
 from sovite.adapters import RuntimeFailure
+import sovite.repository_native_isolation as isolation
 import sovite.repository_native_vm as vm
 from sovite.repository_native_execution import (CollectionExecution, WorkExecution, WorkRecovery,
                                                 require_execution)
 from sovite.repository_native_git import NativeGit
-from sovite.repository_native_runtime import ExecutorRelay
+from sovite.repository_native_runtime import ExecutorRelay, NativeAppServer
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKET = SimpleNamespace(job_id='job-1', attempt_id='attempt-1', fence='private-fence')
@@ -164,3 +165,35 @@ def test_recovery_does_not_build_a_work_attempt_and_nothing_dispatches_a_collect
     assert 'WorkRecovery' in names and not names & {'WorkExecution', 'BoundNativeVM', 'SimpleNamespace'}
     users = [path.name for path in (ROOT/'sovite').rglob('*.py') if 'CollectionExecution' in path.read_text()]
     assert users == ['repository_native_execution.py']
+
+
+def app_server(execution, home):
+    return NativeAppServer('/unused', home, 'gpt-6', 'http://127.0.0.1:9999', 'synthetic-token', execution)
+
+
+def test_model_loop_requires_a_running_work_attempt(monkeypatch, tmp_path):
+    monkeypatch.setattr(isolation, 'load_profile', lambda: 'synthetic-profile')
+    fake = SimpleNamespace(deadline=time.time()+5, check=lambda: True, authorize=lambda: True,
+                           verbs=WorkExecution.verbs)
+    for value in (None, fake):
+        with pytest.raises(RuntimeFailure, match='native_execution_unavailable'):
+            app_server(value, tmp_path)
+        with pytest.raises(RuntimeFailure, match='native_execution_unavailable'):
+            isolation.Namespace(tmp_path, 'http://127.0.0.1:9999', value)
+    # A recovery is a closed type too, but it may not start a model loop.
+    with pytest.raises(RuntimeFailure, match='native_execution_unavailable'):
+        app_server(recovery(), tmp_path)
+    app_server(work(time.time()+5), tmp_path).check()
+
+
+def test_model_loop_keeps_its_order_of_refusals(monkeypatch, tmp_path):
+    monkeypatch.setattr(isolation, 'load_profile', lambda: 'synthetic-profile')
+    def revoked(): raise RuntimeFailure('authorization_revoked')
+    expired = time.time()-1
+    def namespace(execution): return isolation.Namespace(tmp_path, 'http://127.0.0.1:9999', execution)
+    for build, late in ((lambda e: app_server(e, tmp_path), 'execution_timeout'),
+                        (namespace, 'native_supervisor_unavailable')):
+        with pytest.raises(RuntimeFailure, match='authorization_revoked'):
+            build(work(expired, revoked)).check()
+        with pytest.raises(RuntimeFailure, match=late):
+            build(work(expired)).check()
