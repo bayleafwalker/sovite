@@ -279,7 +279,7 @@ and freshness window are checked by the owner. Only live packets with a stable
 source artifact bracket are admitted. Packet text is treated as evidence data and
 is retained with the private task context; the packet's claims do not grant
 authority or establish approval. The caller response is the normal scoped receipt
-projection (`receipt` and `status`). The grant must use reference-only caller receipts and an agent with no tools. Generic caller admission to the enrolled packet grant is refused.
+projection (`receipt` and `status`). The grant must use reference-only caller receipts, an internal no-tools harness, and operator-owned private inference, compute and state. Generic caller admission to the enrolled packet grant is refused.
 
 The site integration seam is a site-side scheduled, manual, or event collector:
 run the Appservice exact-basis collector against the enrolled cluster/source and

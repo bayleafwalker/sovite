@@ -646,8 +646,20 @@ def validate_bundle(bundle: dict) -> dict:
             grant = idx["grants"][recipe["grant_id"]]
             if packet["caller"] not in grant["callers"]:
                 _fail(f"{recipe['id']}: review packet caller must already be named by its grant")
-            if idx["agents"][grant["agent"]].get("tools"):
+            agent = idx["agents"][grant["agent"]]
+            model = idx["models"][agent["model"]]
+            harness = idx["harnesses"][agent["harness"]]
+            if agent["tools"] or harness["kind"] not in {"demo", "tool-agent"}:
                 _fail(f"{recipe['id']}: review packet admission requires a fixed no-tools grant")
+            if model["adapter"] not in {"demo", "ollama", "openai-compatible"}:
+                _fail(f"{recipe['id']}: review packets require a private inference adapter")
+            compute = idx["compute"][grant["compute"]]
+            for destination_id in (model["destination"], compute["destination"], grant["state_destination"]):
+                destination = idx["destinations"][destination_id]
+                if (destination["kind"] not in {"local", "private"}
+                        or destination.get("boundary") == "public"
+                        or (v2 and destination["trust_tier"] != "operator-owned")):
+                    _fail(f"{recipe['id']}: review packets require operator-owned private inference, compute and state")
             if grant["return_contract"] != "reference":
                 _fail(f"{recipe['id']}: review packet admission requires reference-only caller receipts")
             if "restricted_class" not in bundle:

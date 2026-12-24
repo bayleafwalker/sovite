@@ -236,6 +236,27 @@ def test_review_packet_rejections(installed, mutation):
     asyncio.run(scenario())
 
 
+def test_review_packet_rejects_external_destination_and_native_harness(installed):
+    platform, _, recipe = installed
+    _enable_review_packet(platform, recipe)
+    from sovite.policy import PolicyError, validate_bundle
+    bundle, _ = platform.active()
+    external = copy.deepcopy(bundle)
+    next(item for item in external["destinations"] if item["id"] == "private-state").update(kind="cloud", boundary="private")
+    with pytest.raises(PolicyError, match="operator-owned private"):
+        validate_bundle(external)
+    native = copy.deepcopy(bundle)
+    native["models"][0].update(adapter="openai-compatible", model="fixture-native", endpoint="http://localhost:9000/v1", wire_api="responses")
+    native["harnesses"][0]["kind"] = "native-codex"
+    with pytest.raises(PolicyError, match="fixed no-tools"):
+        validate_bundle(native)
+    class_aware = copy.deepcopy(bundle)
+    grant = next(item for item in class_aware["grants"] if item["id"] == "change-assessment")
+    grant["return_contract"] = "class-aware"
+    with pytest.raises(PolicyError, match="reference-only"):
+        validate_bundle(class_aware)
+
+
 def test_authority_target_and_input_mismatch_refused(installed):
     platform, _, recipe = installed
     body = binding(platform, recipe, trigger="event", trigger_id="event-1", source_revision=HEAD)
