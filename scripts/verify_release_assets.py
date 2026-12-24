@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 
 CI_JOBS = {"test", "candidate-retention", "work-projection-postgresql", "resource-targets",
-           "execution-owner-postgresql"}
+           "execution-owner-postgresql", "contract-support"}
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
 

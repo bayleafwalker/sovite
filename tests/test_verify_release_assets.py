@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import shutil
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -114,3 +115,10 @@ def test_rejects_wrong_wheel_record(tmp_path):
     wheel(path, corrupt=True)
     with pytest.raises(ValueError, match="wheel member integrity"):
         verify_wheel(path, VERSION)
+
+
+def test_release_gate_matches_every_declared_canonical_ci_job():
+    import yaml
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yaml"
+    declared = yaml.safe_load(workflow.read_text())["jobs"]
+    assert CI_JOBS == {definition.get("name", key) for key, definition in declared.items()}
