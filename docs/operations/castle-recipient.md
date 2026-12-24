@@ -17,7 +17,9 @@ runtime attempt, optional turn and receipt reference. The envelope contains the
 hash of the lease fence. The raw fence, task, input content, provider credentials,
 checkpoint bytes and resource capabilities are kept within their designated owners.
 The existing `ScopeResolver` must be explicitly installed on the control service.
-A browser or the Castle recipient cannot create its own protected scope or receipt.
+The [private Keep C0 owner](keep-owner.md) supplies a concrete persisted enrollment
+and bounded material receipt implementation for this synthetic profile. A browser
+or the Castle recipient cannot create its own protected scope or receipt.
 
 Use two dedicated bearer credentials and pinned HTTPS peers, with neither peer
 accessible from a public ingress. The `CastleSupervisorClient` uses the recipient
