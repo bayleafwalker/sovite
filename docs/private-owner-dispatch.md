@@ -197,3 +197,97 @@ The deployed attestor, signed observation collection from provider account
 and harness owners, and production credential enrollment are separate
 installation requirements. The optional store issues no provider or budget
 requests by itself.
+## Independent route evidence attestor
+
+`RouteEvidenceAttestor` and the `sovite-route-evidence-attestor` command
+implement the producer side of the private snapshot contract. Keep installs
+the attestor as a separate owner process with its own Ed25519 signing key.
+Its enrollment binds one installation, principal, workspace, repository and
+set of grants. Upstream issuers have explicit public-key enrollments, exactly
+one role per key, a validity interval, a bounded fact lifetime and a subset of
+those grants. The attestor key and all fact issuer keys must be distinct.
+There is no provider lookup, account login or credential resolver in this
+producer.
+
+Each upstream fact is a closed JSON object with `payload` and an Ed25519
+`signature` (standard base64 of the signature over `sovite.db.canonical(payload)`).
+The payload has exactly these fields:
+
+- `schema` (`sovite.route-fact/v1`), `installation_id`, `issuer_id`, `role`.
+- `scope_digest`, computed using `route_evidence_scope`, and the exact installed
+  `generation`.
+- `observed_at`, `expires_at` (UTC epochs).
+- `route`, containing `grant_id`, `model_id`, `provider_model`, `model_adapter`,
+  `model_family`, `model_class`, `harness_id`, `harness_capabilities` (array),
+  `provider`, and `release` (null or a structured
+  `[major, minor, patch, [prerelease]]` value).
+- `fact`, with exactly the fields for the issuer's enrolled role.
+
+| Role | Required fact fields |
+| --- | --- |
+| `qualification` | `qualified` (true), `evidence_ref` |
+| `entitlement` | `account_entitled` (true), `model_available` (true), `evidence_ref` |
+| `pricing` | `billing_basis`, `hold_amount` (bounded positive decimal string), `evidence_ref`, `offer` |
+
+`evidence_ref` is a `sha256:`-prefixed digest referring to the upstream
+issuer's retained qualification, account observation or price quote. The
+qualification issuer must have established the current exact deployment,
+model and harness qualification. Generic deployment qualification alone cannot
+supply model-family, account or quote facts. The account issuer must have
+verified availability and entitlement in the enrolled principal's account.
+The pricing issuer must have established the exact conservative reservation
+amount on the stated billing basis. If the quote uses a time-limited offer,
+`offer` is the closed object with `kind: unit_cost_reduction`, integer
+`reduction_percent` (1–100), `provenance` (SHA-256 reference), exact matching
+`billing_basis`, `observed_at`, and `expires_at`. An ordinary quote has
+`offer: null`. A reduction percentage supplies context for an already
+established quote. The producer preserves the signed hold amount verbatim and
+does not calculate a discount or infer a price.
+
+For each enrolled grant the attestor requires exactly one valid positive fact
+from each role. Missing, duplicated, stale, unqualified, conflicting or
+incorrectly signed facts omit that grant. The three roles must attest the same
+exact route object. The producer validates the reviewed private bundle and its
+generation, normal recipe authorization and exact installed model and harness.
+The snapshot references are digests of the three exact signed fact envelopes.
+The producer emits candidates sorted by grant, a complete empty snapshot if
+none qualify, and an expiry no later than the earliest candidate fact, issuer,
+offer or snapshot lifetime. Keys, raw upstream evidence, task content and
+account or lease secrets are absent from this payload. The enrolled receiver
+must still authenticate the live occurrence or run and apply its own current
+qualification, grant, inhibition and execution fences before accepting it.
+
+The independent CLI takes five explicit paths:
+
+```sh
+sovite-route-evidence-attestor \
+  --enrollment /owner/enrollment.json \
+  --private-key /owner/private/attestor.pem \
+  --bundle /owner/reviewed-bundle.yaml \
+  --request /owner/request.json \
+  --output /owner/out/snapshot.json
+```
+
+The public enrollment document has exactly `schema`
+(`sovite.route-attestor-enrollment/v1`), `installation_id`, `attestor`
+and `fact_issuers`. The latter entries use the fields of
+`RouteEvidenceEnrollment` and `RouteFactIssuer` respectively, with public keys
+encoded as Ed25519 PEM strings and grant IDs as JSON arrays. The request has
+exactly `schema` (`sovite.route-attestation-request/v1`), `proof_kind`
+(`occurrence` or `run`), `proof` (the complete corresponding owner proof
+fields), `input_class`, `revision`, `facts`, and `selected_grant_id`. An
+occurrence snapshot covers the whole enrollment and uses
+`selected_grant_id: null`. A run snapshot is restricted to the exact admitted
+grant supplied by the owner. The receiving store validates that grant against
+the running Job. The private key file must be a regular owner-only file and
+the output path must be new. A nonzero exit means no snapshot should be
+published. The CLI has no network operations or publication side effects.
+
+Keep must obtain the authenticated owner proof through its owner integration,
+allocate revisions against the durable store, retain the signed upstream
+facts under its evidence retention policy, and submit the generated
+snapshot through the existing owner publication seam. CLI input files must
+remain in that independent owner boundary. This source implementation does
+not enroll provider accounts or install upstream signers, and the static
+fact collection fixture does not establish any live provider or offer
+availability.
