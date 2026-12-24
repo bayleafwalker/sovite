@@ -90,14 +90,15 @@ const ROUTES = {
   routes: {label:"Routes", group:"Work", description:"Route policy preview"},
   recipes: {label:"Recipes", group:"Work", description:"Scheduled and triggered work"},
   jobs: {label:"Tasks", group:"Work", description:"Durable execution"},
+  sessions: {label:"Sessions", group:"Work", description:"Private interactive sessions"},
   receipts: {label:"Receipts", group:"Work", description:"Controlled release"},
   qualification: {label:"Qualification", group:"Assure", description:"Evidence & release"},
   audit: {label:"Audit trail", group:"Assure", description:"Operational history"},
 };
 const CATALOG_LABELS = {models:"Models",harnesses:"Harnesses",agents:"Agents",tools:"Tools",compute:"Compute",destinations:"Destinations",data_classes:"Data classes",profiles:"Profiles"};
-const ENDPOINTS = {routePolicies:"/api/route-policies?limit=100",recipes:"/api/operator-recipes",catalog:"/api/catalog",grants:"/api/grants",jobs:"/api/jobs?limit=100",receipts:"/api/receipts",audit:"/api/audit?limit=200",qualifications:"/api/qualifications",deployments:"/api/deployments"};
+const ENDPOINTS = {sessions:"/api/interactive-sessions/capability",routePolicies:"/api/route-policies?limit=100",recipes:"/api/operator-recipes",catalog:"/api/catalog",grants:"/api/grants",jobs:"/api/jobs?limit=100",receipts:"/api/receipts",audit:"/api/audit?limit=200",qualifications:"/api/qualifications",deployments:"/api/deployments"};
 const TERMINAL = new Set(["completed","failed","cancelled","blocked"]);
-const state = {authenticated:false,loading:false,hasLoaded:false,overview:null,data:{},errors:{},route:"overview",search:{},filters:{jobs:"all",grants:"all",receipts:"all"},catalogTab:"models",dialog:null,dialogTrigger:null,menuOpen:false,lastSync:null,online:true,autoRefresh:true,routePolicy:freshRoutePolicyDraft()};
+const state = {authenticated:false,loading:false,hasLoaded:false,overview:null,data:{},errors:{},route:"overview",search:{},filters:{jobs:"all",grants:"all",receipts:"all"},catalogTab:"models",dialog:null,dialogTrigger:null,menuOpen:false,lastSync:null,online:true,autoRefresh:true,routePolicy:freshRoutePolicyDraft(),sessionUI:freshSessionUI()};
 let refreshPromise = null;
 let pollTimer = null;
 
@@ -120,12 +121,14 @@ async function api(path, options = {}) {
   return body;
 }
 function post(path, body) {return api(path,{method:"POST",body:JSON.stringify(body)});}
+function freshSessionUI(){return {selected:null,busy:false,error:"",needsRefresh:false,draft:{},epoch:0};}
 function expireSession() {
   if (!state.authenticated) return;
   state.authenticated = false;
   state.data = {};
   state.overview = null;
   state.routePolicy = freshRoutePolicyDraft();
+  state.sessionUI = freshSessionUI();
   state.hasLoaded = false;
   closeDialog(false);
   renderLogin("Your operator session has ended. Sign in to continue.");
@@ -155,7 +158,7 @@ function grantState(grant) {
   return "enabled";
 }
 function pill(status, label) {
-  const classes={completed:"good",running:"info",queued:"warn",retry_wait:"warn",failed:"bad",cancelled:"neutral",blocked:"bad",enabled:"good",inhibited:"bad",disabled:"neutral",unqualified:"warn",valid:"good",invalid:"bad",expired:"warn",current:"good",historical:"neutral",healthy:"good",stale:"warn",development:"warn",enforced:"info",synthetic:"warn",configured:"neutral",released:"good",withheld:"warn",pending:"warn",working:"info",available:"good",unavailable:"neutral"};
+  const classes={completed:"good",running:"info",queued:"warn",retry_wait:"warn",failed:"bad",cancelled:"neutral",blocked:"bad",enabled:"good",inhibited:"bad",disabled:"neutral",unqualified:"warn",valid:"good",invalid:"bad",expired:"warn",current:"good",historical:"neutral",healthy:"good",stale:"warn",development:"warn",enforced:"info",synthetic:"warn",configured:"neutral",released:"good",withheld:"warn",pending:"warn",unknown:"warn",active:"info",suspended:"warn",working:"info",available:"good",unavailable:"neutral"};
   return `<span class="pill ${classes[status]||"neutral"}"><span class="dot"></span>${esc(label||titleCase(status))}</span>`;
 }
 function kv(rows, classes = "") {return `<dl class="kv-list ${classes}">${rows.filter(row=>row.length>1).map(([key,value])=>`<dt>${esc(key)}</dt><dd>${value}</dd>`).join("")}</dl>`;}
@@ -195,7 +198,7 @@ function renderShell() {
 }
 function renderContent() {
   if (!state.overview) return `${heading("Connecting","Opening the workspace","Loading the current configuration and operational state.")}<div class="stats-grid">${Array.from({length:4},()=>'<div class="skeleton-stat"><div class="loading-line"></div><div class="loading-line"></div><div class="loading-line"></div></div>').join("")}</div><div class="skeleton-panel">${Array.from({length:5},()=>'<div class="loading-line"></div>').join("")}</div>`;
-  const views={overview:viewOverview,deployments:viewDeployments,catalog:viewCatalog,grants:viewGrants,routes:viewRoutes,recipes:viewRecipes,jobs:viewJobs,receipts:viewReceipts,qualification:viewQualification,audit:viewAudit};
+  const views={overview:viewOverview,sessions:viewSessions,deployments:viewDeployments,catalog:viewCatalog,grants:viewGrants,routes:viewRoutes,recipes:viewRecipes,jobs:viewJobs,receipts:viewReceipts,qualification:viewQualification,audit:viewAudit};
   const warning=!state.online?`<div class="global-warning">${icon("warning",17)}<span>Connection interrupted. Values below were last synchronized ${state.lastSync?new Date(state.lastSync).toLocaleTimeString():"earlier"}; they may no longer reflect current authority or task state.</span><button class="button small" data-action="refresh">Retry</button></div>`:"";
   return warning+(views[state.route]||viewOverview)()+`<footer class="content-footer"><span>${icon("lock",12)}Operator view · private data boundary</span><span>Bundle <code title="${esc(state.overview.generation)}">${esc(shortId(state.overview.generation))}</code> · ${esc(state.overview.name||"Sovite")}</span></footer>`;
 }
@@ -297,6 +300,67 @@ function viewRecipes() {
     (recipes.length?`<div class="panel section-gap"><div class="table-wrap"><table class="data-table"><thead><tr><th>Recipe / revision</th><th>Declared target</th><th>Trigger</th><th>Admission / route</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div></div>`:empty("No recipes configured","Activate a bundle declaring a recipe and its fixed target and flow grant.","clock"))+
     `<h2 class="section-gap">Recent occurrences</h2>`+(occurrences.length?`<div class="panel"><div class="table-wrap"><table class="data-table"><thead><tr><th>Task / recipe</th><th>Trigger</th><th>Target / source</th><th>Status</th><th>Admitted</th></tr></thead><tbody>${history}</tbody></table></div></div>`:empty("No admitted occurrences","A successful admission records its trigger and resolved execution binding on the existing task.","clock")));
 }
+const SESSION_BASE="/api/interactive-sessions";
+const SESSION_ACTIONS={open:["attach","close"],active:["attach","suspend","close"],suspended:["resume","close"],closed:[]};
+function sessionRows(){return items(state.data.sessionRecords);}
+function sessionSelected(){return sessionRows().find(row=>row.id===state.sessionUI.selected)||sessionRows()[0];}
+function sessionDisabled(row){return state.sessionUI.busy||state.sessionUI.needsRefresh||!state.online||state.errors.sessionRecords||!state.data.sessions?.available||row.authority_current!==true;}
+function sessionDetail(row) {
+  if(!row)return empty("No sessions recorded","Open a session for an owner-approved started task attempt.","lock");
+  const disabled=sessionDisabled(row),pending=row.pending_operation;
+  const actions=(SESSION_ACTIONS[row.state]||[]).map(operation=>`<button class="button small ${operation==="attach"||operation==="resume"?"primary":""}" data-action="session-transition" data-operation="${operation}" data-id="${esc(row.id)}"${disabled?" disabled":""}>${esc(titleCase(operation))}</button>`).join("");
+  const checkpoints=Array.isArray(row.checkpoint_refs)?row.checkpoint_refs:[];
+  return `<div class="panel section-gap"><div class="panel-header"><div><h2>Session ${esc(shortId(row.id))}</h2><p class="subtitle">${esc(row.target_id)} · revision ${esc(row.revision)}</p></div><div class="session-actions">${pill(row.state)} <button class="button small" data-action="session-status" data-id="${esc(row.id)}"${state.sessionUI.busy?" disabled":""}>${icon("refresh",13)}Refresh status</button></div></div><div class="panel-body">
+    ${row.authority_current!==true?`<div class="boundary-note warning">${icon("warning",16)}<span>Current owner authorization is unavailable. Session operations are refused.</span></div>`:""}
+    <dl class="kv-list"><dt>Job and worker attempt</dt><dd><code>${esc(row.job_id)}</code> · ${esc(row.job_attempt)}</dd><dt>Grant</dt><dd>${esc(row.grant_id)}</dd><dt>Generation</dt><dd><code>${esc(row.generation)}</code></dd><dt>Enrollment</dt><dd><code>${esc(row.enrollment_revision)}</code></dd><dt>Owner scope</dt><dd>${esc(row.scope_id)}</dd><dt>Input / checkpoint class</dt><dd>${esc(row.input_class)} / ${esc(row.checkpoint_class)}</dd><dt>Runtime attempt</dt><dd><code>${esc(row.attempt_id)}</code></dd><dt>Turn</dt><dd><code>${esc(row.turn_id||"No turn recorded")}</code></dd></dl>
+    ${pending?`<div class="boundary-note warning section-gap session-operation-note">${icon("warning",16)}<span>${row.state==="unknown"?"Supervisor outcome is unknown.":"Supervisor operation is pending."} ${esc(titleCase(pending.operation))} · <code>${esc(pending.operation_id)}</code> · attempt <code>${esc(pending.attempt_id)}</code>. Reconcile this operation before further transitions.</span></div><div class="session-actions section-gap"><button class="button primary small" data-action="session-reconcile" data-id="${esc(row.id)}"${disabled?" disabled":""}>Reconcile operation</button></div>`:`<div class="session-actions section-gap">${actions}</div>`}
+    ${row.state==="active"&&!pending?`<form id="session-turn-form" class="section-gap" data-id="${esc(row.id)}"><h3>Submit protected turn</h3><div class="form-row"><div class="form-field"><label for="turn-receipt">Input receipt ID</label><input id="turn-receipt" name="receipt" maxlength="160" required${disabled?" disabled":""}></div><div class="form-field"><label for="turn-digest">Content SHA-256</label><input id="turn-digest" name="digest" pattern="sha256:[a-f0-9]{64}" maxlength="71" required placeholder="sha256:…"${disabled?" disabled":""}></div></div><p class="help">Use an owner-issued protected input receipt for this exact session and attempt.</p><button class="button primary small" type="submit"${disabled?" disabled":""}>Send turn</button></form>`:""}
+    <h3 class="section-gap">Checkpoint receipts</h3>${checkpoints.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>Receipt</th><th>SHA-256</th><th>Class / owner</th></tr></thead><tbody>${checkpoints.map(ref=>`<tr><td><code>${esc(ref.id)}</code></td><td><code>${esc(ref.sha256)}</code></td><td>${esc(ref.data_class)} · ${esc(ref.owner_id)}</td></tr>`).join("")}</tbody></table></div>`:`<p class="muted">No checkpoint receipt recorded.</p>`}
+  </div></div>`;
+}
+function viewSessions() {
+  const capability=state.data.sessions||{},ui=state.sessionUI,rows=sessionRows();
+  const available=capability.available===true&&!state.errors.sessions&&state.online&&!ui.busy;
+  const running=jobs().filter(job=>job.status==="running"&&!job.cancel_requested&&job.attempts>0);
+  return heading("Private work","Sessions","Open a private interactive session against an exact, currently admitted worker attempt. Protected state remains with its owner.")+
+    `<div class="panel"><div class="panel-header"><div><h2>Interactive supervisor</h2><p class="subtitle">Qualified owner scope and current execution authority govern lifecycle actions.</p></div>${pill(capability.available&&!state.errors.sessions?"available":"unavailable",capability.available&&!state.errors.sessions?"Available":"Unavailable")}</div><div class="panel-body">`+
+    (state.errors.sessions?`<div class="form-error" role="alert">${esc(state.errors.sessions.message)}</div>`:capability.available?`<div class="boundary-note private">${icon("lock",16)}<span>Owner adapter available. Select a started task and its exact target enrollment.</span></div>`:`<div class="boundary-note warning">${icon("warning",16)}<span>${esc(capability.reason||"Qualified private supervisor and owner scope are unavailable.")}</span></div>`)+
+    (capability.configured&&!state.errors.sessions?`<form id="session-open-form" class="section-gap"><div class="form-field"><label for="session-job">Started task attempt</label><select required name="job" id="session-job"${available?"":" disabled"}><option value="">Choose a running task</option>${running.map(job=>`<option value="${esc(job.id)}" data-generation="${esc(job.generation)}" data-attempt="${esc(job.attempts)}"${ui.draft.job===job.id?" selected":""}>${esc(job.grant_id)} · ${esc(shortId(job.id))} · attempt ${esc(job.attempts)}</option>`).join("")}</select></div><div class="form-row"><div class="form-field"><label for="session-target">Enrolled target ID</label><input id="session-target" name="target" maxlength="96" required value="${esc(ui.draft.target||"")}"${available?"":" disabled"}></div><div class="form-field"><label for="session-enrollment">Enrollment revision</label><input id="session-enrollment" name="enrollment" pattern="sha256:[a-f0-9]{64}" maxlength="71" placeholder="sha256:…" value="${esc(ui.draft.enrollment||"")}" required${available?"":" disabled"}></div></div><button class="button primary" type="submit"${available&&running.length?"":" disabled"}>Open session</button></form>`:"")+
+    (ui.error?`<p class="form-error" role="alert">${esc(ui.error)}</p>`:"")+`</div></div>`+
+    (capability.configured&&!state.errors.sessions?(state.errors.sessionRecords?errorPanel("sessionRecords"):`<div class="panel section-gap"><div class="panel-header"><div><h2>Sessions</h2><p class="subtitle">Recently updated · up to 100</p></div><button class="button small" data-action="refresh">${icon("refresh",13)}Refresh</button></div>${rows.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>Session / target</th><th>Task</th><th>State</th><th>Authority</th></tr></thead><tbody>${rows.map(row=>`<tr><td>${linkButton("session-status",row.id,shortId(row.id))}<div class="row-subtitle">${esc(row.target_id)}</div></td><td>${esc(shortId(row.job_id))}</td><td>${pill(row.state)}</td><td>${pill(row.authority_current?"available":"unavailable")}</td></tr>`).join("")}</tbody></table></div>`:`<div class="panel-body muted">No authorized sessions recorded.</div>`}</div>${sessionDetail(sessionSelected())}`):"")+
+    `<div class="boundary-note private section-gap">${icon("lock",16)}<span>Session operations and protected receipts require current, authenticated owner scope.</span></div>`;
+}
+async function sessionKey(value){const bytes=new TextEncoder().encode(JSON.stringify(value));const digest=await crypto.subtle.digest("SHA-256",bytes);return [...new Uint8Array(digest)].map(n=>n.toString(16).padStart(2,"0")).join("");}
+function mergeSession(row){if(!state.authenticated)return;const rows=sessionRows();const old=rows.find(item=>item.id===row.id);if(!old||row.revision>=old.revision){state.data.sessionRecords={items:[row,...rows.filter(item=>item.id!==row.id)]};}state.sessionUI.selected=row.id;delete state.errors.sessionRecords;}
+function renderSessionView(){if(state.authenticated&&state.route==="sessions")renderPage();}
+async function sessionStatus(id){
+  const ui=state.sessionUI;if(ui.busy)return;ui.epoch++;ui.selected=id;ui.busy=true;renderSessionView();
+  try{const row=await api(`${SESSION_BASE}/${encodeURIComponent(id)}`);if(ui!==state.sessionUI)return;mergeSession(row);ui.needsRefresh=false;ui.error="";}
+  catch(error){if(ui!==state.sessionUI)return;ui.needsRefresh=true;ui.error=error.message;if([403,404].includes(error.status))state.data.sessionRecords={items:sessionRows().filter(row=>row.id!==id)};}
+  finally{if(ui===state.sessionUI){ui.busy=false;renderSessionView();}}
+}
+async function openSession(form){
+  const ui=state.sessionUI,job=form.elements.job.selectedOptions[0];
+  if(ui.busy||!job?.value)return;
+  ui.draft={job:job.value,target:form.elements.target.value,enrollment:form.elements.enrollment.value};
+  const request={job_id:ui.draft.job,target_id:ui.draft.target,enrollment_revision:ui.draft.enrollment,expected_generation:job.dataset.generation,expected_attempt:Number(job.dataset.attempt)};
+  ui.epoch++;ui.busy=true;ui.error="";renderSessionView();
+  try{const row=await post(SESSION_BASE,{...request,idempotency_key:await sessionKey(request)});if(ui!==state.sessionUI)return;mergeSession(row);ui.draft={};ui.needsRefresh=false;}
+  catch(error){if(ui===state.sessionUI)ui.error=error.message;}
+  finally{if(ui===state.sessionUI){ui.busy=false;renderSessionView();}}
+}
+async function sessionOperation(id,operation,input=null){
+  const ui=state.sessionUI,row=sessionRows().find(item=>item.id===id);
+  if(!row||sessionDisabled(row))return;
+  const reconcile=operation==="reconcile";
+  if(reconcile&&!row.pending_operation)return;
+  const request=reconcile?{expected_revision:row.revision,operation_id:row.pending_operation.operation_id}:{operation,expected_revision:row.revision,...(input?{input_receipt:input}:{})};
+  ui.epoch++;ui.busy=true;ui.error="";renderSessionView();
+  try{const payload=reconcile?request:{...request,idempotency_key:await sessionKey({id,...request})};const result=await post(`${SESSION_BASE}/${encodeURIComponent(id)}/${reconcile?"reconcile":"transition"}`,payload);if(ui!==state.sessionUI)return;mergeSession(result);ui.needsRefresh=false;}
+  catch(error){if(ui!==state.sessionUI)return;ui.error=error.message;ui.needsRefresh=true;}
+  finally{if(ui===state.sessionUI){ui.busy=false;renderSessionView();}}
+}
+function submitSessionTurn(form){return sessionOperation(form.dataset.id,"turn",{id:form.elements.receipt.value,sha256:form.elements.digest.value});}
 function viewJobs() {
   const source=jobs(),list=source.filter(job=>matchSearch(job,"jobs")&&(state.filters.jobs==="all"||job.status===state.filters.jobs));
   return heading("Durable execution","Tasks","Follow admitted work through the queue, execution attempts, private result retention, and controlled release.",newTaskButton())+
@@ -510,12 +574,17 @@ async function refresh(initial = false) {
         if(result.status==="fulfilled"){state.data[key]=result.value;delete state.errors[key];}
         else state.errors[key]=result.reason;
       });
+      if(state.data.sessions?.configured&&!state.errors.sessions){
+        const ui=state.sessionUI,epoch=ui.epoch;
+        try{const sessionRecords=await api(SESSION_BASE);if(!state.authenticated)return;if(ui===state.sessionUI&&epoch===ui.epoch&&!ui.busy){state.data.sessionRecords=sessionRecords;delete state.errors.sessionRecords;ui.needsRefresh=false;}}
+        catch(error){if(!state.authenticated)return;state.errors.sessionRecords=error;state.sessionUI.needsRefresh=true;}
+      }else{delete state.data.sessionRecords;delete state.errors.sessionRecords;}
       state.online=true;state.lastSync=Date.now();state.hasLoaded=true;
       const active=document.activeElement;
       if (!state.dialog && !["INPUT","SELECT","TEXTAREA"].includes(active?.tagName)) renderShell();
       else {updateSyncLabel();updateRoutePolicyParts();}
     } catch(error) {
-      if(error.status===401){state.authenticated=false;state.routePolicy=freshRoutePolicyDraft();state.hasLoaded=true;renderLogin();}
+      if(error.status===401){state.authenticated=false;state.routePolicy=freshRoutePolicyDraft();state.sessionUI=freshSessionUI();state.hasLoaded=true;renderLogin();}
       else {state.online=false;if(state.overview)renderShell();else renderConnectionError(error.message);}
     } finally {
       state.loading=false;refreshPromise=null;updateSyncLabel();schedulePoll();
@@ -602,7 +671,7 @@ function downloadArtifact() {
   anchor.href=url;anchor.download=`sovite-private-result-${shortId(state.dialog.id)}.json`;anchor.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
 async function logout() {
-  try{await api("/api/auth/session",{method:"DELETE"});state.authenticated=false;state.data={};state.overview=null;state.errors={};state.routePolicy=freshRoutePolicyDraft();state.hasLoaded=true;closeDialog(false);renderLogin();}
+  try{await api("/api/auth/session",{method:"DELETE"});state.authenticated=false;state.data={};state.overview=null;state.errors={};state.routePolicy=freshRoutePolicyDraft();state.sessionUI=freshSessionUI();state.hasLoaded=true;closeDialog(false);renderLogin();}
   catch(error){notify(`Sign out failed: ${error.message}`,true);}
 }
 
@@ -619,6 +688,7 @@ document.addEventListener("click",event=>{
     "route-load-current":()=>loadStoredPolicy(),"route-load-revision":()=>loadStoredPolicy($("#stored-route-revision")?.value),
     "route-more-revisions":loadMoreRouteRevisions,"route-more-names":loadMoreRoutePolicyNames,
     "route-download-preferences":downloadRoutePreferences,"route-preview-saved":()=>submitRoutePreview(null,true),
+    "session-status":()=>sessionStatus(id),"session-transition":()=>sessionOperation(id,button.dataset.operation),"session-reconcile":()=>sessionOperation(id,"reconcile"),
     "recipe-draft":()=>openDialog("recipe-draft"),"recipe-draft-edit":()=>{state.dialog.data=null;renderDialog();},"recipe-draft-download":downloadRecipeDraft,
     "run-recipe":()=>runRecipe(id,button),"pause-recipe":()=>openDialog("recipe-pause",id),"resume-recipe":()=>openDialog("recipe-resume",id),
     "new-job":()=>openDialog("new-job"),"new-job-for-grant":()=>{openDialog("new-job");state.dialog.grantId=id;renderDialog();},
@@ -635,7 +705,7 @@ document.addEventListener("click",event=>{
 });
 document.addEventListener("submit",event=>{
   const handlers={"login-form":submitLogin,"new-job-form":submitJob,"reason-form":submitReason,"recipe-reason-form":submitRecipeReason,"route-add-form":addRoute,"route-window-form":setRouteWindow,
-    "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview,"route-policy-save-form":saveStoredPolicy,"recipe-draft-form":submitRecipeDraft};
+    "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview,"route-policy-save-form":saveStoredPolicy,"recipe-draft-form":submitRecipeDraft,"session-open-form":openSession,"session-turn-form":submitSessionTurn};
   const handler=handlers[event.target.id];if(handler){event.preventDefault();Promise.resolve().then(()=>handler(event.target)).catch(error=>notify(error.message,true));}
 });
 document.addEventListener("input",event=>{
