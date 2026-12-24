@@ -20,6 +20,7 @@ from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
 from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
 from .native_permit import fenced_harness
+from .provider_effects import route_allowed
 from .service import Platform, PlatformError, TERMINAL
 from .policy import native_codex_responses_external
 
@@ -417,7 +418,7 @@ class LeaseService:
             return self.id
         return execution_owner_key(workload_id=principal.workload_id, instance_id=instance_id)
 
-    def _authorize_current(self, session, job: Job, now: float) -> dict:
+    def _authorize_current(self, session, job: Job, now: float, *, starting: bool = False) -> dict:
         if not self._eligible_job(job):
             _fail("execution_scope_denied", 403, "Execution owner scope is not permitted")
         if job.cancel_requested:
@@ -433,6 +434,8 @@ class LeaseService:
                 _fail("repository_run_deadline", 409, "Repository-run deadline has expired")
         recipe = self.platform.authorize_existing_job(session, job)
         check_execution_binding(self.platform, session, job)
+        if not route_allowed(session, job.resolved, starting=starting):
+            _fail("authorization_revoked", 403, "Provider route is unavailable while the program ledger governs spending")
         return recipe
 
     def _journal(self, session, principal, instance_id, operation_id, *, kind, digest, now):
@@ -852,6 +855,10 @@ class LeaseService:
                     if pull_protocol == 2:
                         saw_profile_busy = True
                     continue
+                if not route_allowed(session, job.resolved, starting=True):
+                    if pull_protocol == 2:
+                        saw_profile_busy = True
+                    continue  # Leave it queued; jobs on other routes may still run.
                 try:
                     self._authorize_current(session, job, now)
                 except PlatformError as exc:
@@ -1034,7 +1041,7 @@ class LeaseService:
                 _fail("owner_unavailable", 503, "Execution owner state is unavailable")
             if job.cancel_requested:
                 _fail("cancelled", 409, "Execution was cancelled")
-            self._authorize_current(session, job, now)
+            self._authorize_current(session, job, now, starting=lease.phase == "reserved")
             if external_profile is not None:
                 self._agent_http_recipe(job)
             if job.status != "running" or job.lease_owner != owner or job.lease_until is None:

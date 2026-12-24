@@ -25,8 +25,10 @@ import uvicorn
 from .adapters import RuntimeFailure, model_verify, token_headers
 from .connector.helper import validate_body
 from .connector.protocol import BODY_LIMIT
+from .db import digest
 from .model_gateway_client import ModelGatewayInference
 from .policy import GO_ENDPOINT,go_endpoint_matches
+from .provider_effects import ProviderCall, micro_units
 from .repository_native_runtime import check_tools, check_response_tools, need
 from .repository_sessions import _unique_pairs
 
@@ -152,11 +154,33 @@ class Accounting:
         need(usage is not None and usage['input_tokens'] <= self.value['maximum_input_tokens']
              and usage['output_tokens'] <= self.value['maximum_output_tokens'],'external_execution_uncertain')
         if self.go is not None:return float(self.go_observation(usage)['charge_usd'])
-        amount = (Decimal(usage['input_tokens'])*self.input_rate +
-                  Decimal(usage['output_tokens'])*self.output_rate)/Decimal(1000000)
-        result = float(amount)
+        result = float(self._amount(usage))
         need(math.isfinite(result) and result >= 0,'external_execution_uncertain')
         return result
+
+    def _amount(self, usage):
+        return (Decimal(usage['input_tokens'])*self.input_rate +
+                Decimal(usage['output_tokens'])*self.output_rate)/Decimal(1000000)
+
+    def canonical_call(self, context, call_id, payload):
+        """Bind one request and its reviewed limits for the canonical owner."""
+        go = self.go is not None
+        return ProviderCall(call_id=call_id,job_id=context.job_id,attempt_id=context.attempt_id,
+            model_id=self.value['model_id'],request_digest=digest({'model':self.value['model_id'],'request':payload}),
+            maximum_input_tokens=self.value['maximum_input_tokens'],maximum_output_tokens=payload['max_output_tokens'],
+            usd_micro=micro_units(self.reservation),
+            allowance_micro=micro_units(self.allowance_reservation) if go else 0,
+            run_allowance_limit_micro=int(self.allowance_limit*1000000) if go else None)
+
+    def canonical_outcome(self, usage):
+        """Return the exact observed amounts, rounded up to micro-units."""
+        self.cost(usage)  # Refuses missing usage and usage above the reviewed limits.
+        if self.go is None:
+            return {'usd_micro':micro_units(self._amount(usage)),'allowance_micro':0,
+                    'observation':{'input_tokens':usage['input_tokens'],'output_tokens':usage['output_tokens']}}
+        observed = self.go_observation(usage)
+        return {'usd_micro':micro_units(Decimal(observed['charge_usd'])),
+                'allowance_micro':micro_units(Decimal(observed['allowance'])),'observation':observed}
 
     def go_observation(self,usage):
         need(self.go is not None and type(usage)is dict
@@ -253,16 +277,26 @@ class NativeInferenceBridge:
         async with self.serial:
             need(not self.failed,'native_inference_unavailable')
             self.authorization_check()
-            self.budget.acquire_slot(call_id)
-            self.accounting.reserve(self.budget,call_id)
+            canonical = (self.accounting.canonical_call(self.context,call_id,payload)
+                         if self.budget.governed() else None)
+            if canonical is not None:
+                # The owner's one record replaces both legacy records below.
+                self.budget.provider_owner.prepare(canonical)
+            else:
+                self.budget.acquire_slot(call_id)
+                self.accounting.reserve(self.budget,call_id)
             # From this point every failure retains the reservation/slot;
             # never replay an ambiguous provider operation or settle $0.
             result = await self.transport.responses(self.context.model,payload,self.authorization_check)
             self.authorization_check()
             check_response_tools(result.response,result.events)
             need(time.time() < self.context.deadline,'execution_timeout')
-            self.accounting.settle(self.budget,call_id,result.usage)
-            self.budget.release_slot(call_id)
+            if canonical is not None:
+                need(self.budget.provider_owner.settle(canonical,**self.accounting.canonical_outcome(result.usage))
+                     is True,'external_execution_uncertain')
+            else:
+                self.accounting.settle(self.budget,call_id,result.usage)
+                self.budget.release_slot(call_id)
             self.authorization_check()
             return Response(result.sse,media_type='text/event-stream',headers={'Cache-Control':'no-store'})
 

@@ -66,7 +66,8 @@ def _prepare_in_transaction(database, session, tables, *, scope_id, subject_id, 
                             call_id, slot_id, effect_key, idempotency_key, request_digest,
                             usd_micro, allowance_micro, observed_ms, valid_until_ms,
                             price_digest, meter_digest, permit_digest, source_code, issuer_code,
-                            source_identity_digest, context, aggregate_custody=None):
+                            source_identity_digest, context, aggregate_custody=None,
+                            lock_work_projections=False):
     """Atomically create synthetic accounting rows, without dispatch authority."""
     if not _owner_transaction_is_active(session):
         raise ValueError("owner transaction unavailable")
@@ -229,6 +230,8 @@ def _prepare_in_transaction(database, session, tables, *, scope_id, subject_id, 
                                .with_for_update()).first()
     if evidence is not None:
         raise ValueError("overflow evidence requires reconciliation")
+    if lock_work_projections:
+        _locked_scope_rows(session, tables["program_work_projection_bindings"], scope_id, ("call_id",))
     locked_links = [_locked(session, link_t, link_t.c.scope_id == scope_id,
                             link_t.c.batch_id == batch.batch_id, link_t.c.link_id == link.link_id)
                     for link in links]
