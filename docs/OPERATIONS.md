@@ -65,6 +65,46 @@ For an existing installation, add the workspace overlay to the saved overlay lis
 
 The console port is bound to loopback by default. Put a private TLS gateway in front of it for remote access, set the exact public origin and enable secure cookies. The Compose network arrangement is useful isolation between services; it is not advertised as the same evidence as a qualified cluster's Cilium/DNS policy.
 
+### Optional native Claude and OpenCode tool images
+
+The Dockerfile also supports the explicit `native-claude` and `native-opencode`
+worker image targets. They consume one independently reviewed Nix tool-only
+OCI supply image pinned by its complete repository digest. The tool supply
+must include the Nix store closure, `/bin/sovite-native-tool`, and
+`/share/sovite/native-tool-supply.json` using `sovite.native-tool-supply/v1`.
+The manifest binds the exact harness kind, version, Nix package root, executable
+and raw ELF payload paths and SHA-256 digests, and the closure registration
+SHA-256 reference. The build independently hashes the installed executable and
+payload, validates the source link and package layout, and retains the manifest.
+The OCI digest binds the complete input image. Review the Nix closure and its
+registration evidence with the supply artifact before choosing that digest.
+
+For example, set `NATIVE_TOOL_IMAGE` to the independently reviewed digest-pinned
+supply and `NATIVE_TOOL_VERSION` to its exact version. Preflight the reference
+before starting Docker's image resolver, then build the matching target.
+
+```bash
+python3 deploy/native_tool_supply.py validate-image "$NATIVE_TOOL_IMAGE" &&
+  docker build --target native-claude \
+  --build-arg NATIVE_TOOL_IMAGE="$NATIVE_TOOL_IMAGE" \
+  --build-arg NATIVE_TOOL_VERSION="$NATIVE_TOOL_VERSION" \
+  --tag sovite-native-claude:reviewed .
+```
+
+Use `--target native-opencode` with the separately reviewed OpenCode supply.
+Each build installs only its own command (`claude` or `opencode`) and verifies
+its exact version with a fresh temporary home, an explicit environment, no
+account credential, and build-time network disabled. The resulting image runs
+as the existing platform UID and carries the supply image/version labels and
+manifest at `/usr/local/share/sovite/native-tool-supply.json`.
+Deploy it through the existing fixed `sovite.harness_api:create_app` recipient
+configuration for the corresponding harness kind. Its readiness endpoint
+checks the binary and fixed configuration. Account enrollment, provider
+requests, workspace access, native permit revocation and guest/supervisor
+isolation all require independent deployment qualification before production
+use. The default runtime and native Codex stages do not depend on these
+optional supply stages.
+
 ## Provision Kubernetes
 
 Use `config/platform.kubernetes.yaml` with `deploy/examples/reference-values.yaml` for the complete reference profile. The reference enables the isolated native service and namespaced Kubernetes diagnostics. The site's values must supply the actual API server CIDRs, published control/native image references, private HTTPS origin, gateway selectors and storage classes where necessary. The empty API CIDR list intentionally fails rendering until the target is bound; the installer never guesses a production API address or grants cluster-admin.
@@ -735,3 +775,56 @@ evidence for that exact binding or keep admission held. Signing/importing
 records never clears recovery inhibits or resolves uncertain worker effects.
 Application rollout, issuer/key management and any real signing remain
 separately authorized operational work.
+
+
+### Candidate 0.1.27
+
+The integrated candidate includes timed route cohorts, signed scoped provider
+observations, the opt-in Vuoro budget transport, standalone independent model
+witness launchers and the bounded private Castle recipient protocol. Each
+external authority must be explicitly installed and independently qualified.
+The ordinary private control and worker startup remains independent of these
+optional authority components. Release archives carry source and chart version
+0.1.27; site commissioning requires immutable image pins and the reviewed
+installation-specific configuration.
+
+### Candidate 0.1.28
+
+The optional Keep owner supports durable material receipts and the separately
+enrolled Garage S3 backend with immutable, serialized owner write intents.
+The standalone route evidence attestor verifies separately signed qualification,
+entitlement and pricing facts before issuing complete scoped snapshots. The
+optional budget-dispatch transport binds each request to the exact independently
+enrolled scope and authenticates the dedicated Cloud adjunct. See
+`docs/operations/keep-owner.md` and `docs/private-owner-dispatch.md` for the
+configuration and operational qualification requirements.
+
+### Candidate 0.1.29
+
+The standalone OpenCode catalog collector can combine an actual bounded
+credential-free inventory or separately signed reviewed catalog evidence
+with an independent positive account entitlement assertion. It supplies
+signed route attestor facts for an explicit enrollment and expiry. See
+`docs/private-owner-dispatch.md` for the operational qualification.
+
+### Attested source releases
+
+Future version tags use the repository's `publish-release.yaml` workflow.
+The workflow requires the exact tagged commit on canonical main and all five
+CI jobs to pass. Two independent tracked-source builds must produce the same
+source archive and wheel, and an isolated locked installation must pass.
+The source manifest and wheel RECORD are independently verified, and the
+workflow attests the four release assets before publication. A retry of an
+incomplete draft verifies every existing asset and uploads only missing
+assets. A published release or mismatched draft requires operator review.
+
+### Candidate 0.1.30
+
+The optional private [direct C0 session owner](operations/direct-c0.md) supports
+fixed synthetic session admission, scoped leases and restart-safe occurrence
+replay, with protected input receipt issuance and an independently checked close.
+Use the enrolled installation profile and a separate protected owner store.
+Optional native Claude and OpenCode build targets consume the reviewed
+digest-pinned Nix tool supplies. Tool supply checks establish executable
+identity and readiness; provider access and separate guest credentials require
+site qualification.

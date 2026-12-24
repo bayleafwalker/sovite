@@ -44,6 +44,7 @@ class SessionOwnerError(PlatformError):
         messages = {
             "session_unavailable_hosted": "Interactive sessions require a private installation.",
             "supervisor_unavailable": "The private supervisor or scope owner is unavailable.",
+            "session_capability_blocked": "This recipient profile cannot establish the requested session operation.",
             "session_authority_stale": "The bound Job attempt is no longer authorized.",
             "session_binding_changed": "The task attempt or enrollment changed. Refresh and check its current binding.",
             "session_attempt_already_bound": "The worker attempt already has a session. Inspect its current status.",
@@ -146,8 +147,23 @@ class InteractiveSessionOwner:
             available = configured and self.supervisor.available() is True
         except Exception:
             available = False
-        return {"available": available, "configured": configured,
-                "reason": None if available else "Qualified private supervisor and owner scope are unavailable."}
+        result = {"available": available, "configured": configured,
+                  "reason": None if available else "Qualified private supervisor and owner scope are unavailable."}
+        if self._synthetic_recipient():
+            from .castle_protocol import CAPABILITY
+            result["recipient"] = copy.deepcopy(CAPABILITY)
+        return result
+
+    def _synthetic_recipient(self):
+        from .castle_protocol import PROFILE
+        return getattr(self.supervisor, "profile", None) == PROFILE
+
+    def _recipient_binding(self, job, binding):
+        if self._synthetic_recipient():
+            from .provider_effects import route_for
+            if (binding["input_class"] != "C0" or binding["checkpoint_class"] != "C0"
+                    or route_for(job.resolved) != "synthetic" or job.resolved.get("tools") != []):
+                _deny("session_capability_blocked", 403)
 
     def _require(self, platform, *, effect=False):
         capability = self.capability(platform)
@@ -173,7 +189,8 @@ class InteractiveSessionOwner:
             _deny("session_forbidden", 403)
         return job, session.get(WorkerExecutionLease, job_id, with_for_update=True)
 
-    def _binding(self, platform, session, job, lease, scope):
+    @staticmethod
+    def _binding(platform, session, job, lease, scope):
         service = RemoteExecution(platform)
         if lease is None:
             _deny("session_authority_stale", 403)
@@ -187,6 +204,11 @@ class InteractiveSessionOwner:
             elif (lease.workload_id != platform.settings.execution_workload_identity
                   or lease.instance_id != hashlib.sha256(job.lease_owner.encode()).hexdigest()):
                 _deny("session_authority_stale", 403)
+            from .direct_c0 import is_direct, scoped_lease, owner_id
+            if is_direct(session, job):
+                if job.lease_owner != owner_id(job.id):
+                    _deny("session_authority_stale", 403)
+                service.leases, _, _ = scoped_lease(platform, job.id)
             recipe = service.leases._authorize_current(session, job, time.time())
             if (any(job.resolved.get(key) != value for key, value in recipe.items())
                     or recipe["compute"]["id"] != platform.settings.compute_id
@@ -262,6 +284,7 @@ class InteractiveSessionOwner:
             _deny("session_forbidden", 403)
         try:
             current = self._binding(platform, session, job, lease, scope) == binding
+            self._recipient_binding(job, binding)
         except SessionOwnerError:
             current = False
         if effect and not current:
@@ -286,12 +309,25 @@ class InteractiveSessionOwner:
                 "pending_operation": None if pending is None else {key: pending[key] for key in ("operation_id", "operation", "attempt_id", "turn_id")},
                 "updated_at_ms": record["updated_at_ms"]}
 
+    def _owner_projection(self, session, record, current):
+        from .direct_c0 import is_direct
+        projection = self._projection(record, current)
+        job = session.get(Job, record["binding"]["job_id"])
+        if job is not None and is_direct(session, job):
+            projection["direct_c0"] = True
+        return projection
+
     def read(self, platform, *, principal_id, session_id):
         self._require(platform)
         with platform.db.sessions.begin() as session:
             platform.db.authority_lock(session)
             _, record = self._load(session, principal_id, session_id)
-            return self._projection(record, self._current(platform, session, record, effect=False))
+            projection = self._owner_projection(session, record, self._current(platform, session, record, effect=False))
+        if self._synthetic_recipient():
+            subject = {"principal_id": principal_id, "session_id": session_id,
+                       "binding_digest": record["binding_digest"], "attempt_id": record["attempt_id"]}
+            projection["runtime_observation"] = self.supervisor.observe_runtime(subject)
+        return projection
 
     def list(self, platform, *, principal_id, limit=100):
         self._require(platform)
@@ -311,7 +347,10 @@ class InteractiveSessionOwner:
                     if exc.status == 403:
                         continue
                     raise
-                results.append(self._projection(record, current))
+                projection = self._owner_projection(session, record, current)
+                if self._synthetic_recipient():
+                    projection["runtime_observation"] = "unobserved"
+                results.append(projection)
             return {"items": results}
 
     def open(self, platform, *, principal_id, idempotency_key, job_id, target_id,
@@ -330,10 +369,14 @@ class InteractiveSessionOwner:
                 _, prior = self._load(session, principal_id, sid)
                 if prior["open_digest"] != request_digest:
                     _deny("session_idempotency_conflict")
-                return self._projection(prior, self._current(platform, session, prior, effect=False))
+                return self._owner_projection(session, prior, self._current(platform, session, prior, effect=False))
             job, lease = self._job(session, job_id)
+            from .direct_c0 import is_direct
+            if is_direct(session, job) and idempotency_key != "direct-" + job.id:
+                _deny("session_forbidden", 403)
             scope = self._scope(session, job=job, lease=lease, principal_id=principal_id, target_id=target_id)
             binding = self._binding(platform, session, job, lease, scope)
+            self._recipient_binding(job, binding)
             if (binding["generation"] != expected_generation or binding["job_attempt"] != expected_attempt
                     or scope["enrollment_revision"] != enrollment_revision):
                 _deny("session_binding_changed")
@@ -347,7 +390,7 @@ class InteractiveSessionOwner:
             session.add(MetadataRow(key=_session_key(principal_id, sid), value=record))
             session.add(MetadataRow(key=_binding_key(binding), value={"session_id": sid, "binding_digest": record["binding_digest"]}))
             _audit(platform, session, record, "opened")
-            return self._projection(record, True)
+            return self._owner_projection(session, record, True)
 
     def _receipt(self, session, record, ref, *, kind, attempt_id, operation_id, data_class):
         binding = record["binding"]
@@ -380,6 +423,10 @@ class InteractiveSessionOwner:
                           operation_id=None, data_class=binding["input_class"])
 
     def _intent(self, platform, principal_id, session_id, expected_revision, operation, idempotency_key, input_receipt):
+        if self._synthetic_recipient():
+            from .castle_protocol import OPERATIONS
+            if operation not in OPERATIONS:
+                _deny("session_capability_blocked", 409)
         if (operation not in TRANSITIONS or not _id(idempotency_key) or type(expected_revision) is not int
                 or not 0 <= expected_revision <= MAX_OPERATIONS * 3
                 or ((operation == "turn") != (input_receipt is not None))):
@@ -405,7 +452,7 @@ class InteractiveSessionOwner:
                 if prior["status"] != "confirmed" and (record["pending"] is None or
                         prior != {**record["pending"], "status": record["state"]}):
                     _deny("session_state_invalid", 503)
-                return self._projection(record, True), None
+                return self._owner_projection(session, record, True), None
             if record["revision"] != expected_revision:
                 _deny("session_revision_conflict")
             if record["state"] not in TRANSITIONS[operation][0]:
@@ -469,6 +516,47 @@ class InteractiveSessionOwner:
                 return self._current(platform, session, record, effect=False)
         except Exception:
             return False
+
+    def recipient_permit(self, platform, request):
+        """Current read-only permit for the concrete private C0 receiver.
+
+        Does not call the remote recipient (which is the caller), renew a Job,
+        or establish new authority. Nonces and TTL bound its transport use.
+        """
+        from .castle_protocol import MAX_TTL_MS, valid_permit_body
+        self._private(platform)
+        if not self._synthetic_recipient() or self.scope_resolver is None or not valid_permit_body(request):
+            return 0
+        subject = request["identity"]
+        with platform.db.sessions() as session:
+            platform.db.authority_lock(session)
+            _, record = self._load(session, subject["principal_id"], subject["session_id"])
+            if record["binding_digest"] != subject["binding_digest"]:
+                return 0
+            pending = record["pending"]
+            if request["operation_id"] is not None:
+                # An uncertain owner operation can only be observed, even if
+                # the recipient has not yet seen its intent.
+                if (record["state"] != "pending" or pending["operation_id"] != request["operation_id"]
+                        or pending["attempt_id"] != subject["attempt_id"]):
+                    return 0
+                operation = self._supervisor_request(record)
+                from .castle_protocol import valid_operation
+                if not valid_operation(operation) or _hash(operation) != request["operation_digest"]:
+                    return 0
+                self._check_operation(platform, session, subject["principal_id"], operation)
+            else:
+                active = record["state"] == "active" and record["attempt_id"] == subject["attempt_id"]
+                executing = (record["state"] == "pending" and pending["attempt_id"] == subject["attempt_id"]
+                             and pending["operation"] in {"attach", "turn"})
+                if not (active or executing):
+                    return 0
+                self._current(platform, session, record, effect=True)
+                if executing:
+                    self._check_references(session, record, pending)
+            _, lease = self._job(session, record["binding"]["job_id"])
+            expires = min(lease.lease_until, lease.execution_deadline)
+        return max(0, min(MAX_TTL_MS, int((expires - time.time()) * 1000)))
 
     def _complete(self, platform, principal_id, operation, observed):
         with platform.db.sessions.begin() as session:

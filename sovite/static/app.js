@@ -121,7 +121,7 @@ async function api(path, options = {}) {
   return body;
 }
 function post(path, body) {return api(path,{method:"POST",body:JSON.stringify(body)});}
-function freshSessionUI(){return {selected:null,busy:false,error:"",needsRefresh:false,draft:{},epoch:0};}
+function freshSessionUI(){return {selected:null,busy:false,error:"",needsRefresh:false,draft:{},epoch:0,directKey:null,lastInput:null};}
 function expireSession() {
   if (!state.authenticated) return;
   state.authenticated = false;
@@ -308,24 +308,29 @@ function sessionDisabled(row){return state.sessionUI.busy||state.sessionUI.needs
 function sessionDetail(row) {
   if(!row)return empty("No sessions recorded","Open a session for an owner-approved started task attempt.","lock");
   const disabled=sessionDisabled(row),pending=row.pending_operation;
-  const actions=(SESSION_ACTIONS[row.state]||[]).map(operation=>`<button class="button small ${operation==="attach"||operation==="resume"?"primary":""}" data-action="session-transition" data-operation="${operation}" data-id="${esc(row.id)}"${disabled?" disabled":""}>${esc(titleCase(operation))}</button>`).join("");
+  const supported=state.data.sessions?.recipient?.operations;
+  const actions=(SESSION_ACTIONS[row.state]||[]).filter(operation=>!supported||supported.includes(operation)).map(operation=>`<button class="button small ${operation==="attach"||operation==="resume"?"primary":""}" data-action="session-transition" data-operation="${operation}" data-id="${esc(row.id)}"${disabled||(operation==="attach"&&row.state==="active"&&row.runtime_observation==="absent")?" disabled":""}>${esc(titleCase(operation))}</button>`).join("");
   const checkpoints=Array.isArray(row.checkpoint_refs)?row.checkpoint_refs:[];
   return `<div class="panel section-gap"><div class="panel-header"><div><h2>Session ${esc(shortId(row.id))}</h2><p class="subtitle">${esc(row.target_id)} · revision ${esc(row.revision)}</p></div><div class="session-actions">${pill(row.state)} <button class="button small" data-action="session-status" data-id="${esc(row.id)}"${state.sessionUI.busy?" disabled":""}>${icon("refresh",13)}Refresh status</button></div></div><div class="panel-body">
     ${row.authority_current!==true?`<div class="boundary-note warning">${icon("warning",16)}<span>Current owner authorization is unavailable. Session operations are refused.</span></div>`:""}
+    ${row.runtime_observation?`<div class="boundary-note ${row.runtime_observation==="resident"?"private":"warning"}">${icon("lock",16)}<span>Recipient observation ${esc(row.runtime_observation)}. Lifecycle state records the last acknowledged operation.</span></div>`:""}
     <dl class="kv-list"><dt>Job and worker attempt</dt><dd><code>${esc(row.job_id)}</code> · ${esc(row.job_attempt)}</dd><dt>Grant</dt><dd>${esc(row.grant_id)}</dd><dt>Generation</dt><dd><code>${esc(row.generation)}</code></dd><dt>Enrollment</dt><dd><code>${esc(row.enrollment_revision)}</code></dd><dt>Owner scope</dt><dd>${esc(row.scope_id)}</dd><dt>Input / checkpoint class</dt><dd>${esc(row.input_class)} / ${esc(row.checkpoint_class)}</dd><dt>Runtime attempt</dt><dd><code>${esc(row.attempt_id)}</code></dd><dt>Turn</dt><dd><code>${esc(row.turn_id||"No turn recorded")}</code></dd></dl>
     ${pending?`<div class="boundary-note warning section-gap session-operation-note">${icon("warning",16)}<span>${row.state==="unknown"?"Supervisor outcome is unknown.":"Supervisor operation is pending."} ${esc(titleCase(pending.operation))} · <code>${esc(pending.operation_id)}</code> · attempt <code>${esc(pending.attempt_id)}</code>. Reconcile this operation before further transitions.</span></div><div class="session-actions section-gap"><button class="button primary small" data-action="session-reconcile" data-id="${esc(row.id)}"${disabled?" disabled":""}>Reconcile operation</button></div>`:`<div class="session-actions section-gap">${actions}</div>`}
-    ${row.state==="active"&&!pending?`<form id="session-turn-form" class="section-gap" data-id="${esc(row.id)}"><h3>Submit protected turn</h3><div class="form-row"><div class="form-field"><label for="turn-receipt">Input receipt ID</label><input id="turn-receipt" name="receipt" maxlength="160" required${disabled?" disabled":""}></div><div class="form-field"><label for="turn-digest">Content SHA-256</label><input id="turn-digest" name="digest" pattern="sha256:[a-f0-9]{64}" maxlength="71" required placeholder="sha256:…"${disabled?" disabled":""}></div></div><p class="help">Use an owner-issued protected input receipt for this exact session and attempt.</p><button class="button primary small" type="submit"${disabled?" disabled":""}>Send turn</button></form>`:""}
+    ${row.state==="active"&&!pending&&row.direct_c0===true&&supported?.includes("turn")&&row.runtime_observation!=="absent"?`<div class="section-gap"><h3>Protected synthetic turn</h3><p class="help">The enrolled Keep owner issues the fixed C0 receipt for this exact session.</p><button class="button primary small" data-action="session-fixture-input" data-id="${esc(row.id)}"${disabled?" disabled":""}>Send synthetic C0 turn</button>${state.sessionUI.lastInput?.session_id===row.id?`<p class="help">Input receipt ${esc(state.sessionUI.lastInput.id)} · <code>${esc(state.sessionUI.lastInput.sha256)}</code></p>`:""}</div>`:""}
+    ${row.state==="active"&&!pending&&row.direct_c0!==true&&(!supported||supported.includes("turn"))&&row.runtime_observation!=="absent"?`<form id="session-turn-form" class="section-gap" data-id="${esc(row.id)}"><h3>Submit protected turn</h3><div class="form-row"><div class="form-field"><label for="turn-receipt">Input receipt ID</label><input id="turn-receipt" name="receipt" maxlength="160" required${disabled?" disabled":""}></div><div class="form-field"><label for="turn-digest">Content SHA-256</label><input id="turn-digest" name="digest" pattern="sha256:[a-f0-9]{64}" maxlength="71" required placeholder="sha256:…"${disabled?" disabled":""}></div></div><p class="help">Use an owner-issued protected input receipt for this exact session and attempt.</p><button class="button primary small" type="submit"${disabled?" disabled":""}>Send turn</button></form>`:""}
     <h3 class="section-gap">Checkpoint receipts</h3>${checkpoints.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>Receipt</th><th>SHA-256</th><th>Class / owner</th></tr></thead><tbody>${checkpoints.map(ref=>`<tr><td><code>${esc(ref.id)}</code></td><td><code>${esc(ref.sha256)}</code></td><td>${esc(ref.data_class)} · ${esc(ref.owner_id)}</td></tr>`).join("")}</tbody></table></div>`:`<p class="muted">No checkpoint receipt recorded.</p>`}
   </div></div>`;
 }
 function viewSessions() {
-  const capability=state.data.sessions||{},ui=state.sessionUI,rows=sessionRows();
+  const capability=state.data.sessions||{},ui=state.sessionUI,rows=sessionRows(),direct=capability.direct_c0;
   const available=capability.available===true&&!state.errors.sessions&&state.online&&!ui.busy;
   const running=jobs().filter(job=>job.status==="running"&&!job.cancel_requested&&job.attempts>0);
   return heading("Private work","Sessions","Open a private interactive session against an exact, currently admitted worker attempt. Protected state remains with its owner.")+
-    `<div class="panel"><div class="panel-header"><div><h2>Interactive supervisor</h2><p class="subtitle">Qualified owner scope and current execution authority govern lifecycle actions.</p></div>${pill(capability.available&&!state.errors.sessions?"available":"unavailable",capability.available&&!state.errors.sessions?"Available":"Unavailable")}</div><div class="panel-body">`+
-    (state.errors.sessions?`<div class="form-error" role="alert">${esc(state.errors.sessions.message)}</div>`:capability.available?`<div class="boundary-note private">${icon("lock",16)}<span>Owner adapter available. Select a started task and its exact target enrollment.</span></div>`:`<div class="boundary-note warning">${icon("warning",16)}<span>${esc(capability.reason||"Qualified private supervisor and owner scope are unavailable.")}</span></div>`)+
-    (capability.configured&&!state.errors.sessions?`<form id="session-open-form" class="section-gap"><div class="form-field"><label for="session-job">Started task attempt</label><select required name="job" id="session-job"${available?"":" disabled"}><option value="">Choose a running task</option>${running.map(job=>`<option value="${esc(job.id)}" data-generation="${esc(job.generation)}" data-attempt="${esc(job.attempts)}"${ui.draft.job===job.id?" selected":""}>${esc(job.grant_id)} · ${esc(shortId(job.id))} · attempt ${esc(job.attempts)}</option>`).join("")}</select></div><div class="form-row"><div class="form-field"><label for="session-target">Enrolled target ID</label><input id="session-target" name="target" maxlength="96" required value="${esc(ui.draft.target||"")}"${available?"":" disabled"}></div><div class="form-field"><label for="session-enrollment">Enrollment revision</label><input id="session-enrollment" name="enrollment" pattern="sha256:[a-f0-9]{64}" maxlength="71" placeholder="sha256:…" value="${esc(ui.draft.enrollment||"")}" required${available?"":" disabled"}></div></div><button class="button primary" type="submit"${available&&running.length?"":" disabled"}>Open session</button></form>`:"")+
+    `<div class="panel"><div class="panel-header"><div><h2>Interactive supervisor</h2><p class="subtitle">Qualified owner scope and current execution authority govern lifecycle actions.</p></div>${pill(capability.available&&!state.errors.sessions?"available":"unavailable",capability.available&&!state.errors.sessions?(capability.recipient?.profile==="synthetic-c0-v1"?"C0 fixture":"Available"):"Unavailable")}</div><div class="panel-body">`+
+    (state.errors.sessions?`<div class="form-error" role="alert">${esc(state.errors.sessions.message)}</div>`:capability.available?`<div class="boundary-note private">${icon("lock",16)}<span>${direct?"Owner adapter available for the enrolled synthetic C0 target.":"Owner adapter available. Select a started task and its exact target enrollment."}</span></div>`:`<div class="boundary-note warning">${icon("warning",16)}<span>${esc(capability.reason||"Qualified private supervisor and owner scope are unavailable.")}</span></div>`)+
+    (capability.recipient?.profile==="synthetic-c0-v1"?`<div class="boundary-note warning section-gap">${icon("warning",16)}<span>Synthetic C0 lifecycle qualification only. Terminal, inference, checkpoint and cold resume are unavailable. Turns verify receipt metadata.</span></div>`:"")+
+    (direct&&!state.errors.sessions?`<div class="section-gap"><h3>Start protected C0 session</h3><dl class="kv-list"><dt>Enrolled target</dt><dd>${esc(direct.target_id)}</dd><dt>Grant</dt><dd>${esc(direct.grant_id)}</dd><dt>Generation</dt><dd>${generationCode(direct.generation)}</dd></dl><button class="button primary" data-action="session-direct-start"${available&&direct.available?"":" disabled"}>${direct.occurrence?"Resume C0 occurrence":"Start synthetic C0 session"}</button>${direct.occurrence?`<p class="help">Recorded task ${esc(shortId(direct.occurrence.job_id))} · ${esc(direct.occurrence.status)}</p>`:""}</div>`:"")+
+    (capability.configured&&!direct&&!state.errors.sessions?`<form id="session-open-form" class="section-gap"><div class="form-field"><label for="session-job">Started task attempt</label><select required name="job" id="session-job"${available?"":" disabled"}><option value="">Choose a running task</option>${running.map(job=>`<option value="${esc(job.id)}" data-generation="${esc(job.generation)}" data-attempt="${esc(job.attempts)}"${ui.draft.job===job.id?" selected":""}>${esc(job.grant_id)} · ${esc(shortId(job.id))} · attempt ${esc(job.attempts)}</option>`).join("")}</select></div><div class="form-row"><div class="form-field"><label for="session-target">Enrolled target ID</label><input id="session-target" name="target" maxlength="96" required value="${esc(ui.draft.target||"")}"${available?"":" disabled"}></div><div class="form-field"><label for="session-enrollment">Enrollment revision</label><input id="session-enrollment" name="enrollment" pattern="sha256:[a-f0-9]{64}" maxlength="71" placeholder="sha256:…" value="${esc(ui.draft.enrollment||"")}" required${available?"":" disabled"}></div></div><button class="button primary" type="submit"${available&&running.length?"":" disabled"}>Open session</button></form>`:"")+
     (ui.error?`<p class="form-error" role="alert">${esc(ui.error)}</p>`:"")+`</div></div>`+
     (capability.configured&&!state.errors.sessions?(state.errors.sessionRecords?errorPanel("sessionRecords"):`<div class="panel section-gap"><div class="panel-header"><div><h2>Sessions</h2><p class="subtitle">Recently updated · up to 100</p></div><button class="button small" data-action="refresh">${icon("refresh",13)}Refresh</button></div>${rows.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>Session / target</th><th>Task</th><th>State</th><th>Authority</th></tr></thead><tbody>${rows.map(row=>`<tr><td>${linkButton("session-status",row.id,shortId(row.id))}<div class="row-subtitle">${esc(row.target_id)}</div></td><td>${esc(shortId(row.job_id))}</td><td>${pill(row.state)}</td><td>${pill(row.authority_current?"available":"unavailable")}</td></tr>`).join("")}</tbody></table></div>`:`<div class="panel-body muted">No authorized sessions recorded.</div>`}</div>${sessionDetail(sessionSelected())}`):"")+
     `<div class="boundary-note private section-gap">${icon("lock",16)}<span>Session operations and protected receipts require current, authenticated owner scope.</span></div>`;
@@ -348,6 +353,37 @@ async function openSession(form){
   try{const row=await post(SESSION_BASE,{...request,idempotency_key:await sessionKey(request)});if(ui!==state.sessionUI)return;mergeSession(row);ui.draft={};ui.needsRefresh=false;}
   catch(error){if(ui===state.sessionUI)ui.error=error.message;}
   finally{if(ui===state.sessionUI){ui.busy=false;renderSessionView();}}
+}
+async function startDirectSession(){
+  const ui=state.sessionUI,direct=state.data.sessions?.direct_c0;
+  if(ui.busy||!direct?.available)return;
+  const storageKey=`sovite.directC0.${direct.profile_revision}`;
+  let key=ui.directKey;
+  try{key=sessionStorage.getItem(storageKey)||key;}catch(_){}
+  if(!key){key=crypto.randomUUID();try{sessionStorage.setItem(storageKey,key);}catch(_){}}
+  ui.directKey=key;ui.epoch++;ui.busy=true;ui.error="";renderSessionView();
+  try{
+    const basis={expected_generation:direct.generation,profile_revision:direct.profile_revision};
+    const result=direct.occurrence?await post(`${SESSION_BASE}/direct-c0/resume`,{...basis,job_id:direct.occurrence.job_id}):await post(`${SESSION_BASE}/direct-c0`,{...basis,idempotency_key:key});
+    if(ui!==state.sessionUI)return;
+    if(result.session){mergeSession(result.session);ui.needsRefresh=false;}
+    else{ui.error=`Prior C0 occurrence ${result.state}. Task ${result.job_id}.`;}
+    if(result.state!=="held"){ui.directKey=null;try{sessionStorage.removeItem(storageKey);}catch(_){}}
+  }catch(error){if(ui===state.sessionUI)ui.error=error.message;}
+  finally{if(ui===state.sessionUI){ui.busy=false;renderSessionView();}}
+}
+async function sendFixtureInput(id){
+  const ui=state.sessionUI,row=sessionRows().find(item=>item.id===id);
+  if(!row||row.direct_c0!==true||sessionDisabled(row))return;
+  ui.epoch++;ui.busy=true;ui.error="";renderSessionView();
+  let ref;
+  try{
+    ref=await post(`${SESSION_BASE}/${encodeURIComponent(id)}/fixture-input`,{expected_revision:row.revision,idempotency_key:await sessionKey({id,revision:row.revision,kind:"c0-input"})});
+    if(ui!==state.sessionUI)return;
+    ui.lastInput={session_id:id,...ref};
+  }catch(error){if(ui===state.sessionUI)ui.error=error.message;}
+  finally{if(ui===state.sessionUI){ui.busy=false;renderSessionView();}}
+  if(ui===state.sessionUI&&ref)await sessionOperation(id,"turn",ref);
 }
 async function sessionOperation(id,operation,input=null){
   const ui=state.sessionUI,row=sessionRows().find(item=>item.id===id);
@@ -689,6 +725,7 @@ document.addEventListener("click",event=>{
     "route-more-revisions":loadMoreRouteRevisions,"route-more-names":loadMoreRoutePolicyNames,
     "route-download-preferences":downloadRoutePreferences,"route-preview-saved":()=>submitRoutePreview(null,true),
     "session-status":()=>sessionStatus(id),"session-transition":()=>sessionOperation(id,button.dataset.operation),"session-reconcile":()=>sessionOperation(id,"reconcile"),
+    "session-direct-start":()=>startDirectSession(),"session-fixture-input":()=>sendFixtureInput(id),
     "recipe-draft":()=>openDialog("recipe-draft"),"recipe-draft-edit":()=>{state.dialog.data=null;renderDialog();},"recipe-draft-download":downloadRecipeDraft,
     "run-recipe":()=>runRecipe(id,button),"pause-recipe":()=>openDialog("recipe-pause",id),"resume-recipe":()=>openDialog("recipe-resume",id),
     "new-job":()=>openDialog("new-job"),"new-job-for-grant":()=>{openDialog("new-job");state.dialog.grantId=id;renderDialog();},

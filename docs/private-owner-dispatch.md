@@ -130,3 +130,329 @@ resolver are absent. Deployment must supply and qualify those actual owner
 interfaces, including native recipient authorization and fault recovery. Keep
 application startup and the ordinary execution API independent of this private
 seam until those dependencies are available.
+
+`sovite.vuoro_commitment_budget.VuoroCommitmentBudget` is the public-source
+transport implementation for that seam. It requires an installed per-proof
+context resolver. Each result binds a budget, profile credential reference,
+explicit SSL context, HTTPS origin/environment, and owner-enrolled provider and
+budget route to the exact principal, workspace, repository, work item, run,
+attempt, lease and fence in the proof. A route is never inferred from saved user
+policy. The adapter uses the released `vuoro-client` invocation API with a
+custom TLS transport (no environment proxy trust and no redirects), performs
+the client's authenticated environment handshake, and does not expose bearer
+values.
+
+Reserve calls `budget.reservation.reserve-v1` with the coordinator reserve key
+as its Vuoro idempotency key and the decimal string work item ID. Only exact
+owner-confirmed 409 `insufficient-headroom` or `unknown-spend`, and 422
+`unknown-route`, become pre-effect refusals. Mark calls
+`budget.reservation.mark-dispatched-v1` with the exact reservation and stable
+dispatch key. Lost responses are reconciled only through
+`budget.reservation.operation-receipt-v1`, with no idempotency key on the read
+and the original operation key in its exact query. A scoped 404 means unknown;
+it never authorizes another reserve or mark. This source adapter remains
+uncomposed until an installed owner enrolls the real credentials, budget, scope,
+route, environment and TLS trust.
+
+The installed resolver binds each exact operation key and grant to durable owner enrollment. A receipt must confirm `held` for reserve or `dispatched` for mark and report `cancel_requested: false` before routing advances. This also applies to a successful write response, since replay may return a historical result. Missing receipts stay unknown.
+
+### Enrolled Vuoro Cloud budget dispatch
+
+An explicitly installed `CloudCommitmentBudgetContext` selects the optional
+Cloud adjunct instead of the direct owner client. Its `BudgetDispatchScope`
+represents the owner-managed `budget-dispatch-scope/v1` enrollment. The exact
+scope digest is carried in both authenticated occurrence and run proofs as
+`budget_dispatch_scope_digest`, and becomes part of the durable lineage and
+signed route-evidence scope. Proofs without this field retain their original
+lineage digests. The trusted proof resolver must verify the live lease ID and
+generation, the owner enrollment and the mapping from the local Sovite caller
+to the external principal. The installation must also enroll the precise
+execution grant and budget route. The external OAuth client/grant is bound
+separately because it is an identity of the Cloud resource, while the Sovite
+grant authorizes an execution route. No user policy supplies these bindings.
+The supported repository identifier must satisfy both the enrolled Cloud scope
+and the current Vuoro assertion verifier (`[a-z0-9][a-z0-9._-]{0,127}`).
+
+The context fixes the exact HTTPS MCP resource URI, dedicated CA PEM, AS
+issuer and Ed25519 public key/key ID, environment, credential reference and
+resolver, and optionally the qualified catalog revision. The resolver supplies
+an access token for that resource, client, grant, workspace, principal epoch
+and `vuoro:work.claim` scope. The transport verifies the signature and claims
+before sending; the Cloud resource independently checks current OAuth grant,
+workspace role, repository admission and mutation freeze, obtains a fresh
+owner authorization observation and rechecks the grant before issuing the
+body-bound dispatch assertion. The budget owner again checks current
+scope/enrollment/lease before any effect. No generic budget authority or
+access to status, cancel, finish or unrelated operations is required.
+
+The client sends `budget-dispatch-request/v1` only to the exact resource's
+`/budget-dispatch/v1` adjunct, with matching `X-Request-ID` and invocation
+correlation. TLS trust is restricted to the installed CA, proxy trust and
+redirects are disabled, and the response is bounded with an exact matching
+`invocation-result/v1` envelope. Stable reserve and mark keys and the
+receipt-only reconciliation rules above apply to both transports. A proof with
+an enrolled adjunct scope cannot select the direct-owner transport; an
+unavailable or ambiguous outcome leaves the attempt held for reconciliation.
+
+Deployment requires the released Vuoro budget owner and service with the
+explicit scoped verifier, the immutable budget-enabled owner composition,
+Cloud's opt-in adjunct release, an owner-managed enrollment and qualified
+resource path, and installed proof/context resolvers with independently
+provisioned exact access-token and TLS trust. Application startup remains
+independent of this optional composition.
+
+
+
+## Installed owner evidence snapshots
+
+`OwnerRouteEvidence` is an optional private Keep-side implementation of the
+coordinator's evidence resolver. Its installed enrollment binds a distinct
+Ed25519 public key, attestor ID, installation ID, principal, workspace,
+repository and allowed grant IDs. Exactly one attestor is enrolled for that
+scope; ambiguity or absent enrollment is refused. Hosted composition and
+ordinary operator policy edits have no publication path. The signing key and
+upstream account observations remain with the independent attestor.
+
+For an authenticated occurrence or its actual routed running Job proof, the
+attestor computes `route_evidence_scope(proof, input_class)`. The scope digest
+binds the authenticated run, attempt, invocation, logical occurrence, input
+class, generation, task digest, lease and fence. Raw task, lease and fence
+strings are not stored in the signed snapshot. The attestor supplies a complete
+signed `sovite.owner-route-evidence/v1` payload with installation, issuer,
+scope digest, generation, positive monotonic revision, observation/expiry
+epochs and a bounded list of candidates. Every candidate has the
+`TrustedRouteEvidence` fields plus distinct SHA-256 reference fields for the
+verified qualification, account entitlement and pricing observations. The
+attestor establishes these owner facts before signing. A model's structured
+release and class/family are owner-declared against the exact installed grant,
+model and harness. The resolver never parses model display strings.
+
+The whole canonical signed payload is stored under the existing database
+authority lock with an audit event. Identical replay at the same revision is
+idempotent. Stale and differing same-revision snapshots are refused. A higher
+revision replaces the complete candidate set. An omission or empty set
+revokes prior evidence. Invalid signatures, expiry, owner scope loss, new
+configuration, grant inhibition or changed runtime binding fail closed. An
+admitted occurrence cannot change its reserved quote or route identity when
+new observations arrive.
+
+The fixture establishes these boundaries using the existing real dispatch
+coordinator, scoped lease service and SQLite/PostgreSQL owner transactions.
+The deployed attestor, signed observation collection from provider account
+and harness owners, and production credential enrollment are separate
+installation requirements. The optional store issues no provider or budget
+requests by itself.
+## Independent route evidence attestor
+
+`RouteEvidenceAttestor` and the `sovite-route-evidence-attestor` command
+implement the producer side of the private snapshot contract. Keep installs
+the attestor as a separate owner process with its own Ed25519 signing key.
+Its enrollment binds one installation, principal, workspace, repository and
+set of grants. Upstream issuers have explicit public-key enrollments, exactly
+one role per key, a validity interval, a bounded fact lifetime and a subset of
+those grants. The attestor key and all fact issuer keys must be distinct.
+There is no provider lookup, account login or credential resolver in this
+producer.
+
+Each upstream fact is a closed JSON object with `payload` and an Ed25519
+`signature` (standard base64 of the signature over `sovite.db.canonical(payload)`).
+The payload has exactly these fields:
+
+- `schema` (`sovite.route-fact/v1`), `installation_id`, `issuer_id`, `role`.
+- `scope_digest`, computed using `route_evidence_scope`, and the exact installed
+  `generation`.
+- `observed_at`, `expires_at` (UTC epochs).
+- `route`, containing `grant_id`, `model_id`, `provider_model`, `model_adapter`,
+  `model_family`, `model_class`, `harness_id`, `harness_capabilities` (array),
+  `provider`, and `release` (null or a structured
+  `[major, minor, patch, [prerelease]]` value).
+- `fact`, with exactly the fields for the issuer's enrolled role.
+
+| Role | Required fact fields |
+| --- | --- |
+| `qualification` | `qualified` (true), `evidence_ref` |
+| `entitlement` | `account_entitled` (true), `model_available` (true), `evidence_ref` |
+| `pricing` | `billing_basis`, `hold_amount` (bounded positive decimal string), `evidence_ref`, `offer` |
+
+`evidence_ref` is a `sha256:`-prefixed digest referring to the upstream
+issuer's retained qualification, account observation or price quote. The
+qualification issuer must have established the current exact deployment,
+model and harness qualification. Generic deployment qualification alone cannot
+supply model-family, account or quote facts. The account issuer must have
+verified availability and entitlement in the enrolled principal's account.
+The pricing issuer must have established the exact conservative reservation
+amount on the stated billing basis. If the quote uses a time-limited offer,
+`offer` is the closed object with `kind: unit_cost_reduction`, integer
+`reduction_percent` (1–100), `provenance` (SHA-256 reference), exact matching
+`billing_basis`, `observed_at`, and `expires_at`. An ordinary quote has
+`offer: null`. A reduction percentage supplies context for an already
+established quote. The producer preserves the signed hold amount verbatim and
+does not calculate a discount or infer a price.
+
+For each enrolled grant the attestor requires exactly one valid positive fact
+from each role. Missing, duplicated, stale, unqualified, conflicting or
+incorrectly signed facts omit that grant. The three roles must attest the same
+exact route object. The producer validates the reviewed private bundle and its
+generation, normal recipe authorization and exact installed model and harness.
+The snapshot references are digests of the three exact signed fact envelopes.
+The producer emits candidates sorted by grant, a complete empty snapshot if
+none qualify, and an expiry no later than the earliest candidate fact, issuer,
+offer or snapshot lifetime. Keys, raw upstream evidence, task content and
+account or lease secrets are absent from this payload. The enrolled receiver
+must still authenticate the live occurrence or run and apply its own current
+qualification, grant, inhibition and execution fences before accepting it.
+
+The independent CLI takes five explicit paths:
+
+```sh
+sovite-route-evidence-attestor \
+  --enrollment /owner/enrollment.json \
+  --private-key /owner/private/attestor.pem \
+  --bundle /owner/reviewed-bundle.yaml \
+  --request /owner/request.json \
+  --output /owner/out/snapshot.json
+```
+
+The public enrollment document has exactly `schema`
+(`sovite.route-attestor-enrollment/v1`), `installation_id`, `attestor`
+and `fact_issuers`. The latter entries use the fields of
+`RouteEvidenceEnrollment` and `RouteFactIssuer` respectively, with public keys
+encoded as Ed25519 PEM strings and grant IDs as JSON arrays. The request has
+exactly `schema` (`sovite.route-attestation-request/v1`), `proof_kind`
+(`occurrence` or `run`), `proof` (the complete corresponding owner proof
+fields), `input_class`, `revision`, `facts`, and `selected_grant_id`. An
+occurrence snapshot covers the whole enrollment and uses
+`selected_grant_id: null`. A run snapshot is restricted to the exact admitted
+grant supplied by the owner. The receiving store validates that grant against
+the running Job. The private key file must be a regular owner-only file and
+the output path must be new. A nonzero exit means no snapshot should be
+published. The CLI has no network operations or publication side effects.
+
+Keep must obtain the authenticated owner proof through its owner integration,
+allocate revisions against the durable store, retain the signed upstream
+facts under its evidence retention policy, and submit the generated
+snapshot through the existing owner publication seam. CLI input files must
+remain in that independent owner boundary. This source implementation does
+not enroll provider accounts or install upstream signers, and the static
+fact collection fixture does not establish any live provider or offer
+availability.
+
+## OpenCode catalog and account dependency
+
+`OpenCodeEntitlementCollector` fills the attestor's entitlement role in a
+separate owner process. It accepts a reviewed private bundle and authenticated
+owner scope with a closed, independently authorized account evidence input.
+Only native OpenCode Go recipes with the exact installed model, harness,
+capabilities, provider selector and explicit harness version are considered.
+The collector does not infer a provider model, a model family, release class,
+billing offer, price, remaining quota or execution qualification.
+
+The enrolled operator chooses exactly one catalog source:
+
+- `opencode-models` runs the explicitly reviewed, SHA-256-pinned, read-only
+  executable at its exact expected version. The collector accepts the measured
+  `opencode v<version>` protocol and runs only
+  `opencode --standalone --log-level none models`. The process has a new
+  temporary working directory and home, no inherited environment credentials,
+  no user or project configuration, and no injected provider or model
+  configuration. Both subprocess stages share a bounded timeout. Output is
+  bounded to a closed list of exact provider/model identifiers. Malformed
+  output, a version or executable mismatch, interruption or a failed process
+  refuses the collection. Unlisted selectors yield no entitlement fact.
+- `reviewed-catalog` accepts a separately enrolled catalog authority's signed
+  positive evidence for the exact selector, route, account and harness version.
+  This source is explicitly selected at installation. It is suitable when the
+  provider-owned catalog must be reviewed independently of the standalone
+  CLI inventory. This evidence is an owner assertion referencing the retained
+  catalog observation. The collector makes no claim to have contacted the
+  provider or executed its CLI in this mode.
+
+The model inventory is not an entitlement test. In particular, the native
+OpenCode Go adapter configures its selected model explicitly. Listing a
+self-declared model through that configuration cannot establish provider
+availability. The independent account issuer must positively establish both
+account entitlement and model availability under its enrolled account.
+The qualification and pricing issuers remain separate from this collector.
+
+### Closed source receipts
+
+A source issuer has an explicitly installed Ed25519 public key, unique issuer
+ID, role (`account` or `catalog`), principal, workspace, repository, grant IDs,
+`account_ref` (SHA-256 digest referring to the enrolled account), key-validity
+interval and bounded `max_ttl_seconds`. The collector's entitlement signing
+authority is a distinct installed `RouteFactIssuer` with role
+`entitlement`. Its private key, the account key and a reviewed catalog key
+must be distinct.
+
+Each source receipt has exactly `payload` and `signature`, signed over
+`sovite.db.canonical(payload)` using Ed25519 with a standard base64 signature.
+The payload fields are `schema` (`sovite.opencode-catalog-source/v1`),
+`installation_id`, `issuer_id`, `role`, `account_ref`, `scope_digest`,
+`generation`, `observed_at`, `expires_at`, `route` (the same exact route
+object used by the attestor's fact contract), and `fact`.
+
+| Source role | Exact fact fields |
+| --- | --- |
+| `account` | `account_entitled` (true), `model_available` (true), `selector`, `evidence_ref` |
+| `catalog` | `catalog_present` (true), `selector`, `harness_version`, `evidence_ref` |
+
+The `selector` is the exact native adapter selector
+`opencode-go/<provider_model>`. The `evidence_ref` is a SHA-256 reference to
+the issuer's retained account or independently reviewed catalog evidence.
+Signatures, account and owner scope, generation, expiry, exact route agreement
+and reviewed bundle authorization must all be current. Missing, negative,
+duplicated, conflicting or stale evidence produces no fact for that grant.
+No catalog source is an automatic fallback for another.
+
+### Collection interface
+
+```sh
+sovite-opencode-catalog \
+  --enrollment /owner/catalog-enrollment.json \
+  --private-key /owner/private/entitlement.pem \
+  --bundle /owner/reviewed-bundle.yaml \
+  --request /owner/catalog-request.json \
+  --output /owner/out/catalog-collection.json
+```
+
+The enrollment contains exactly `schema`
+(`sovite.opencode-catalog-enrollment/v1`), `installation_id`, `fact_issuer`,
+`account_issuer` and `catalog`. The issuer objects have the explicit
+`RouteFactIssuer` or `CatalogSourceEnrollment` fields, with PEM public key
+strings and grant ID arrays. The catalog object is strictly one of:
+
+- `{"kind":"opencode-models","installation":{...}}`, with
+  `executable` (absolute, read-only executable path), `executable_sha256`,
+  `version`, `timeout_seconds` and `max_age_seconds`.
+- `{"kind":"reviewed-catalog","issuer":{...}}`, with the complete second
+  `CatalogSourceEnrollment` for the same account.
+
+The request contains exactly `schema` (`sovite.opencode-catalog-request/v1`),
+`proof_kind`, `proof` (complete occurrence or run fields), `input_class`,
+`receipts` (the signed source envelopes), and `selected_grant_id` (null for
+an occurrence and exact admitted grant for a run). A reviewed-catalog
+enrollment requires both source receipts. A command enrollment requires the
+account receipt and refuses an unexpected reviewed-catalog receipt.
+
+The output is a new owner-only `sovite.opencode-catalog-collection/v1` JSON
+file identifying the selected mode and collection state, a list of compatible
+signed `sovite.route-fact/v1` entitlement facts, their retained evidence objects
+and the bounded model inventory observation for the command mode if it ran.
+Each fact's expiry is clipped to the current account, catalog and issuer
+lifetimes. Its `evidence_ref` hashes the corresponding evidence object in this
+output, which records the exact source receipt and observation digests.
+Retain the output and signed source inputs in the independent owner's
+evidence store. Pass only the signed `facts` alongside independently verified
+qualification and pricing facts to the existing route evidence attestor.
+The receiving owner still authenticates the live occurrence and enforces
+the ordinary route and budget admission.
+
+The Linux command adapter uses a private subprocess group and separate temporary
+configuration. Commission it with an independently installed immutable binary
+and a metadata-only owner environment with loopback access for its standalone
+server. Do not mount real agent workspaces, account credentials or other
+owner secrets into that subprocess. The input/output owner boundary and
+actual catalog/account issuer enrollment remain deployment requirements.
+The reviewed source may be used for newer catalog models once an independently
+authorized catalog issuer has gathered and signed the actual positive evidence.
+There is no Claude or Codex model API collector in this increment.

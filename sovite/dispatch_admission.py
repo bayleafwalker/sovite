@@ -6,12 +6,11 @@ binds the resulting Job and occurrence journal atomically.
 """
 from __future__ import annotations
 
-from dataclasses import asdict
 from .db import BindingState, Job, MetadataRow, digest
 from .provider_effects import route_allowed
 from .dispatch_coordinator import (
     DispatchRefused, DispatchUncertain, OwnerOccurrenceProof,
-    _matches, _priority, _release_key, evidence_identity, exact_evidence, check_live_job_fence,
+    _matches, _priority, _release_key, evidence_identity, exact_evidence, check_live_job_fence, proof_digest,
 )
 from .route_policy_store import read_policy
 from .route_policy import trial_exclusion
@@ -24,11 +23,14 @@ _RUN_FIELDS = ("occurrence_id", "run_id", "attempt_id", "invocation_id", "work_i
 
 
 def _run_identity(proof):
-    return digest({field: getattr(proof, field) for field in _RUN_FIELDS})
+    values = {field: getattr(proof, field) for field in _RUN_FIELDS}
+    if proof.budget_dispatch_scope_digest is not None:
+        values["budget_dispatch_scope_digest"] = proof.budget_dispatch_scope_digest
+    return digest(values)
 
 
 def _lineage(proof):
-    return {"proof_digest": digest(asdict(proof)), "run_identity_digest": _run_identity(proof),
+    return {"proof_digest": proof_digest(proof), "run_identity_digest": _run_identity(proof),
             "generation": proof.generation, "principal_id": proof.principal_id,
             "task_digest": proof.task_digest, "input_class": proof.input_class, "is_operator": proof.is_operator}
 
