@@ -291,7 +291,7 @@ function viewRecipes() {
   }).join("");
   const history=occurrences.map(o=>`<tr><td>${linkButton("open-job",o.job.id,shortId(o.job.id))}<div class="row-subtitle">${esc(o.recipe_id)}</div></td><td>${esc(titleCase(o.trigger))}<div class="row-subtitle">${esc(o.trigger_id)}</div></td><td>${esc(o.target_id)}<div class="row-subtitle">${safeCode(o.source_revision||"Unknown source")}</div></td><td>${pill(o.job.status)}</td><td>${esc(fullTime(o.job.created_at))}</td></tr>`).join("");
   return heading("Durable execution","Recipes","Run configured tasks manually, on a daily UTC schedule, or from an authorized event.",
-    `<a class="button" href="#routes">${icon("routes",16)}Preview route policy</a>`)+
+    `<a class="button" href="#routes">${icon("routes",16)}Preview route policy</a><button class="button primary" data-action="recipe-draft"${disabled||data?.availability==="unavailable"?" disabled":""}>${icon("plus",16)}Draft recipe</button>`)+
     `<p class="muted route-generation">Occurrences use the fixed grant in the active recipe revision. Route preview explores alternatives independently.</p>`+
     (state.errors.recipes?errorPanel("recipes"):`<div class="boundary-note">${icon("clock",16)}<span>${data?.availability==="unavailable"?"Recipes require a private installation.":data?.scheduler_enabled?"Daily scheduler enabled. Earlier missed days are skipped.":"Built-in daily scheduler disabled. Authorized trigger submissions remain available."}</span></div>`+
     (recipes.length?`<div class="panel section-gap"><div class="table-wrap"><table class="data-table"><thead><tr><th>Recipe / revision</th><th>Declared target</th><th>Trigger</th><th>Admission / route</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div></div>`:empty("No recipes configured","Activate a bundle declaring a recipe and its fixed target and flow grant.","clock"))+
@@ -330,6 +330,7 @@ function openDialog(kind,id = null,category = null) {
   state.dialogTrigger=document.activeElement;
   state.dialog={kind,id,category,data:null,artifact:null,artifactOpen:false,busy:false};
   if(kind==="recipe-pause"||kind==="recipe-resume")state.dialog.recipe=recipeItems().find(r=>r.id===id);
+  if(kind==="recipe-draft")state.dialog.generation=state.overview?.generation;
   renderDialog();
   if (kind==="job") loadJob(id);
   setTimeout(()=>$("#dialog-root [autofocus]")?.focus()||$("#dialog-root .dialog")?.focus(),0);
@@ -348,7 +349,7 @@ function renderDialog() {
   const dialog=state.dialog;
   if (!dialog) return;
   document.body.classList.add("dialog-open");
-  const renderers={"new-job":newJobDialog,job:jobDialog,grant:grantDialog,component:componentDialog,receipt:receiptDialog,qualification:qualificationDialog,audit:auditDialog,inhibit:reasonDialog,resume:reasonDialog,"recipe-pause":recipeReasonDialog,"recipe-resume":recipeReasonDialog};
+  const renderers={"new-job":newJobDialog,job:jobDialog,grant:grantDialog,component:componentDialog,receipt:receiptDialog,qualification:qualificationDialog,audit:auditDialog,inhibit:reasonDialog,resume:reasonDialog,"recipe-pause":recipeReasonDialog,"recipe-resume":recipeReasonDialog,"recipe-draft":recipeDraftDialog};
   $("#dialog-root").innerHTML=(renderers[dialog.kind]||componentDialog)(dialog);
 }
 function newJobDialog(dialog) {
@@ -419,6 +420,40 @@ function reasonDialog(dialog) {
   const inhibit=dialog.kind==="inhibit",grant=grantItems().find(g=>g.id===dialog.id);
   return dialogFrame({eyebrow:"Runtime authority",title:inhibit?"Inhibit this flow grant?":"Clear the runtime inhibit?",subtitle:rowLabel(grant||{id:dialog.id}),modal:true,body:
     `<div class="boundary-note ${inhibit?"warning":""}">${icon(inhibit?"pause":"grants",16)}<span>${inhibit?"This denies new dispatch and result release for this grant. Active jobs receive cancellation intent. It does not change the desired configuration.":"This removes the runtime deny. The grant must still be enabled in the current bundle and satisfy the installation’s qualification rule."}</span></div><form id="reason-form"><div class="form-error" id="reason-error" role="alert"></div><div class="form-field"><label for="authority-reason">Operational reason</label><textarea id="authority-reason" name="reason" rows="3" minlength="3" maxlength="500" required autofocus placeholder="Record why authority is changing…"></textarea><p class="help">This reason is retained as operational metadata. Do not include task content, credentials, or sensitive production data.</p></div></form>`,footer:`<button class="button" data-action="close-dialog">Cancel</button><button class="button ${inhibit?"danger":"primary"}" type="submit" form="reason-form">${icon(inhibit?"pause":"play",14)}${inhibit?"Inhibit grant":"Clear inhibit"}</button>`});
+}
+
+function recipeDraftDialog(dialog) {
+  const draft=dialog.recipeDraft||{},result=dialog.data;
+  if(result){
+    const fragment={operator_recipes:[result.recipe]};
+    return dialogFrame({eyebrow:"Recipe configuration",title:"Validated recipe draft",wide:true,body:
+      `<div class="boundary-note private">${icon("check",16)}<span>${result.action==="replace"?"This draft would replace the existing named recipe.":"This draft would add a recipe."} The active bundle, schedule and jobs are unchanged. The target remains a declared enrollment reference.</span></div><section class="dialog-section">${kv([["Base generation",generationCode(result.expected_generation,true)],["Recipe revision",generationCode(result.recipe_revision,true)],["Target observation",esc(result.target_observation)]])}</section><p class="muted">Insert or replace this entry in the existing operator_recipes list and use the normal Git and CLI bundle validation and activation workflow. Retain other entries.</p><div class="receipt-projection section-gap"><div class="projection-header">${icon("package",14)}Recipe configuration fragment</div><pre>${esc(pretty(fragment))}</pre></div>`,footer:`<button class="button" data-action="recipe-draft-edit">Back to edit</button><button class="button primary" data-action="recipe-draft-download">${icon("download",16)}Download recipe JSON</button>`});
+  }
+  const grants=grantItems().filter(grant=>!grant.workflow_only&&grant.enabled!==false);
+  const targets=[...new Set(recipeItems().map(recipe=>recipe.target?.id).filter(Boolean))];
+  return dialogFrame({eyebrow:"Recipe configuration",title:"Draft a recipe",wide:true,body:
+    `<div class="boundary-note private">${icon("info",16)}<span>Validate a proposed definition against the current bundle and export a configuration fragment for Git or CLI use. Validation performs no activation, scheduling or execution.</span></div><form id="recipe-draft-form"><div class="form-error" id="recipe-draft-error" role="alert"></div><div class="form-row"><div class="form-field"><label for="draft-recipe-id">Recipe ID</label><input id="draft-recipe-id" name="recipe_id" value="${esc(draft.id||"")}" maxlength="96" required autofocus placeholder="update-review"></div><div class="form-field"><label for="draft-recipe-name">Name <span class="optional">optional</span></label><input id="draft-recipe-name" name="name" value="${esc(draft.name||"")}" maxlength="16000"></div></div><div class="form-field"><label for="draft-recipe-grant">Direct flow grant</label><select id="draft-recipe-grant" name="grant_id" required><option value="">Choose a grant</option>${grants.map(grant=>`<option value="${esc(grant.id)}"${grant.id===draft.grant_id?" selected":""}>${esc(rowLabel(grant))} (${esc(grant.id)})</option>`).join("")}</select><p class="help">Occurrences use this fixed grant.</p></div><div class="form-field"><label for="draft-recipe-class">Input class</label><select id="draft-recipe-class" name="input_class" required><option value="">Choose the task data class</option>${catalogItems("data_classes").map(item=>`<option value="${esc(item.id)}"${draft.input_class===item.id?" selected":""}>${esc(item.id)} · ${esc(item.name||`rank ${item.rank}`)}</option>`).join("")}</select></div><div class="form-field"><label for="draft-recipe-target">Declared target ID</label><input id="draft-recipe-target" name="target_id" value="${esc(draft.target?.id||"")}" list="draft-recipe-targets" maxlength="96" required><datalist id="draft-recipe-targets">${targets.map(id=>`<option value="${esc(id)}"></option>`).join("")}</datalist><p class="help">Use an exact target enrollment reference from its owner. The list shows references already declared in the recipe bundle.</p></div><div class="form-field"><label for="draft-recipe-enrollment">Target enrollment revision</label><input id="draft-recipe-enrollment" name="enrollment_revision" value="${esc(draft.target?.enrollment_revision||"")}" maxlength="71" required placeholder="sha256:…"></div><div class="form-field"><label for="draft-recipe-source">Git source revision <span class="optional">optional</span></label><input id="draft-recipe-source" name="source_revision" value="${esc(draft.source_revision||"")}" maxlength="64" placeholder="Full commit hash"></div><div class="form-field"><label for="draft-recipe-task">Task instructions</label><textarea id="draft-recipe-task" name="task" rows="5" maxlength="16000" required>${esc(draft.task||"")}</textarea><p class="help">This text becomes part of the versioned recipe configuration. Use appropriate data classification and omit credentials.</p></div><div class="form-field"><label for="draft-recipe-schedule">Daily UTC schedule <span class="optional">optional</span></label><input id="draft-recipe-schedule" name="schedule_utc" type="time" step="60" value="${esc(draft.schedule_utc||"")}"></div><label class="route-recipe-checkbox"><input type="checkbox" name="event_enabled"${draft.event_enabled?" checked":""}> Enable authorized event triggers</label></form>`,footer:`<button class="button" data-action="close-dialog">Cancel</button><button class="button primary" type="submit" form="recipe-draft-form"${!grants.length?" disabled":""}>Validate draft</button>`});
+}
+async function submitRecipeDraft(form) {
+  const dialog=state.dialog,fields=form.elements;
+  if(!dialog||dialog.kind!=="recipe-draft"||dialog.busy)return;
+  const draft={id:fields.recipe_id.value.trim(),grant_id:fields.grant_id.value,input_class:fields.input_class.value,
+    target:{id:fields.target_id.value.trim(),enrollment_revision:fields.enrollment_revision.value.trim()},task:fields.task.value,
+    event_enabled:fields.event_enabled.checked};
+  for(const key of ["name","source_revision","schedule_utc"]){if(fields[key].value.trim())draft[key]=fields[key].value.trim();}
+  dialog.recipeDraft=draft;dialog.busy=true;
+  const button=$('button[form="recipe-draft-form"]'),errorBox=$("#recipe-draft-error");button.disabled=true;errorBox.textContent="";
+  try {
+    const result=await post("/api/operator-recipes/validate",{recipe:draft,expected_generation:dialog.generation});
+    if(state.dialog===dialog){dialog.data=result;renderDialog();}
+  }catch(error){if(state.dialog===dialog&&errorBox.isConnected)errorBox.textContent=error.message;else notify(error.message,true);}
+  finally{if(state.dialog===dialog){dialog.busy=false;if(button.isConnected)button.disabled=false;}}
+}
+function downloadRecipeDraft() {
+  const result=state.dialog?.data;if(!result?.valid||!result.recipe)return;
+  const blob=new Blob([pretty({operator_recipes:[result.recipe]})+"\n"],{type:"application/json"});
+  const url=URL.createObjectURL(blob),anchor=document.createElement("a");anchor.href=url;anchor.download=`sovite-recipe-${result.recipe.id}.json`;
+  anchor.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
 
 function recipeReasonDialog(dialog) {
@@ -584,6 +619,7 @@ document.addEventListener("click",event=>{
     "route-load-current":()=>loadStoredPolicy(),"route-load-revision":()=>loadStoredPolicy($("#stored-route-revision")?.value),
     "route-more-revisions":loadMoreRouteRevisions,"route-more-names":loadMoreRoutePolicyNames,
     "route-download-preferences":downloadRoutePreferences,"route-preview-saved":()=>submitRoutePreview(null,true),
+    "recipe-draft":()=>openDialog("recipe-draft"),"recipe-draft-edit":()=>{state.dialog.data=null;renderDialog();},"recipe-draft-download":downloadRecipeDraft,
     "run-recipe":()=>runRecipe(id,button),"pause-recipe":()=>openDialog("recipe-pause",id),"resume-recipe":()=>openDialog("recipe-resume",id),
     "new-job":()=>openDialog("new-job"),"new-job-for-grant":()=>{openDialog("new-job");state.dialog.grantId=id;renderDialog();},
     "open-job":()=>openDialog("job",id),"refresh-job":()=>{if(state.dialog?.id)loadJob(state.dialog.id);},
@@ -599,7 +635,7 @@ document.addEventListener("click",event=>{
 });
 document.addEventListener("submit",event=>{
   const handlers={"login-form":submitLogin,"new-job-form":submitJob,"reason-form":submitReason,"recipe-reason-form":submitRecipeReason,"route-add-form":addRoute,"route-window-form":setRouteWindow,
-    "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview,"route-policy-save-form":saveStoredPolicy};
+    "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview,"route-policy-save-form":saveStoredPolicy,"recipe-draft-form":submitRecipeDraft};
   const handler=handlers[event.target.id];if(handler){event.preventDefault();Promise.resolve().then(()=>handler(event.target)).catch(error=>notify(error.message,true));}
 });
 document.addEventListener("input",event=>{
@@ -609,6 +645,10 @@ document.addEventListener("input",event=>{
   if(route){state.search[route]=event.target.value;renderPage(true);}
 });
 document.addEventListener("change",event=>{
+  if(event.target.id==="draft-recipe-target"){
+    const matching=new Set(recipeItems().filter(item=>item.target?.id===event.target.value).map(item=>item.target.enrollment_revision));
+    const revision=$("#draft-recipe-enrollment");if(revision&&!revision.value&&matching.size===1)revision.value=[...matching][0];return;
+  }
   if(event.target.id==="route-input-class"){state.routePolicy.inputClass=event.target.value;replaceRouteDraft(state.routePolicy.text);return;}
   if(event.target.id==="route-policy-file"){loadRoutePolicy(event.target.files?.[0]);event.target.value="";return;}
   if(event.target.dataset.filter){state.filters[event.target.dataset.filter]=event.target.value;renderPage(true);}

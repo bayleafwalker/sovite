@@ -218,6 +218,8 @@ operator_recipes:
     event_enabled: true
 ```
 
+The operator console offers **Draft recipe**. `POST /api/operator-recipes/validate` accepts `{recipe,expected_generation}` under private operator authority. It validates one new or replacement definition against a copy of the exact active bundle and returns the recipe, revision digest and `preview_only: true`. Stale generation returns 409 and invalid configuration returns 422. It performs no activation, schedule or task admission. The downloaded JSON fragment is for inserting or replacing the entry in the existing version-controlled `operator_recipes` list. Run the existing bundle validation and activation workflow after reviewing the change; the target enrollment reference remains a declared identity until its resource owner observes it.
+
 Activate the bundle through its normal configuration workflow. The new
 **Recipes** operator page shows the current generation, calculated recipe
 revision, declared target, grant and authorized route preview, current UTC

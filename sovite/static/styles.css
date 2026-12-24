@@ -43,3 +43,5 @@ body.dialog-open{overflow:hidden}.connection-brand{color:var(--ink);padding:0 0 
 .route-policy-storage .form-field{margin-bottom:13px}.route-saved-status{border-top:1px solid var(--line);padding:12px 0 0;font-size:12px;line-height:1.55}.route-history{margin-top:14px}.route-saved-status+.button{margin-top:10px}
 
 .route-saved-status .row-subtitle{max-width:none}.route-generation+.boundary-note{margin-top:8px}
+
+.route-recipe-checkbox{display:flex;align-items:center;gap:8px;font-size:12px;padding:8px 0}.route-recipe-checkbox input{margin:0;accent-color:var(--accent)}

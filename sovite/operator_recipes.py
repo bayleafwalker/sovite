@@ -7,6 +7,7 @@ crash window between recording a trigger and admitting its task.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -15,7 +16,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from .db import BundleRevision, Job, MetadataRow, digest
+from .db import BundleRevision, Job, MetadataRow, canonical, digest
+from .policy import PolicyError, validate_bundle
 from .service import PlatformError, job_dict
 
 
@@ -381,3 +383,40 @@ async def scheduler(platform, stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=30)
         except asyncio.TimeoutError:
             pass
+
+
+
+def preview_recipe_definition(platform, recipe: dict, expected_generation: str) -> dict:
+    """Validate one proposed recipe against a copy of the exact active bundle."""
+    _private(platform)
+    if (type(recipe) is not dict or not isinstance(recipe.get("id"), str)
+            or re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", recipe["id"]) is None):
+        raise PlatformError("invalid_recipe", "The recipe draft has an invalid identity", 422)
+    if not isinstance(expected_generation, str) or re.fullmatch(r"sha256:[a-f0-9]{64}", expected_generation) is None:
+        raise PlatformError("invalid_recipe", "An exact active configuration generation is required", 422)
+    try:
+        if len(canonical(recipe)) > platform.settings.max_request_bytes:
+            raise ValueError("Recipe exceeds size limit")
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise PlatformError("invalid_recipe", "The recipe must be bounded UTF-8 data", 422) from exc
+
+    with platform.db.sessions.begin() as session:
+        platform.db.authority_lock(session)
+        bundle, generation = platform.active(session)
+        if generation != expected_generation:
+            raise PlatformError("revision_superseded", "The configuration revision is no longer active", 409)
+        candidate = copy.deepcopy(bundle)
+        recipes = candidate.setdefault("operator_recipes", [])
+        replacement = next((index for index, value in enumerate(recipes) if value["id"] == recipe["id"]), None)
+        if replacement is None:
+            recipes.append(copy.deepcopy(recipe))
+        else:
+            recipes[replacement] = copy.deepcopy(recipe)
+        try:
+            validated = validate_bundle(candidate)
+        except PolicyError as exc:
+            raise PlatformError("invalid_recipe", "The recipe draft does not match the current bundle contract", 422) from exc
+        definition = _get_recipe(validated, recipe["id"])
+        return {"valid": True, "preview_only": True, "action": "create" if replacement is None else "replace",
+                "recipe": definition, "recipe_revision": recipe_revision(definition),
+                "expected_generation": generation, "target_observation": "unknown"}

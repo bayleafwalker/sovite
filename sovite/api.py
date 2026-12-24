@@ -65,6 +65,11 @@ class OperatorRecipePause(OperatorRecipeBinding):
     reason: str = Field(min_length=1, max_length=500)
 
 
+class OperatorRecipeDraft(StrictBody):
+    recipe: dict
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
 class Reason(StrictBody):
     reason: str = Field(min_length=1, max_length=500)
 
@@ -243,7 +248,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                     return JSONResponse({"detail": {"code": code, "message": "Request exceeds the configured limit"}}, status_code=413)
             request._body = bytes(data)
             if (request.url.path.startswith("/api/workflows/")
-                or request.url.path in {"/api/output-releases", "/api/route-policy/preview"}
+                or request.url.path in {"/api/output-releases", "/api/route-policy/preview", "/api/operator-recipes/validate"}
                 or request.url.path.startswith("/api/route-policies/")
                 or request.url.path.startswith("/internal/execution/")):
                 from .hosting import bounded_json
@@ -735,6 +740,11 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     async def recipes(auth=Depends(operator)):
         from .operator_recipes import list_recipes
         return list_recipes(platform, actor=auth[0])
+
+    @app.post("/api/operator-recipes/validate")
+    async def recipe_validate(body: OperatorRecipeDraft, auth=Depends(operator)):
+        from .operator_recipes import preview_recipe_definition
+        return preview_recipe_definition(platform, body.recipe, body.expected_generation)
 
     @app.post("/api/operator-recipes/{recipe_id}/occurrences", status_code=201)
     async def recipe_occurrence(recipe_id: str, body: OperatorOccurrence, auth=Depends(operator)):
