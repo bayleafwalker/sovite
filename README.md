@@ -62,6 +62,8 @@ The operator console can be used before a grant is qualified. Dispatch remains b
 
 ## Kubernetes and GitOps
 
+See [declarative lifecycle and independent work authority](docs/DECLARATIVE-LIFECYCLE.md) for the reviewed-generation provisioning and guarded activation path.
+
 The Helm chart includes the control plane, worker, PostgreSQL, Garage, Ollama, optional native harness, persistence, probes, resource requests and limits, scoped Kubernetes tool RBAC, default-deny networking and exact DNS rules for Cilium.
 
 ```sh

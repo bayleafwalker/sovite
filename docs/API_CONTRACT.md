@@ -6,6 +6,7 @@ Hosted installations only (a `SOVITE_HOSTING_ENVELOPE` is configured on the serv
 
 - `POST /api/bundles` body `{bundle:object}` requires the author role and returns 201 `{status:"compiled",generation:string}`. It stores a draft revision and does not change the active generation. A bundle that exceeds the current policy or hosting envelope returns 422.
 - `POST /api/bundles/{generation}/activate` takes no body, requires the activator role and returns 200 `{status:"activated",generation:string}` for the requested generation. Misuse returns 401/403/404/409/422. There is no hosted `reload`.
+- `POST /api/bundles/{generation}/activate-if-current/{expected_current}` takes no body and requires the same activator role. It returns the normal activation response only if the expected generation is still active under the authority lock; otherwise 409 `configuration_changed`. The separate route prevents older servers from ignoring a precondition. CLI: `sovite activate GENERATION --expected-current BASELINE_GENERATION`. This is a configuration precondition, not a live permission or work-state check.
 
 - `POST /api/auth/session` body `{token:string}` creates a cookie and returns `{identity:"operator",role:"operator"}`. `GET /api/auth/session` returns the authenticated identity. `DELETE /api/auth/session` signs out.
 - `GET /api/overview` returns generation, component/job counts, worker observations, qualification state, audit verification, storage/security settings and capabilities. A catalog entry is not evidence of live model readiness.

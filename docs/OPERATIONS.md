@@ -107,6 +107,8 @@ For GitOps, place the reviewed chart under the path referenced by `deploy/gitops
 
 ## Qualification and current authority
 
+Use the [declarative lifecycle review](DECLARATIVE-LIFECYCLE.md) before changing an installed generation. The offline plan is not a substitute for infrastructure review or live qualification.
+
 The signing input contains the current generation, selected profile, evidence scope and named checks with `passed`, `failed` or `not_run` status. A signature over incomplete or failed evidence does not enable a grant. Enforced bundles additionally require deployment evidence covering runtime identity, network isolation, receipt boundaries, recovery and task competence. Signing is a privileged operating action; the runtime verifies trusted public keys and the current binding.
 
 `sovite runtime-binding` reports the nonsecret runtime settings fingerprint used for signing. Run signing commands with the same database, artifact endpoint, origin, security settings and `SOVITE_DEPLOYMENT_BINDING` as the installation. The Helm review records the latter value. Configuration changes invalidate old evidence rather than inheriting a green status.
