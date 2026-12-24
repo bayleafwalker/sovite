@@ -807,3 +807,22 @@ def test_trial_cohort_uses_logical_scope_and_stable_trial_id_only(installed):
     assert 0 <= cohort < 10000
     assert trial_cohort(replace(proof, task_digest="f" * 64, run_id="another-run",
                                 attempt_id="another-attempt"), "stable-trial") == cohort
+
+
+@pytest.mark.parametrize("constraint", [{"model_boundary": "public"}, {"harness_kind": "tool-agent"}, {"native_harness_kind": "native-claude"}])
+def test_route_binding_selector_denies_existing_job_before_budget_or_effect(installed, constraint):
+    route = {"id": "foreign", "selector": {}, "selection": "specific", **constraint}
+    _, coordinator, deps, job = _setup(installed, route=route)
+    with pytest.raises(PlatformError, match="No owner-qualified route"):
+        coordinator.dispatch(job.id, _proof(job))
+    assert not deps[1].calls and deps[2].calls == 0
+
+
+@pytest.mark.parametrize("constraint", [{"model_boundary": "public"}, {"harness_kind": "tool-agent"}, {"native_harness_kind": "native-claude"}])
+def test_route_binding_selector_falls_back_before_reservation(installed, constraint):
+    routes = [{"id": "foreign", "selector": {}, "selection": "specific", **constraint},
+              {"id": "private", "selector": {}, "selection": "latest_qualified", "model_boundary": "private", "harness_kind": "demo"}]
+    _, coordinator, owner, _ = _multi(installed, routes)
+    job = coordinator.admit(owner.occurrence, TASK)
+    assert job.resolved["dispatch_occurrence"]["route_id"] == "private"
+    assert len(coordinator.budget.calls) == 1
