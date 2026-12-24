@@ -14,7 +14,7 @@ import time
 from typing import Protocol
 
 from .db import BindingState, ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, digest
-from .provider_effects import route_allowed
+from .provider_effects import request_allowed
 from .route_policy_store import read_policy
 from .route_policy import installed_binding_exclusion, known_billing_basis, trial_exclusion
 from .service import PlatformError
@@ -550,7 +550,7 @@ class DispatchCoordinator:
             model, harness = models[agent["model"]], harnesses[agent["harness"]]
             binding_state = session.get(BindingState, model["id"])
             if (not model.get("enabled", True) or (binding_state and binding_state.inhibited)
-                    or not route_allowed(session, job.resolved)
+                    or not request_allowed(session, job.resolved)
                     or model["id"] != evidence.model_id or model["model"] != evidence.provider_model
                     or model["adapter"] != evidence.model_adapter or harness["id"] != evidence.harness_id
                     or tuple(harness.get("capabilities", ())) != evidence.harness_capabilities

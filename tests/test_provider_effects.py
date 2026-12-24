@@ -18,7 +18,7 @@ from sovite.program_ledger import ProgramLedgerUnavailable
 from sovite.program_work_ledger import (_record_work_known_in_transaction as settle_in,
                                         _reserve_work_call_in_transaction as reserve_in)
 from sovite.provider_effects import (INHIBITED, MEDIATED, OUTSIDE_SCOPE, ROUTES, UnavailableOwner, governed,
-                                     micro_units, route_allowed, route_for)
+                                     micro_units, request_allowed, route_allowed, route_for)
 from sovite.remote_execution import RemoteExecution
 from sovite.repository_native_inference import Accounting, NativeInferenceBridge
 from sovite.repository_runs import RepositoryRunAttemptExecutor, RepositoryRunBudget
@@ -122,17 +122,22 @@ def test_every_module_with_an_external_effect_is_listed():
 def test_gate_modes_control_routes(owner, mode):
     db = owner.platform.db
     chat, native = {"harness": {"kind": "tool-agent"}}, {"repository_run": {}}
+    synthetic = {"harness": {"kind": "demo"}, "model": {"adapter": "demo"}}
     with db.sessions() as session:
         assert not governed(session) and route_allowed(session, chat, starting=True)
+        assert request_allowed(session, chat) and request_allowed(session, native)
     set_gate(db, "disabled")
     with db.sessions() as session:
         assert not governed(session) and route_allowed(session, chat, starting=True)
+        assert request_allowed(session, chat) and request_allowed(session, native)
     set_gate(db, mode)
     with db.sessions() as session:
         assert governed(session)
         assert not route_allowed(session, chat) and not route_allowed(session, None)
         assert route_allowed(session, native) and not route_allowed(session, native, starting=True)
-        assert route_allowed(session, {"harness": {"kind": "demo"}, "model": {"adapter": "demo"}}, starting=True)
+        assert route_allowed(session, synthetic, starting=True)
+        assert request_allowed(session, synthetic)
+        assert not request_allowed(session, native) and not request_allowed(session, chat) and not request_allowed(session, None)
 
 
 @pytest.mark.parametrize("mode", ["census", "active", "inhibited"])

@@ -587,10 +587,7 @@ def test_owner_process_interruption_during_pending_operation_is_reconciled(insta
     assert len(budget.calls) == len(budget.mark_calls) == coordinator.worker.calls == 1
 
 
-def test_gateway_capability_only_after_durable_mark(installed, gateway_bundle):
-    from sovite.authority import checksum
-    from sovite.db import ExecutionAuthority
-
+def _gateway_setup(installed, gateway_bundle):
     platform, _, _ = installed
     bundle = copy.deepcopy(gateway_bundle)
     bundle["mode"] = "development"
@@ -611,7 +608,16 @@ def test_gateway_capability_only_after_durable_mark(installed, gateway_bundle):
         {"schema_version": "sovite.route-policy/v1", "routes": _specific()}, actor="operator")
     coordinator = DispatchCoordinator(platform, policy_id="dispatch-test", evidence=MultiEvidence({grant: evidence}),
         budget=budget, worker=worker, owner_proof=owner)
-    job = coordinator.admit(occurrence, TASK)
+    return platform, coordinator, owner
+
+
+def test_gateway_capability_only_after_durable_mark(installed, gateway_bundle):
+    from sovite.authority import checksum
+    from sovite.db import ExecutionAuthority
+
+    platform, coordinator, owner = _gateway_setup(installed, gateway_bundle)
+    budget, worker = coordinator.budget, coordinator.worker
+    job = coordinator.admit(owner.occurrence, TASK)
     proof = _run_proof(coordinator, owner, job)
     with platform.db.sessions() as session:
         assert session.get(ExecutionAuthority, job.id) is None

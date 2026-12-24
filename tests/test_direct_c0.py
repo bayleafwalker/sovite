@@ -23,6 +23,7 @@ from sovite.worker import Worker
 from test_castle_recipient import OWNER, RECIPIENT, OwnerTransport, RecipientTransport, wait_for
 from test_interactive_sessions import BASE, HEADERS
 from test_operator_recipes import installed  # noqa: F401
+from test_provider_effects import set_gate
 
 
 @pytest.fixture
@@ -75,8 +76,11 @@ def move(api, row, name, key, ref=None):
     return result.json()
 
 
-def test_exact_admission_replay_exclusive_owner_and_close(direct):
+@pytest.mark.parametrize("mode", ["absent", "active"])
+def test_exact_admission_replay_exclusive_owner_and_close(direct, mode):
     platform, profile, owner, api, transport, _ = direct
+    if mode == "active":
+        set_gate(platform.db, mode)
     cap = api.get(BASE + "/capability", headers=HEADERS).json()
     assert cap["direct_c0"]["available"] is True
     assert cap["direct_c0"]["input_class"] == "C0"

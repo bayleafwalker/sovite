@@ -77,11 +77,11 @@ def route_allowed(session, resolved, *, starting=False) -> bool:
 
 
 def request_allowed(session, resolved) -> bool:
-    """Decide whether the gateway may admit a provider request for this Job.
+    """Decide whether an owner boundary may admit a new provider request.
 
-    A permit carries no reference to a ledger call, so the gateway cannot tell a
-    prepared request from one sent by a worker that predates the gate. It refuses
-    both. That loses nothing while the production owner prepares no call.
+    The current boundaries carry no authority for a prepared ledger call. Refuse
+    new provider requests while the ledger governs spending. Mediated Jobs may
+    still finish their existing work through the separate route-level check.
     """
     return ROUTES[route_for(resolved)] == OUTSIDE_SCOPE or not governed(session)
 
