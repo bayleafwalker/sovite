@@ -747,3 +747,12 @@ The ordinary private control and worker startup remains independent of these
 optional authority components. Release archives carry source and chart version
 0.1.27; site commissioning requires immutable image pins and the reviewed
 installation-specific configuration.
+
+### Candidate 0.1.28
+
+The optional Keep owner supports durable material receipts and the separately
+enrolled Garage S3 backend with immutable, serialized owner write intents.
+The standalone route evidence attestor verifies separately signed qualification,
+entitlement and pricing facts before issuing complete scoped snapshots. See
+`docs/operations/keep-owner.md` and `docs/private-owner-dispatch.md` for the
+configuration and operational qualification requirements.
