@@ -17,7 +17,6 @@ from .dispatch_coordinator import DispatchRefused, DispatchUncertain, OwnerOccur
 
 
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-_DECIMAL_ID = re.compile(r"^[1-9][0-9]*$")
 _ORIGIN = re.compile(r"^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
 
 
@@ -40,15 +39,19 @@ class CommitmentBudgetContext:
     fence: str
     provider: str
     route: str
+    grant_id: str
 
 
 class CommitmentBudgetContextResolver:
     """Installed resolver verifies live owner authority before returning context.
 
     Implementations must reject stale or superseded proofs and must resolve the
-    route from owner enrollment, never from policy or caller supplied data.
+    route from owner enrollment, bound to the exact operation key and grant.
+    For receipt and dispatch operations, recover that same durable enrollment
+    using the original key or reservation ID. Never derive it from a caller.
     """
-    def resolve(self, proof: OwnerOccurrenceProof | OwnerRunProof) -> CommitmentBudgetContext | None:  # pragma: no cover - interface
+    def resolve(self, proof: OwnerOccurrenceProof | OwnerRunProof, *, operation_key: str,
+                evidence=None, reservation_id: str | None = None) -> CommitmentBudgetContext | None:  # pragma: no cover - interface
         raise NotImplementedError
 
 
@@ -76,9 +79,8 @@ def _validate_context(context, proof):
     _need(all(type(value) is str and bool(_TOKEN.fullmatch(value)) for value in
               (context.principal_id, context.workspace_id, context.repository_id,
                context.run_id, context.attempt_id, context.lease_id, context.fence,
-               context.provider, context.route, context.environment)))
+               context.provider, context.route, context.grant_id, context.environment)))
     _need(_ORIGIN.fullmatch(context.origin) is not None)
-    url = urlsplit(context.origin)
     profile = context.profile
     _need(type(profile.endpoint) is str and profile.endpoint.rstrip("/") == context.origin
           and urlsplit(profile.endpoint).scheme == "https"
@@ -87,6 +89,8 @@ def _validate_context(context, proof):
           and profile.expected_environment == context.environment
           and bool(profile.credential_ref)
           and isinstance(context.tls_context, ssl.SSLContext)
+          and context.tls_context.verify_mode == ssl.CERT_REQUIRED
+          and context.tls_context.check_hostname
           and callable(context.credential_resolver))
     return context
 
@@ -98,9 +102,17 @@ class VuoroCommitmentBudget:
             raise ValueError("an installed owner context resolver is required")
         self.context_resolver = context_resolver
 
-    def _context(self, proof):
-        context = self.context_resolver.resolve(proof)
-        return _validate_context(context, proof)
+    def _context(self, proof, key, *, evidence=None, reservation_id=None):
+        try:
+            _need(isinstance(proof, (OwnerRunProof, OwnerOccurrenceProof)) and proof.valid())
+            _need(type(key) is str and 8 <= len(key) <= 128 and bool(_TOKEN.fullmatch(key))
+                  and not key.startswith("vk1:"))
+            return _validate_context(self.context_resolver.resolve(
+                proof, operation_key=key, evidence=evidence, reservation_id=reservation_id), proof)
+        except DispatchUncertain:
+            raise
+        except Exception as exc:
+            raise DispatchUncertain("Vuoro owner context is unavailable") from exc
 
     @staticmethod
     def _sync(awaitable):
@@ -120,15 +132,22 @@ class VuoroCommitmentBudget:
         _need(type(operation) is str and operation.startswith("budget.reservation."))
         transport = httpx.AsyncHTTPTransport(verify=context.tls_context, proxy=None, retries=0)
 
+        async def reject_redirect(response):
+            if 300 <= response.status_code < 400:
+                raise DispatchUncertain("Vuoro transport redirected")
+
         async def call():
-            async with AsyncVuoroClient(context.profile, context.credential_resolver,
+            # Bind a single owner credential to the entire handshake/catalog/invocation.
+            token = context.credential_resolver(context.profile.credential_ref)
+            _need(type(token) is str and bool(token) and token.isprintable())
+            async with AsyncVuoroClient(context.profile, lambda _ref: token,
                                         transport=transport) as client:
                 # The released API exposes an injected transport but not these
                 # two HTTPX switches. Pin them on that client before its first
                 # request; the supplied transport already pins CA trust and
                 # disables proxy selection.
-                client._http._trust_env = False
                 client._http.follow_redirects = False
+                client._http.event_hooks["response"].append(reject_redirect)
                 try:
                     # The released client's handshake is the check that pins
                     # this authenticated origin to the enrolled environment.
@@ -155,7 +174,7 @@ class VuoroCommitmentBudget:
                 raise DispatchUncertain("Vuoro transport redirected") from exc
             raise DispatchUncertain("Vuoro budget operation outcome is ambiguous") from exc
 
-    def _args(self, context, proof, operation, key, reservation_id=None):
+    def _args(self, context, operation, key, reservation_id=None):
         result = {"operation": operation, "operation_key": key, "budget_id": context.budget_id,
                   "repo_id": context.repository_id, "work_item_id": str(context.work_item_id),
                   "run_id": context.run_id, "attempt_id": context.attempt_id}
@@ -164,9 +183,9 @@ class VuoroCommitmentBudget:
         return result
 
     def reserve(self, *, proof, key, evidence):
-        context = self._context(proof)
-        _need(type(key) is str and bool(_TOKEN.fullmatch(key)))
-        _need(evidence.provider == context.provider)
+        context = self._context(proof, key, evidence=evidence)
+        _need(evidence.provider == context.provider and evidence.grant_id == context.grant_id
+              and evidence.generation == proof.generation)
         result = self._invoke(context, "budget.reservation.reserve-v1", {
             "budget_id": context.budget_id, "repo_id": context.repository_id,
             "work_item_id": str(context.work_item_id), "run_id": context.run_id,
@@ -175,40 +194,45 @@ class VuoroCommitmentBudget:
         }, idempotency_key=key, repo_id=context.repository_id)
         reservation = result.get("reservation_id") if type(result) is dict else None
         _need(type(reservation) is str and bool(_TOKEN.fullmatch(reservation)))
+        _need(self._receipt(proof, key, "reserve", reservation) == reservation)
         return reservation
 
     def _receipt(self, proof, key, operation, reservation_id=None):
-        context = self._context(proof)
-        args = self._args(context, proof, operation, key, reservation_id)
+        context = self._context(proof, key, reservation_id=reservation_id)
+        args = self._args(context, operation, key, reservation_id)
         try:
             result = self._invoke(context, "budget.reservation.operation-receipt-v1", args,
                                   repo_id=context.repository_id)
         except DispatchUncertain as exc:
-            if getattr(exc.__cause__, "status_code", None) == 404:
+            if (getattr(exc.__cause__, "status_code", None) == 404
+                    and getattr(exc.__cause__, "code", None) == "not-found"):
                 return None
             raise
         expected = reservation_id
-        _need(type(result) is dict and result.get("state") == "confirmed"
+        _need(type(result) is dict
+              and set(result) == {"state", "operation", "reservation_id", "current_phase", "cancel_requested"}
+              and result.get("state") == "confirmed"
               and result.get("operation") == operation
               and type(result.get("reservation_id")) is str
               and bool(_TOKEN.fullmatch(result["reservation_id"]))
               and (expected is None or result["reservation_id"] == expected))
+        _need(result["current_phase"] == ("held" if operation == "reserve" else "dispatched")
+              and result["cancel_requested"] is False)
         return result["reservation_id"]
 
     def reconcile_reserve(self, *, proof, key):
         return self._receipt(proof, key, "reserve")
 
     def mark_dispatched(self, *, proof, key, reservation_id):
-        context = self._context(proof)
-        _need(type(key) is str and bool(_TOKEN.fullmatch(key))
-              and type(reservation_id) is str and bool(_TOKEN.fullmatch(reservation_id)))
+        context = self._context(proof, key, reservation_id=reservation_id)
+        _need(type(reservation_id) is str and bool(_TOKEN.fullmatch(reservation_id)))
         result = self._invoke(context, "budget.reservation.mark-dispatched-v1", {
             "reservation_id": reservation_id, "repo_id": context.repository_id,
             "work_item_id": str(context.work_item_id), "run_id": context.run_id,
             "attempt_id": context.attempt_id,
         }, idempotency_key=key, repo_id=context.repository_id)
         _need(type(result) is dict and result.get("phase") == "dispatched")
-        return True
+        return self._receipt(proof, key, "mark-dispatched", reservation_id) == reservation_id
 
     def reconcile_dispatched(self, *, proof, key, reservation_id):
         return self._receipt(proof, key, "mark-dispatched", reservation_id) == reservation_id

@@ -153,3 +153,5 @@ and the original operation key in its exact query. A scoped 404 means unknown;
 it never authorizes another reserve or mark. This source adapter remains
 uncomposed until an installed owner enrolls the real credentials, budget, scope,
 route, environment and TLS trust.
+
+The installed resolver binds each exact operation key and grant to durable owner enrollment. A receipt must confirm `held` for reserve or `dispatched` for mark and report `cancel_requested: false` before routing advances. This also applies to a successful write response, since replay may return a historical result. Missing receipts stay unknown.

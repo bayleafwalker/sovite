@@ -99,7 +99,7 @@ EFFECT_MODULES = {
     # Owner, resource, gateway-control, result and Git traffic; no model request.
     "control_client.py", "execution_client.py", "gateway/client.py", "native_permit_client.py",
     "repository_native_git.py", "repository_sessions.py", "resource_gateway_service.py", "resource_gateway_v2.py",
-    "resource_target_executors.py", "vuoro_adapter.py",
+    "resource_target_executors.py", "vuoro_adapter.py", "vuoro_commitment_budget.py",
 }
 
 
