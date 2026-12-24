@@ -525,6 +525,15 @@ class AdapterRunner:
             except PeerIdentityError as exc:
                 raise RuntimeFailure(exc.code) from None
         headers = token_headers(model)
+        if enforced:
+            # The signed HTTP witness transport has its own credential. A
+            # generic trusted resolver may use a different auth mechanism.
+            distinct = getattr(self.operator_peer_witness_resolver, "require_distinct_peer_token", None)
+            if distinct is not None:
+                try:
+                    distinct(headers["Authorization"].removeprefix("Bearer "))
+                except Exception:
+                    raise RuntimeFailure("model_identity_unpinned") from None
         catalog = await self.request_json("GET", catalog_url, headers=headers, timeout=15, verify=verify, strict_peer=True)
         try:
             identity = {**catalog_identity(model, catalog), "tls_anchor_sha256": pin}
