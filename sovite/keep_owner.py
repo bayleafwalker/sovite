@@ -20,7 +20,9 @@ from .service import Platform, PlatformError
 from .settings import Settings
 
 SCOPE_SCHEMA = "sovite.keep-enrollment/v1"
+S3_SCOPE_SCHEMA = "sovite.keep-enrollment/v2"
 RECEIPT_SCHEMA = "sovite.keep-receipt/v1"
+INTENT_RECEIPT_SCHEMA = "sovite.keep-receipt/v2"
 MATERIAL_SCHEMA = "sovite.keep-material/v1"
 SCOPE_ID = re.compile(r"ks_[a-f0-9]{64}")
 RECEIPT_ID = re.compile(r"kr_[a-f0-9]{64}")
@@ -84,12 +86,43 @@ class KeepScopeOwner:
     metadata-only reads in the existing session owner's authority transaction.
     Enrollments cannot be renewed in place or reactivated after withdrawal.
     """
-    def __init__(self, platform, *, owner_id: str, target_id: str):
-        if (platform.settings.hosting_envelope_path or platform.settings.artifact_backend != "filesystem"
-                or not _id(owner_id) or not _id(target_id) or not platform.settings.operator_token):
-            raise ValueError("Keep C0 requires an explicit private local owner and target")
-        platform.store.check_keep_root()
+    def __init__(self, platform, *, owner_id: str, target_id: str, material_store=None):
+        if (platform.settings.hosting_envelope_path or not _id(owner_id) or not _id(target_id)
+                or not platform.settings.operator_token):
+            raise ValueError("Keep C0 requires an explicit private owner and target")
         self.platform, self.owner_id, self.target_id = platform, owner_id, target_id
+        self.store_revision = None
+        if material_store is None:
+            if platform.settings.artifact_backend != "filesystem":
+                raise ValueError("Keep requires a separate explicit material store")
+            self.material_store = platform.store
+        else:
+            from .keep_s3 import KeepS3ArtifactStore
+            if (not isinstance(material_store, KeepS3ArtifactStore) or material_store.owner_id != owner_id
+                    or material_store.target_id != target_id or material_store.bucket == platform.settings.s3_bucket
+                    or (platform.settings.artifact_backend == "s3" and platform.store.s3_access_key_fingerprint()
+                        == material_store.access_key_fingerprint)):
+                raise ValueError("Keep requires its own enrolled owner, target, bucket and credential")
+            self.material_store = material_store
+            self.store_revision = material_store.revision
+        # A remote outage must not prevent the trusted owner from withdrawing
+        # already persisted enrollment or receipt authority. Every currentness
+        # check and every write still verifies the enrolled bucket online.
+        if self.store_revision is None:
+            self.material_store.check_keep_root()
+
+    @classmethod
+    def from_env(cls, platform):
+        owner_id, target_id = os.environ["SOVITE_KEEP_OWNER_ID"], os.environ["SOVITE_KEEP_TARGET_ID"]
+        backend = os.getenv("SOVITE_KEEP_MATERIAL_BACKEND", "filesystem")
+        if backend == "s3":
+            from .keep_s3 import KeepS3ArtifactStore
+            store = KeepS3ArtifactStore.from_env(owner_id=owner_id, target_id=target_id)
+        elif backend == "filesystem" and not any(k.startswith("SOVITE_KEEP_S3_") for k in os.environ):
+            store = None
+        else:
+            raise ValueError("Keep material backend must be explicitly configured")
+        return cls(platform, owner_id=owner_id, target_id=target_id, material_store=store)
 
     def _job(self, session, job_id):
         job = session.get(Job, job_id, with_for_update=True)
@@ -103,14 +136,16 @@ class KeepScopeOwner:
                 or job.caller != principal_id or job.resolved.get("submission_role") != "operator"
                 or route_for(job.resolved) != "synthetic" or job.resolved.get("tools") != []):
             _deny("keep_scope_unavailable", 403)
-        try:
-            self.platform.store.check_keep_root()
-        except (OSError, ValueError):
-            _deny("keep_scope_unavailable", 403)
         binding = InteractiveSessionOwner._binding(self.platform, session, job, lease, scope)
         bundle, _ = self.platform.active(session)
         if (binding["input_class"] != "C0" or binding["checkpoint_class"] != "C0"
                 or not any(c["id"] == "C0" and c["rank"] == 0 for c in bundle["data_classes"])):
+            _deny("keep_scope_unavailable", 403)
+        try:
+            self.material_store.check_keep_root()
+        except (OSError, ValueError):
+            _deny("keep_scope_unavailable", 403)
+        if _now() >= int(min(lease.lease_until, lease.execution_deadline) * 1000):
             _deny("keep_scope_unavailable", 403)
         return binding
 
@@ -124,9 +159,14 @@ class KeepScopeOwner:
                 or type(record["changed_at_ms"]) is not int):
             _deny("keep_scope_invalid", 503)
         data = record["immutable"]
-        if (type(data) is not dict or set(data) != {"schema_version", "owner_id", "target_id", "principal_id", "basis",
-                                                       "created_at_ms", "expires_at_ms", "ttl_seconds"}
-                or data["schema_version"] != SCOPE_SCHEMA or data["owner_id"] != self.owner_id
+        fields = {"schema_version", "owner_id", "target_id", "principal_id", "basis", "created_at_ms", "expires_at_ms", "ttl_seconds"}
+        schema = SCOPE_SCHEMA
+        if self.store_revision is not None:
+            fields.add("material_store_revision")
+            schema = S3_SCOPE_SCHEMA
+        if (type(data) is not dict or set(data) != fields
+                or data["schema_version"] != schema or data.get("material_store_revision") != self.store_revision
+                or data["owner_id"] != self.owner_id
                 or data["target_id"] != self.target_id or data["principal_id"] != "operator"
                 or any(type(data[k]) is not int for k in ("created_at_ms", "expires_at_ms", "ttl_seconds"))
                 or not 1 <= data["ttl_seconds"] <= MAX_ENROLLMENT_SECONDS
@@ -151,7 +191,8 @@ class KeepScopeOwner:
         return {**scope, "job_attempt": data["basis"]["job_attempt"], "generation": data["basis"]["generation"],
                 "input_class": "C0", "checkpoint_class": "C0",
                 "state": "expired" if record["state"] == "active" and data["expires_at_ms"] <= _now() else record["state"],
-                "expires_at_ms": data["expires_at_ms"]}
+                "expires_at_ms": data["expires_at_ms"],
+                **({"material_store_revision": data["material_store_revision"]} if "material_store_revision" in data else {})}
 
     def enroll(self, *, principal_id: str, job_id: str, expected_generation: str,
                expected_attempt: int, ttl_seconds: int = 300):
@@ -181,6 +222,8 @@ class KeepScopeOwner:
             data = {"schema_version": SCOPE_SCHEMA, "owner_id": self.owner_id, "target_id": self.target_id,
                     "principal_id": principal_id, "basis": basis, "created_at_ms": created,
                     "expires_at_ms": expires, "ttl_seconds": ttl_seconds}
+            if self.store_revision is not None:
+                data.update(schema_version=S3_SCOPE_SCHEMA, material_store_revision=self.store_revision)
             scope = _scope_projection(data)
             record = {"immutable": data, "state": "active", "changed_at_ms": created}
             session.add(MetadataRow(key=_scope_key(scope_id), value=record))
@@ -237,9 +280,19 @@ class KeepScopeOwner:
         if row is None:
             _deny("keep_receipt_unavailable", 403)
         record = row.value
-        if (type(record) is not dict or set(record) != {"schema_version", "receipt", "state", "issued_at_ms"}
-                or record["schema_version"] != RECEIPT_SCHEMA or record["state"] not in ("active", "revoked")
-                or type(record["issued_at_ms"]) is not int):
+        if type(record) is not dict:
+            _deny("keep_receipt_invalid", 503)
+        if record.get("schema_version") == RECEIPT_SCHEMA:
+            valid = (set(record) == {"schema_version", "receipt", "state", "issued_at_ms"}
+                     and record["state"] in ("active", "revoked") and type(record["issued_at_ms"]) is int)
+        else:
+            valid = (set(record) == {"schema_version", "receipt", "state", "intent_at_ms", "issued_at_ms"}
+                     and record["schema_version"] == INTENT_RECEIPT_SCHEMA and record["state"] in ("intent", "active", "revoked")
+                     and type(record["intent_at_ms"]) is int
+                     and ((record["issued_at_ms"] is None and record["state"] in {"intent", "revoked"})
+                          or (record["state"] in {"active", "revoked"} and type(record["issued_at_ms"]) is int
+                              and record["issued_at_ms"] >= record["intent_at_ms"])))
+        if not valid:
             _deny("keep_receipt_invalid", 503)
         receipt = record["receipt"]
         if (type(receipt) is not dict or set(receipt) != RECEIPT_FIELDS or receipt["id"] != receipt_id
@@ -256,7 +309,7 @@ class KeepScopeOwner:
 
     def _verify_material(self, receipt):
         try:
-            body = self.platform.store.get_keep(receipt["id"], receipt["sha256"].removeprefix("sha256:"), max_bytes=MAX_MATERIAL)
+            body = self.material_store.get_keep(receipt["id"], receipt["sha256"].removeprefix("sha256:"), max_bytes=MAX_MATERIAL)
             material = bounded_json(body, MAX_MATERIAL)
             if (type(material) is not dict or set(material) != {"schema_version", "receipt", "body"}
                     or material["schema_version"] != MATERIAL_SCHEMA
@@ -296,7 +349,19 @@ class KeepScopeOwner:
         except (KeepOwnerError, SessionOwnerError):
             return None
 
-    def _issue(self, session, record, valid_until, *, kind, key, payload, operation_id=None):
+    def _issuable(self, session, session_id, *, kind, revision, operation_id):
+        record, valid_until = self._session(session, session_id)
+        pending = record["pending"]
+        if kind == "turn-input":
+            if record["state"] != "active" or record["revision"] != revision:
+                _deny("keep_session_changed")
+        elif (record["state"] != "pending" or pending["operation"] != "suspend"
+                or pending["operation_id"] != operation_id or pending["attempt_id"] != record["attempt_id"]):
+            _deny("keep_session_changed")
+        return record, valid_until
+
+    @staticmethod
+    def _candidate(record, *, kind, key, payload, operation_id):
         if not _valid_fixture(kind, payload):
             _deny("keep_material_invalid", 422)
         binding, runtime_attempt = record["binding"], record["attempt_id"]
@@ -308,42 +373,67 @@ class KeepScopeOwner:
                     "kind": kind, "runtime_attempt_id": runtime_attempt, "operation_id": operation_id,
                     "binding_digest": record["binding_digest"]}
         material = {"schema_version": MATERIAL_SCHEMA, "receipt": metadata, "body": payload}
-        receipt = {**metadata, "sha256": _hash(material)}
-        if session.get(MetadataRow, _receipt_key(rid)) is not None:
+        return {**metadata, "sha256": _hash(material)}, material
+
+    def _receipt_ref(self, receipt, valid_until):
+        self._verify_material(receipt)
+        if _now() >= valid_until:
+            _deny("keep_scope_unavailable", 403)
+        return {"id": receipt["id"], "sha256": receipt["sha256"]}
+
+    def _issue(self, session_id, *, kind, key, payload, revision=None, operation_id=None):
+        # Reserve the exact immutable material before any remote write. No
+        # receipt can be read from an intent, and a conflicting retry cannot
+        # choose a different digest even after an uncertain storage response.
+        with self.platform.db.sessions.begin() as session:
+            self.platform.db.authority_lock(session)
+            record, valid_until = self._issuable(session, session_id, kind=kind, revision=revision, operation_id=operation_id)
+            receipt, material = self._candidate(record, kind=kind, key=key, payload=payload, operation_id=operation_id)
+            rid = receipt["id"]
+            detail = {k: receipt[k] for k in ("owner_id", "scope_id", "session_id", "kind", "sha256", "operation_id")}
+            if session.get(MetadataRow, _receipt_key(rid)) is not None:
+                row, prior = self._load_receipt(session, rid)
+                if prior != receipt or row.value["state"] == "revoked":
+                    _deny("keep_receipt_conflict")
+                if row.value["state"] == "active":
+                    return self._receipt_ref(prior, valid_until)
+            else:
+                session.add(MetadataRow(key=_receipt_key(rid), value={"schema_version": INTENT_RECEIPT_SCHEMA,
+                    "receipt": receipt, "state": "intent", "intent_at_ms": _now(), "issued_at_ms": None}))
+                self.platform.db.audit(session, "operator", "keep.receipt_intent", rid, detail)
+            if _now() >= valid_until:
+                _deny("keep_scope_unavailable", 403)
+
+        with self.platform.db.sessions.begin() as session:
+            # Keep's exclusive write credential and this canonical authority
+            # lock serialize all material creation on the enrolled store.
+            self.platform.db.authority_lock(session)
+            record, valid_until = self._issuable(session, session_id, kind=kind, revision=revision, operation_id=operation_id)
+            current, _ = self._candidate(record, kind=kind, key=key, payload=payload, operation_id=operation_id)
             row, prior = self._load_receipt(session, rid)
-            if prior != receipt or row.value["state"] != "active":
+            if current != receipt or prior != receipt or row.value["state"] == "revoked":
                 _deny("keep_receipt_conflict")
-            self._verify_material(prior)
-        else:
-            # Write bounded content-addressed material before committing the
-            # receipt. A failed DB commit leaves an unreferenced private file,
-            # never an owner receipt for missing bytes.
+            if row.value["state"] == "active":
+                return self._receipt_ref(prior, valid_until)
             try:
-                stored = self.platform.store.put_keep(rid, material, max_bytes=MAX_MATERIAL)
+                stored = self.material_store.put_keep(rid, material, max_bytes=MAX_MATERIAL)
             except (OSError, ValueError):
                 _deny("keep_receipt_unavailable", 503)
             if stored != receipt["sha256"].removeprefix("sha256:"):
                 _deny("keep_receipt_invalid", 503)
-            self._verify_material(receipt)
-            session.add(MetadataRow(key=_receipt_key(rid), value={"schema_version": RECEIPT_SCHEMA,
-                "receipt": receipt, "state": "active", "issued_at_ms": _now()}))
-            self.platform.db.audit(session, "operator", "keep.receipt_issued", rid,
-                                   {"owner_id": self.owner_id, "scope_id": scope["scope_id"], "session_id": record["id"],
-                                    "kind": kind, "sha256": receipt["sha256"], "operation_id": operation_id})
-        if _now() >= valid_until:
-            _deny("keep_scope_unavailable", 403)
-        return {"id": rid, "sha256": receipt["sha256"]}
+            reference = self._receipt_ref(receipt, valid_until)
+            issued = _now()
+            if not row.value["intent_at_ms"] <= issued < valid_until:
+                _deny("keep_scope_unavailable", 403)
+            row.value = {**row.value, "state": "active", "issued_at_ms": issued}
+            self.platform.db.audit(session, "operator", "keep.receipt_issued", rid, detail)
+            return reference
 
     def issue_fixture_input(self, *, session_id: str, expected_revision: int, idempotency_key: str):
         """Create the fixed C0 owner-material fixture, with no raw user input."""
         if type(expected_revision) is not int or not _id(idempotency_key):
             _deny("keep_receipt_invalid", 422)
-        with self.platform.db.sessions.begin() as session:
-            self.platform.db.authority_lock(session)
-            record, valid_until = self._session(session, session_id)
-            if record["state"] != "active" or record["revision"] != expected_revision:
-                _deny("keep_session_changed")
-            return self._issue(session, record, valid_until, kind="turn-input", key=idempotency_key, payload=FIXTURE_INPUT)
+        return self._issue(session_id, kind="turn-input", key=idempotency_key, payload=FIXTURE_INPUT, revision=expected_revision)
 
     def issue_fixture_checkpoint(self, *, session_id: str, operation_id: str, counter: int):
         """Trusted synthetic backend state writer, never an operator/browser API.
@@ -353,15 +443,8 @@ class KeepScopeOwner:
         """
         if not _checksum(operation_id) or type(counter) is not int:
             _deny("keep_receipt_invalid", 422)
-        with self.platform.db.sessions.begin() as session:
-            self.platform.db.authority_lock(session)
-            record, valid_until = self._session(session, session_id)
-            pending = record["pending"]
-            if (record["state"] != "pending" or pending["operation"] != "suspend"
-                    or pending["operation_id"] != operation_id or pending["attempt_id"] != record["attempt_id"]):
-                _deny("keep_session_changed")
-            return self._issue(session, record, valid_until, kind="checkpoint", key=operation_id, operation_id=operation_id,
-                               payload={"fixture": "keep-c0-checkpoint-v1", "counter": counter})
+        return self._issue(session_id, kind="checkpoint", key=operation_id, operation_id=operation_id,
+                           payload={"fixture": "keep-c0-checkpoint-v1", "counter": counter})
 
     def revoke_receipt(self, receipt_id: str):
         with self.platform.db.sessions.begin() as session:
@@ -386,7 +469,7 @@ def create_c0_app():
 
     settings = Settings.from_env()
     platform = Platform(settings)
-    keep = KeepScopeOwner(platform, owner_id=os.environ["SOVITE_KEEP_OWNER_ID"], target_id=os.environ["SOVITE_KEEP_TARGET_ID"])
+    keep = KeepScopeOwner.from_env(platform)
     castle = CastleSupervisorClient(os.environ["SOVITE_CASTLE_RECIPIENT_ORIGIN"], os.environ["SOVITE_CASTLE_RECIPIENT_TOKEN"],
                                     verify=pinned_ca(os.environ["SOVITE_CASTLE_RECIPIENT_CA"]))
     return create_app(settings, platform, interactive_session_owner=InteractiveSessionOwner(castle, keep))
@@ -414,7 +497,7 @@ def main():
     try:
         platform = Platform(Settings.from_env())
         platform.db.check()
-        owner = KeepScopeOwner(platform, owner_id=os.environ["SOVITE_KEEP_OWNER_ID"], target_id=os.environ["SOVITE_KEEP_TARGET_ID"])
+        owner = KeepScopeOwner.from_env(platform)
         if args.command == "enroll":
             value = owner.enroll(principal_id="operator", job_id=args.job, expected_generation=args.generation,
                                  expected_attempt=args.attempt, ttl_seconds=args.ttl_seconds)
