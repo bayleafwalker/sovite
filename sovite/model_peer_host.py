@@ -164,6 +164,7 @@ class HostProfile:
     relay_listen_host: str
     relay_certificate: str
     max_observation_seconds: int = 100
+    relay_kernel_executable: str | None = None
 
     def __post_init__(self):
         require(all(type(value) is str and NAME.fullmatch(value) for value in (self.alias, self.container_name, self.model_filename)))
@@ -175,6 +176,8 @@ class HostProfile:
         for path in (self.engine_executable, self.model_root, self.router_executable, self.router_config,
                      self.relay_executable, self.relay_script, self.relay_certificate):
             _absolute(path)
+        if self.relay_kernel_executable is not None:
+            _absolute(self.relay_kernel_executable)
         require(self.router_unit == "llama-swap.service" and self.relay_unit == "llama-swap-model-peer.service")
         require(_loopback_origin(self.router_origin) > 0 and urlsplit(self.router_origin).hostname == "127.0.0.1")
         parsed = urlsplit(self.peer_endpoint)
@@ -375,7 +378,10 @@ class HostModelObserver:
         router = probe.service(p.router_unit)
         relay = probe.service(p.relay_unit)
         require(router["exe"] == p.router_executable and router["argv"] == [p.router_executable, "--config", p.router_config, "--listen", urlsplit(p.router_origin).netloc])
-        require(relay["exe"] == p.relay_executable and relay["argv"] == [p.relay_executable, "-I", p.relay_script])
+        # A pinned distribution interpreter can have a different immutable
+        # invocation path and kernel executable path (for example python3).
+        require(relay["exe"] == (p.relay_kernel_executable or p.relay_executable)
+                and relay["argv"] == [p.relay_executable, "-I", p.relay_script])
         env = probe.relay_environment(relay["pid"])
         require(env["MODEL_PEER_UPSTREAM_HOST"] == "127.0.0.1" and env["MODEL_PEER_UPSTREAM_PORT"] == str(_loopback_origin(p.router_origin))
                 and env["MODEL_PEER_HOST"] == p.relay_listen_host and env["MODEL_PEER_PORT"] == str(urlsplit(p.peer_endpoint).port)

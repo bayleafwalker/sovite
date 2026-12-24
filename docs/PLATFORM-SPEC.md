@@ -763,3 +763,41 @@ owner-qualified way to arrange readiness before protected inference. Full
 hashing on every witness has no cached shortcut in this implementation. Hash
 latency, lease renewal, contention and cache/immutability semantics require
 performance qualification before production use.
+
+#### Standalone owner service and immutable package entrypoints
+
+The package exposes `sovite-operator-peer-host-helper` and
+`sovite-operator-peer-witness-owner`. The former runs the existing root-owned,
+Unix-socket-activated host observer. The latter requires one absolute launcher
+configuration file and a nonroot service identity. Its closed
+`sovite.operator-peer-witness-owner-launcher/v1` document contains `owner_id`,
+`listen_host` (a private IPv4 address), `listen_port`, `allowed_client_cidr`
+(one exact private IPv4 /32), `host_socket`, `enrollment` (`client_id`,
+`workload_id`, `token_sha256`, and static `scopes`), and `job_owner` (`origin`,
+`owner_id`, `relay_token_sha256`). The enrollment is the witness worker's
+credential fingerprint and exact binding scope. The Job scope bearer is
+separately provisioned to the owner listener. The launcher obtains only these
+fixed credential filenames from the service credential directory:
+
+| Credential | Purpose |
+| --- | --- |
+| `tls.crt`, `tls.key` | Independent listener certificate with the exact bind IP SAN and its private key |
+| `owner-signing.key` | Independent Ed25519 witness signing key |
+| `job-scope-token` | Dedicated scoped cross-host Job-owner bearer |
+| `job-owner-ca.pem` | Enrolled pinned Job owner CA |
+| `relay-tls.crt` | Public model relay certificate for exact scope and independent-key checks |
+
+It checks that the witness signer, listener TLS certificate and model relay
+certificate have distinct public keys. It accepts direct TLS 1.3 requests from
+only the enrolled actual socket source address, without forwarded-header trust,
+and constructs the existing `RemoteScopeAuthorizer` and `UnixHostObserver` with
+expected peer UID 0. Package installation alone does not enroll or start either
+service. The root helper and unprivileged listener need separate service units;
+only the listener loads the signing, Job scope and TLS credentials.
+
+For immutable distribution interpreters, `HostProfile.relay_kernel_executable`
+can name the independently pinned kernel `/proc/PID/exe` path while the existing
+`relay_executable` names the invocation's exact `argv[0]`. Both are checked;
+omitting the kernel field preserves the prior identical-path requirement.
+This supports a pinned distribution interpreter symlink without accepting
+symlink traversal in the model artifact or configuration reader.

@@ -3,8 +3,10 @@
 The owner and console support a private interactive-session lifecycle through
 an injected `CastleSupervisor` and a trusted `ScopeResolver`. The default
 composition reports unavailable. Hosted installations refuse these routes.
-A real Castle/Keep adapter and its isolation and revocation qualification are
-required before runtime enablement.
+The [private Castle recipient](../../docs/operations/castle-recipient.md) adds an
+explicit C0 synthetic lifecycle profile with a durable receiver journal and an
+independent online permit watchdog. A qualified real runtime and protected Keep
+composition are required for live interactive and continuation capability.
 
 ## Authority and persistence
 

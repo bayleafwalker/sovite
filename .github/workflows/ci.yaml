@@ -185,6 +185,10 @@ jobs:
           tests/test_expired_owner_locking.py tests/test_expired_owner_recovery.py
           tests/test_recovery_cursor_sweep.py tests/test_recovery_recipe_generation.py
           tests/test_recovery_retry_viability.py tests/test_dispatch_fairness.py
+          tests/test_dispatch_coordinator.py tests/test_owner_route_evidence.py tests/test_vuoro_commitment_budget.py
+          tests/test_castle_recipient.py tests/test_interactive_sessions.py
+          tests/test_operator_peer_witness.py tests/test_operator_peer_scope.py tests/test_operator_peer_witness_owner.py
+          tests/test_provider_effects.py
           tests/test_native_permit_owner.py tests/test_native_permit_outcomes.py
           tests/test_helper_admin_api.py tests/test_helper_readiness.py
           tests/test_setup_api.py tests/test_resource_gateway_integration.py
