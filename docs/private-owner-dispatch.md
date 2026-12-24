@@ -662,7 +662,16 @@ requesting read or evidence authority. A takeover, foreign lease or unexpected
 warning cannot produce an enrollment receipt.
 
 On an observed active claim, the journal retains the exact task, bound run
-invocation receipt and lease ID/generation. The receipt is expressly a last
+invocation receipt and lease ID/generation. The locked Sprintctl 0.35 basis
+must name the fresh full item release revision (`description:v0`, exact SHA-256
+of the digest-only task description, `revise:0`). A reviewed task requires its
+exact `create_task` review release digest, recomputed from that revision and
+aggregate UUID, the newly frozen browser-outcome contract and empty context
+refs, together with the human-authorized verification contract. An unreviewed task requires the owner's null release digest and default
+checked verification contract. These two shapes were observed with the released
+Sprintctl 0.35.0 and Vuoro service 0.1.120 in a disposable PostgreSQL 17.12 owner
+fixture. A changed basis or verification contract remains held pending owner
+reconciliation. Every subsequent heartbeat retains the same locked basis. The receipt is expressly a last
 authenticated Work owner observation requiring independent current Work proof
 readback. `plan` reports the owner-advertised heartbeat due time. While the
 original intent remains pending and current, an explicitly approved `step`

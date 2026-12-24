@@ -37,9 +37,11 @@ TOOLS = frozenset((*STEPS, "heartbeat"))
 PENDING_REASONS = frozenset({"owner_response_unproven", "gateway_resolution_required", "issuer_access_token_unavailable",
     "owner_observation_unavailable", "owner_observation_stale", "owner_intent_not_pending", "owner_intent_scope_mismatch",
     "issuer_scope_unavailable", "exact_call_approval_required", "owner_task_mismatch", "owner_run_receipt_unbound",
-    "owner_run_receipt_mismatch", "owner_claim_mismatch", "owner_heartbeat_mismatch", "owner_lease_not_current", "owner_lease_mismatch"})
+    "owner_run_receipt_mismatch", "owner_claim_mismatch", "owner_heartbeat_mismatch", "owner_lease_not_current", "owner_lease_mismatch",
+    "owner_lease_basis_mismatch"})
 ULID = r"[0-9A-HJKMNP-TV-Z]{26}"
 HEX = r"[0-9a-f]{64}"
+ITEM_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 REF = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
 MAX_DOCUMENT = 65536
 MAX_RESPONSE = 262144
@@ -207,6 +209,10 @@ def verify_token(cfg, token, key, now):
         raise Refused("issuer_access_token_unavailable") from None
 
 
+def task_description(intent_digest):
+    return "Review intent sha256:" + intent_digest
+
+
 def parameters(cfg, observation, steps, tool, lease=None):
     key = "review-issuer:" + digest({"intent_digest": observation["intent_digest"],
                                     "scope_binding_sha256": cfg["scope_binding_sha256"],
@@ -215,7 +221,7 @@ def parameters(cfg, observation, steps, tool, lease=None):
     if tool == "create_task":
         args = {"sprint_id": cfg["sprint_id"], "track_name": cfg["track_name"], "priority": cfg["priority"],
                 "require_review": cfg["require_review"], "title": "Review occurrence " + intent["request"]["occurrence_id"],
-                "description": "Review intent sha256:" + observation["intent_digest"], "idempotency_key": key}
+                "description": task_description(observation["intent_digest"]), "idempotency_key": key}
     elif tool == "register_run":
         args = {**cfg["run_manifest"], "idempotency_key": key}
     elif tool == "claim_work":
@@ -229,7 +235,7 @@ def parameters(cfg, observation, steps, tool, lease=None):
     return {"name": tool, "repo_id": cfg["repo_id"], "arguments": args}
 
 
-def exact_lease(cfg, value, steps, now):
+def exact_lease(cfg, value, steps, now, *, intent_digest):
     need(type(value) is dict and set(value) == LEASE_FIELDS
          and matches(value["lease_id"], "lease_" + ULID) and integer(value["generation"], 1, 2**53 - 1)
          and type(value["item_id"]) is int and value["item_id"] == steps["create_task"]["result"]["item_id"]
@@ -238,13 +244,37 @@ def exact_lease(cfg, value, steps, now):
          and value["state"] == "active" and all(value[name] is None for name in ("ended_at", "end_reason", "takeover_of", "superseded_by"))
          and integer(value["ttl_seconds"], 30, cfg["max_lease_ttl_seconds"])
          and integer(value["heartbeat_interval_seconds"], 1, value["ttl_seconds"] - 1), "owner_lease_mismatch")
+    # Sprintctl 0.35 pins the locked item's full release revision. A new task
+    # has description version and revise count zero. Bind the exact digest-only
+    # description to that owner revision.
+    description_sha256 = hashlib.sha256(task_description(intent_digest).encode()).hexdigest()
+    revision = value["basis_item_revision"]
+    aggregate = (re.fullmatch(rf"item:({ITEM_UUID})@description:v0@sha256:{description_sha256}@revise:0", revision)
+                 if type(revision) is str else None)
+    need(aggregate is not None, "owner_lease_basis_mismatch")
+    release = steps["create_task"]["result"].get("review_release_digest")
+    if cfg["require_review"]:
+        # create_task freezes the browser-outcome acceptance contract with no
+        # context refs in the same new-item transaction. The canonical owner
+        # release digest also binds the aggregate UUID from the lease revision.
+        expected_release = digest({"aggregate_uuid": aggregate.group(1), "item_revision": revision,
+            "acceptance_contract": {"verification_profile": "human-authorized", "review_protocol": "browser-outcome-v1"},
+            "context_refs": []})
+        need(matches(release, HEX) and release == expected_release, "owner_lease_basis_mismatch")
+        verification = {"profile": "human-authorized", "requirements": ["human-authorization"], "required_checks": []}
+    else:
+        need(release is None, "owner_lease_basis_mismatch")
+        verification = {"profile": "checked", "requirements": ["checks"], "required_checks": []}
+    need(value["basis_release_digest"] == release
+         and type(value["verification"]) is dict and value["verification"] == verification,
+         "owner_lease_basis_mismatch")
     acquired, observed, expires = (stamp(value[name]) for name in ("acquired_at", "heartbeat_at", "expires_at"))
     need(acquired <= observed <= now + 5 and now < expires and abs(expires - observed - value["ttl_seconds"]) < 1,
          "owner_lease_not_current")
     return value
 
 
-def validate_result(cfg, tool, result, steps, now, prior=None, reconcile=False):
+def validate_result(cfg, tool, result, steps, now, *, intent_digest, prior=None, reconcile=False):
     need(type(result) is dict, "owner_response_unproven")
     if tool == "create_task":
         fields = {"item_id"} | ({"review_release_digest"} if cfg["require_review"] else set())
@@ -269,11 +299,11 @@ def validate_result(cfg, tool, result, steps, now, prior=None, reconcile=False):
              and (reconcile or result["resumed"] is False) and result["took_over"] is None
              and result.get("warnings", []) in ([], [{"code": "reclaim-observation-unavailable",
                  "message": "recording reclaim facts requires work:read and work:evidence"}]), "owner_claim_mismatch")
-        exact_lease(cfg, result["lease"], steps, now)
+        exact_lease(cfg, result["lease"], steps, now, intent_digest=intent_digest)
     elif tool == "heartbeat":
         need(set(result) == {"repo_id", "lease"} and result["repo_id"] == cfg["repo_id"] and prior is not None,
              "owner_heartbeat_mismatch")
-        lease = exact_lease(cfg, result["lease"], steps, now)
+        lease = exact_lease(cfg, result["lease"], steps, now, intent_digest=intent_digest)
         need(all(lease[name] == prior[name] for name in LEASE_FIELDS - {"heartbeat_at", "expires_at"})
              and stamp(lease["heartbeat_at"]) >= stamp(prior["heartbeat_at"])
              and stamp(lease["expires_at"]) >= stamp(prior["expires_at"]), "owner_heartbeat_mismatch")
@@ -426,7 +456,8 @@ def read_record(cfg, item, stored):
         need(type(entry) is dict and set(entry) == {"params_sha256", "result", "received_at", "reconciled"}
              and type(entry["reconciled"]) is bool and entry["params_sha256"] == digest(parameters(cfg, item, checked, tool)),
              "issuer_journal_unavailable")
-        validate_result(cfg, tool, entry["result"], checked, record_time(entry["received_at"]), reconcile=entry["reconciled"])
+        validate_result(cfg, tool, entry["result"], checked, record_time(entry["received_at"]),
+                        intent_digest=item["intent_digest"], reconcile=entry["reconciled"])
         checked[tool] = entry
     beat = stored["heartbeat"]
     if beat is not None:
@@ -434,7 +465,8 @@ def read_record(cfg, item, stored):
              and integer(beat["count"], 1, 2**53 - 1), "issuer_journal_unavailable")
         prior = steps["claim_work"]["result"]["lease"]
         need(beat["params_sha256"] == digest(parameters(cfg, item, steps, "heartbeat", prior)), "issuer_journal_unavailable")
-        validate_result(cfg, "heartbeat", beat["result"], steps, record_time(beat["received_at"]), prior=prior)
+        validate_result(cfg, "heartbeat", beat["result"], steps, record_time(beat["received_at"]),
+                        intent_digest=item["intent_digest"], prior=prior)
     pending = stored["pending"]
     if pending is not None:
         tool = STEPS[len(steps)] if len(steps) < len(STEPS) else "heartbeat"
@@ -490,7 +522,7 @@ class Actuator:
             lease = latest_lease(record)
             tool = STEPS[len(steps)] if len(steps) < len(STEPS) else "heartbeat"
             if lease is not None:
-                exact_lease(self.cfg, lease, steps, now)
+                exact_lease(self.cfg, lease, steps, now, intent_digest=item["intent_digest"])
                 if pending is None and now < stamp(lease["heartbeat_at"]) + lease["heartbeat_interval_seconds"]:
                     return {"state": "lease_observed", "receipt": current_receipt(record),
                             "heartbeat_due_at": stamp(lease["heartbeat_at"]) + lease["heartbeat_interval_seconds"]}
@@ -517,10 +549,11 @@ class Actuator:
                 current, _ = current_scope(self.cfg, self.scope_reader(), now)
                 approval(params, current, now)
                 if lease is not None:
-                    exact_lease(self.cfg, lease, steps, now)
+                    exact_lease(self.cfg, lease, steps, now, intent_digest=item["intent_digest"])
                 result = self.gateway(params)
                 received = self.clock()
-                validate_result(self.cfg, tool, result, steps, received, prior=lease, reconcile=action == "reconcile")
+                validate_result(self.cfg, tool, result, steps, received, intent_digest=item["intent_digest"],
+                                prior=lease, reconcile=action == "reconcile")
             except Exception as error:
                 reason = str(error) if isinstance(error, Refused) else "owner_response_unproven"
                 if reason not in PENDING_REASONS:

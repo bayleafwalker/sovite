@@ -2,6 +2,7 @@
 from base64 import urlsafe_b64encode
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 
@@ -20,6 +21,7 @@ RUN = "run_" + "3" * 26
 INVOCATION = "inv_" + "4" * 26
 ATTEMPT = "att_" + "5" * 26
 LEASE = "lease_" + "6" * 26
+ITEM_UUID = "00000000-0000-4000-8000-000000000001"
 
 
 def iso(value):
@@ -55,7 +57,9 @@ class Case:
         self.journal = issuer.Journal(self.root, OCC)
         self.calls = []
         self.results = {
-            "create_task": {"item_id": 37, "review_release_digest": "d" * 64},
+            "create_task": {"item_id": 37, "review_release_digest": digest({"aggregate_uuid": ITEM_UUID,
+                "item_revision": self.basis_revision(), "acceptance_contract": {"verification_profile": "human-authorized",
+                "review_protocol": "browser-outcome-v1"}, "context_refs": []})},
             "register_run": {"run_id": RUN, "correlation_status": "bound", "receipt": {
                 "schema": "sprintctl-run-invocation-receipt/v1", "repo_id": "repo-a", "invocation_id": INVOCATION,
                 "attempt_id": ATTEMPT, "owner_record_kind": "run", "owner_record_id": RUN,
@@ -68,13 +72,20 @@ class Case:
     def make_actuator(self):
         return issuer.Actuator(self.cfg, OCC, self.journal, lambda: deepcopy(self.observation), lambda: deepcopy(self.scope), self.gateway, clock=lambda: self.now)
 
+    def basis_revision(self):
+        description = "Review intent sha256:" + self.item["intent_digest"]
+        return "item:" + ITEM_UUID + "@description:v0@sha256:" + hashlib.sha256(description.encode()).hexdigest() + "@revise:0"
+
     def lease(self):
         return {"lease_id": LEASE, "item_id": 37, "run_id": RUN, "generation": 1,
                 "principal_id": issuer.principal(self.cfg), "workspace_id": WORKSPACE, "state": "active",
                 "ttl_seconds": 600, "heartbeat_interval_seconds": 120, "acquired_at": iso(self.acquired),
                 "heartbeat_at": iso(self.now), "expires_at": iso(self.now + 600), "ended_at": None, "end_reason": None,
-                "takeover_of": None, "superseded_by": None, "basis_item_revision": 1, "basis_release_digest": "d" * 64,
-                "verification": {"profile": "review", "required_checks": []}}
+                "takeover_of": None, "superseded_by": None,
+                "basis_item_revision": self.basis_revision(),
+                "basis_release_digest": self.results["create_task"].get("review_release_digest"),
+                "verification": {"profile": "human-authorized" if self.cfg["require_review"] else "checked",
+                                 "required_checks": [], "requirements": ["human-authorization" if self.cfg["require_review"] else "checks"]}}
 
     def gateway(self, params):
         assert self.journal.read()["pending"]["params"] == params
@@ -233,7 +244,7 @@ def test_stale_changed_and_foreign_authority_fail_before_effect(tmp_path, mutati
     assert len(case.calls) == 1 and case.journal.read()["pending"] is None
 
 
-@pytest.mark.parametrize("mutation", ["generation", "lease_id", "principal_id", "state", "run_id"])
+@pytest.mark.parametrize("mutation", ["generation", "lease_id", "principal_id", "state", "run_id", "basis_release_digest", "basis_item_revision"])
 def test_heartbeat_cannot_change_known_lease(tmp_path, mutation):
     case = Case(tmp_path)
     case.complete()
@@ -457,3 +468,73 @@ def test_claim_other_owner_or_unexpected_reclaim_held(tmp_path, kind):
         case.owner.call("step")
     assert set(case.journal.read()["steps"]) == {"create_task", "register_run"}
     assert len(case.calls) == 3
+
+
+def test_unreviewed_task_accepts_only_null_release_and_checked_bar(tmp_path):
+    case = Case(tmp_path)
+    case.cfg["require_review"] = False
+    case.results["create_task"].pop("review_release_digest")
+    case.owner = case.make_actuator()
+    receipt = case.complete()["receipt"]
+    assert receipt["lease"]["basis_release_digest"] is None
+    assert receipt["lease"]["verification"] == {"profile": "checked", "requirements": ["checks"], "required_checks": []}
+    case.refresh(120)
+    case.step("heartbeat")
+    assert case.journal.read()["heartbeat"]["result"]["lease"]["basis_item_revision"] == receipt["lease"]["basis_item_revision"]
+
+
+@pytest.mark.parametrize("review,mutation", [(True, "foreign_release"), (True, "missing_release"),
+    (True, "integer_revision"), (True, "malformed_revision"), (True, "description_changed"), (True, "aggregate_changed"),
+    (True, "edited_revision"), (True, "revise_decision"), (True, "verification_missing_requirements"),
+    (True, "verification_wrong_bar"), (True, "verification_type"), (False, "foreign_release"), (False, "verification_wrong_bar")])
+def test_claim_requires_exact_task_release_and_fresh_basis(tmp_path, review, mutation):
+    case = Case(tmp_path)
+    if not review:
+        case.cfg["require_review"] = False
+        case.results["create_task"].pop("review_release_digest")
+        case.owner = case.make_actuator()
+    case.step("create_task")
+    case.step("register_run")
+    claim = {"repo_id": "repo-a", "lease": case.lease(), "resumed": False, "took_over": None}
+    valid = deepcopy(claim)
+    lease = claim["lease"]
+    if mutation == "foreign_release":
+        lease["basis_release_digest"] = "0" * 64
+    elif mutation == "missing_release":
+        lease["basis_release_digest"] = None
+    elif mutation == "integer_revision":
+        lease["basis_item_revision"] = 1
+    elif mutation == "malformed_revision":
+        lease["basis_item_revision"] = "item:foreign"
+    elif mutation == "description_changed":
+        lease["basis_item_revision"] = lease["basis_item_revision"].split("@sha256:")[0] + "@sha256:" + "0" * 64 + "@revise:0"
+    elif mutation == "aggregate_changed":
+        lease["basis_item_revision"] = lease["basis_item_revision"].replace(ITEM_UUID, "00000000-0000-4000-8000-000000000002")
+    elif mutation == "edited_revision":
+        lease["basis_item_revision"] = lease["basis_item_revision"].replace("@description:v0@", "@description:v1@")
+    elif mutation == "revise_decision":
+        lease["basis_item_revision"] = lease["basis_item_revision"].replace("@revise:0", "@revise:1")
+    elif mutation == "verification_missing_requirements":
+        lease["verification"].pop("requirements")
+    elif mutation == "verification_type":
+        lease["verification"] = []
+    else:
+        lease["verification"] = ({"profile": "checked", "requirements": ["checks"], "required_checks": []} if review else
+                                 {"profile": "human-authorized", "requirements": ["human-authorization"], "required_checks": []})
+    case.results["claim_work"] = claim
+    case.approve("claim_work")
+    with pytest.raises(issuer.Refused, match="pending_reconciliation"):
+        case.owner.call("step")
+    pending = case.journal.read()["pending"]
+    assert pending["last_refusal"] == "owner_lease_basis_mismatch"
+    assert set(case.journal.read()["steps"]) == {"create_task", "register_run"}
+    with pytest.raises(issuer.Refused, match="reconciliation_required"):
+        case.owner.call("step")
+    assert len(case.calls) == 3
+    valid["resumed"] = True
+    case.results["claim_work"] = valid
+    case.approve("claim_work")
+    receipt = case.owner.call("reconcile")["receipt"]
+    assert case.calls[2] == case.calls[3] and case.journal.read()["pending"] is None
+    assert receipt["lease"] == valid["lease"]
+    assert case.journal.read()["steps"]["claim_work"]["result"]["resumed"] is True
