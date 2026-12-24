@@ -189,7 +189,8 @@ class InteractiveSessionOwner:
             _deny("session_forbidden", 403)
         return job, session.get(WorkerExecutionLease, job_id, with_for_update=True)
 
-    def _binding(self, platform, session, job, lease, scope):
+    @staticmethod
+    def _binding(platform, session, job, lease, scope):
         service = RemoteExecution(platform)
         if lease is None:
             _deny("session_authority_stale", 403)
