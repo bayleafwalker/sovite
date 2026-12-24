@@ -96,8 +96,12 @@ class ArtifactStore:
         if len(body) > max_bytes:
             raise ValueError("protected receipt material exceeds limit")
         sha = hashlib.sha256(body).hexdigest()
-        self._keep_path(receipt_id, sha, create=True)
-        self._write(self._keep_key(receipt_id, sha), body, sha)
+        path = self._keep_path(receipt_id, sha, create=True)
+        if path.exists() or path.is_symlink():
+            if self.get_keep(receipt_id, sha, max_bytes=max_bytes) != body:
+                raise ValueError("protected receipt material mismatch")
+        else:
+            self._write(self._keep_key(receipt_id, sha), body, sha)
         return sha
 
     def get_keep(self, receipt_id: str, sha: str, *, max_bytes: int) -> bytes:
@@ -121,6 +125,19 @@ class ArtifactStore:
         if hashlib.sha256(body).hexdigest() != expected_sha:
             raise ValueError("artifact digest mismatch")
         return body
+
+    def s3_access_key_fingerprint(self) -> str:
+        """Compare dedicated Keep identity to the existing static result key.
+
+        Only called by the opt-in Keep profile. Do not fetch or expose secrets.
+        Garage uses static SigV4 keys for its owner bucket.
+        """
+        from botocore.credentials import Credentials
+
+        credential = self.s3._request_signer._credentials if self.s3 is not None else None
+        if type(credential) is not Credentials or not credential.access_key:
+            raise ValueError("Keep requires an independently identifiable static result key")
+        return hashlib.sha256(credential.access_key.encode("ascii")).hexdigest()
 
     def health(self) -> bool:
         if self.s3:
