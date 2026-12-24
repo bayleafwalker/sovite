@@ -48,6 +48,8 @@ All observations are explicitly labeled `operator_supplied` in candidate project
 
 An exact same-role idempotent replay recovers its existing receipt before re-admission; release still rechecks current authority. A changed binding, rationale or lineage under that caller-scoped key returns `idempotency_conflict` with the owned receipt. MCP reports `previous_attempt_unfinished` and `previous_effect_uncertain` distinctly, without private output. Unknown and foreign receipts share a generic refusal. See [the discovery and retry contract](CALLER-DISCOVERY.md).
 
+The operator console **Routes** view edits a JSON draft in memory, orders installed grants, accepts optional observation and priority-window input, and previews against the current generation. It can load or download the policy JSON. Recipe occurrences continue to use the recipe's fixed grant. For an isolated synthetic browser smoke, run `node tests/browser/route_console_smoke.mjs` with Playwright and a Chromium runtime available; `PLAYWRIGHT_MODULE`, `SOVITE_CHROMIUM` and `SOVITE_PYTHON` select local installations.
+
 ## Data class and workflow admission
 
 An omitted job or workflow `input_class` selects the highest-ranked installed class. An explicit class must exist and fit the selected grant and every receiving destination. Inputs at or above v1alpha2's `restricted_class`, or the highest installed class in v1alpha1, require private-boundary inference. `destinations[].boundary` is private or public; omission derives private from local/private kinds and public from cloud. Native subscription providers and OpenCode Go must use a public cloud destination. Changing a model does not declassify its input.
