@@ -65,6 +65,46 @@ For an existing installation, add the workspace overlay to the saved overlay lis
 
 The console port is bound to loopback by default. Put a private TLS gateway in front of it for remote access, set the exact public origin and enable secure cookies. The Compose network arrangement is useful isolation between services; it is not advertised as the same evidence as a qualified cluster's Cilium/DNS policy.
 
+### Optional native Claude and OpenCode tool images
+
+The Dockerfile also supports the explicit `native-claude` and `native-opencode`
+worker image targets. They consume one independently reviewed Nix tool-only
+OCI supply image pinned by its complete repository digest. The tool supply
+must include the Nix store closure, `/bin/sovite-native-tool`, and
+`/share/sovite/native-tool-supply.json` using `sovite.native-tool-supply/v1`.
+The manifest binds the exact harness kind, version, Nix package root, executable
+and raw ELF payload paths and SHA-256 digests, and the closure registration
+SHA-256 reference. The build independently hashes the installed executable and
+payload, validates the source link and package layout, and retains the manifest.
+The OCI digest binds the complete input image. Review the Nix closure and its
+registration evidence with the supply artifact before choosing that digest.
+
+For example, set `NATIVE_TOOL_IMAGE` to the independently reviewed digest-pinned
+supply and `NATIVE_TOOL_VERSION` to its exact version. Preflight the reference
+before starting Docker's image resolver, then build the matching target.
+
+```bash
+python3 deploy/native_tool_supply.py validate-image "$NATIVE_TOOL_IMAGE" &&
+  docker build --target native-claude \
+  --build-arg NATIVE_TOOL_IMAGE="$NATIVE_TOOL_IMAGE" \
+  --build-arg NATIVE_TOOL_VERSION="$NATIVE_TOOL_VERSION" \
+  --tag sovite-native-claude:reviewed .
+```
+
+Use `--target native-opencode` with the separately reviewed OpenCode supply.
+Each build installs only its own command (`claude` or `opencode`) and verifies
+its exact version with a fresh temporary home, an explicit environment, no
+account credential, and build-time network disabled. The resulting image runs
+as the existing platform UID and carries the supply image/version labels and
+manifest at `/usr/local/share/sovite/native-tool-supply.json`.
+Deploy it through the existing fixed `sovite.harness_api:create_app` recipient
+configuration for the corresponding harness kind. Its readiness endpoint
+checks the binary and fixed configuration. Account enrollment, provider
+requests, workspace access, native permit revocation and guest/supervisor
+isolation all require independent deployment qualification before production
+use. The default runtime and native Codex stages do not depend on these
+optional supply stages.
+
 ## Provision Kubernetes
 
 Use `config/platform.kubernetes.yaml` with `deploy/examples/reference-values.yaml` for the complete reference profile. The reference enables the isolated native service and namespaced Kubernetes diagnostics. The site's values must supply the actual API server CIDRs, published control/native image references, private HTTPS origin, gateway selectors and storage classes where necessary. The empty API CIDR list intentionally fails rendering until the target is bound; the installer never guesses a production API address or grants cluster-admin.
