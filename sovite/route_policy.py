@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 import time
+import hashlib
+import json
 
 from .flow import FlowError, resolve_input_class
 from .policy import native_harness_kind
@@ -89,7 +91,7 @@ def _validate_routes(routes):
     _need(type(routes) is list and 1 <= len(routes) <= 64, "routes must contain 1 to 64 entries")
     allowed = {"id", "grant_ids", "selector", "required_harness_capabilities", "model_id",
                "model_adapter", "model_family", "model_class", "required_billing_basis",
-               "selection", "priority_override"}
+               "selection", "priority_override", "trial"}
     seen = set()
     for route in routes:
         _need(type(route) is dict and set(route) <= allowed and {"id", "selection"} <= set(route),
@@ -123,13 +125,22 @@ def _validate_routes(routes):
                   "Invalid priority override value")
             _need(_timestamp(override["starts_at"]) and _timestamp(override["ends_at"])
                   and override["starts_at"] < override["ends_at"], "Invalid priority override interval")
+        if "trial" in route:
+            trial = route["trial"]
+            _need(type(trial) is dict and set(trial) == {"id", "starts_at", "ends_at", "basis_points"},
+                  "Invalid route trial")
+            _need(_identifier(trial["id"]), "Invalid route trial id")
+            _need(_timestamp(trial["starts_at"]) and _timestamp(trial["ends_at"])
+                  and trial["starts_at"] < trial["ends_at"], "Invalid route trial interval")
+            _need(type(trial["basis_points"]) is int and 0 <= trial["basis_points"] <= 10000,
+                  "Invalid route trial basis points")
 
 
 def _validate_observations(observations):
     _need(type(observations) is list and len(observations) <= 512, "observations must be a bounded list")
     required = {"grant_id", "model_id", "harness_id", "generation", "provenance", "observed_at",
                 "expires_at", "availability", "entitlement", "billing_basis"}
-    allowed = required | {"family", "class", "release", "model_fitness"}
+    allowed = required | {"family", "class", "release", "model_fitness", "offer"}
     by_grant = {}
     for observation in observations:
         _need(type(observation) is dict and required <= set(observation) <= allowed, "Invalid observation")
@@ -152,6 +163,15 @@ def _validate_observations(observations):
             _need(type(fitness) is dict and set(fitness) == {"state", "provenance"}
                   and _choice(fitness["state"], {"qualified", "unqualified", "unknown"})
                   and _text(fitness["provenance"]), "Invalid model fitness observation")
+        if "offer" in observation:
+            offer = observation["offer"]
+            offer_fields = {"kind", "reduction_percent", "provenance", "billing_basis", "observed_at", "expires_at"}
+            _need(type(offer) is dict and set(offer) == offer_fields
+                  and offer["kind"] == "unit_cost_reduction"
+                  and type(offer["reduction_percent"]) is int and 1 <= offer["reduction_percent"] <= 100
+                  and _text(offer["provenance"]) and _text(offer["billing_basis"])
+                  and _timestamp(offer["observed_at"]) and _timestamp(offer["expires_at"])
+                  and offer["observed_at"] < offer["expires_at"], "Invalid offer observation")
         grant_id = observation["grant_id"]
         _need(grant_id not in by_grant, "Duplicate observation grant identity")
         by_grant[grant_id] = observation
@@ -221,13 +241,35 @@ def _observation_projection(observation):
     if observation is None:
         return None, "unknown"
     keys = ("provenance", "observed_at", "expires_at", "availability", "entitlement",
-            "billing_basis", "family", "class", "release", "model_fitness")
+            "billing_basis", "family", "class", "release", "model_fitness", "offer")
     projection = {key: observation[key] for key in keys if key in observation}
     projection["source"] = "operator_supplied"
     projection.setdefault("model_fitness", {"state": "unknown"})
     unknown = (observation["availability"] == "unknown" or observation["entitlement"] == "unknown"
                or observation["billing_basis"].casefold() == "unknown")
     return projection, "unknown" if unknown else "submitted"
+
+
+def trial_cohort(proof, trial_id: str) -> int:
+    """Stable 0..9999 cohort from authenticated logical occurrence identity only."""
+    scope = {key: getattr(proof, key) for key in
+             ("principal_id", "workspace_id", "repository_id", "work_item_id", "occurrence_id")}
+    encoded = json.dumps({"trial_id": trial_id, "scope": scope}, sort_keys=True,
+                         separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(encoded).digest()[:8], "big") % 10000
+
+
+def trial_exclusion(route, now, proof=None):
+    trial = route.get("trial")
+    if trial is None:
+        return None
+    if not trial["starts_at"] <= now < trial["ends_at"]:
+        return "trial_outside_window"
+    if trial["basis_points"] == 0:
+        return "trial_zero_cohort"
+    if proof is None:
+        return "trial_occurrence_required"
+    return None if trial_cohort(proof, trial["id"]) < trial["basis_points"] else "trial_cohort_excluded"
 
 
 def preview(platform, document: dict, *, input_class: str | None = None,
@@ -294,7 +336,7 @@ def preview(platform, document: dict, *, input_class: str | None = None,
                         authorization_denials[grant_id] = exc.code
                     else:
                         authorization_denials[grant_id] = None
-                reason = authorization_denials[grant_id] or _route_exclusion(
+                reason = authorization_denials[grant_id] or trial_exclusion(route, evaluated_at) or _route_exclusion(
                     route, model, harness, observation, generation, evaluated_at)
                 if reason:
                     exclusions.append({"route_id": route["id"], "grant_id": grant_id, "reason": reason})
@@ -306,6 +348,7 @@ def preview(platform, document: dict, *, input_class: str | None = None,
                     "model_id": model["id"], "provider_model": model["model"], "model_adapter": model["adapter"],
                     "harness_id": harness["id"], "harness_kind": harness["kind"],
                     "native_harness_kind": native_harness_kind(harness), "input_class": selected_class,
+                    "trial_eligibility": "conditional_occurrence_required" if "trial" in route else "not_applicable",
                     "owner_admission": "permitted_at_observation",
                     "installation_qualification": installation_qualification,
                     "observation": projection, "observation_state": observation_state,

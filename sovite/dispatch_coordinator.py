@@ -16,6 +16,7 @@ from typing import Protocol
 from .db import BindingState, ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, digest
 from .provider_effects import route_allowed
 from .route_policy_store import read_policy
+from .route_policy import trial_exclusion
 from .service import PlatformError
 
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -306,6 +307,8 @@ class DispatchCoordinator:
             policy = read_policy(self.platform, self.policy_id)
             candidates = []
             for index, route in enumerate(policy["policy"]["routes"]):
+                if trial_exclusion(route, self.clock()) is not None:
+                    continue
                 try:
                     evidence = self._resolve_job_evidence(job, proof, route)
                 except PlatformError:

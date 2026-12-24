@@ -84,10 +84,16 @@ try{
   await page.selectOption("#route-availability","available");await page.selectOption("#route-entitlement","entitled");
   await page.locator("#route-billing").fill("fixture allowance");await page.selectOption("#route-fitness","qualified");
   await page.locator("#route-fitness-source").fill("fixture independent check");
+  await page.locator('[name="offer_percent"]').fill("50");
+  await page.locator('[name="offer_provenance"]').fill("public fixture offer page");
+  await page.locator('[name="offer_billing_basis"]').fill("eligible API unit cost");
+  await page.locator('[name="offer_observed_at"]').fill(time(-10));await page.locator('[name="offer_expires_at"]').fill(time(600));
   await page.getByRole("button",{name:"Insert observation",exact:true}).click();
   response=await preview();result=await response.json();
   const observed=result.candidates.find(candidate=>candidate.grant_id==="incident-forensics").observation;
   assert.equal(observed.source,"operator_supplied");assert.equal(observed.model_fitness.state,"qualified");
+  assert.equal(observed.offer.reduction_percent,50);assert.equal(observed.offer.billing_basis,"eligible API unit cost");
+  await page.locator("#route-preview-result").getByText(/Offer observation: 50% unit-cost reduction/).waitFor();
   await page.locator("#route-preview-result").getByText(/Source: fixture <img/).waitFor();
   assert.equal(await page.locator("#route-preview-result img").count(),0);assert.equal(await page.evaluate(()=>window.xssProbe),undefined);
   assert.equal(result.provider_readiness,"not_probed");

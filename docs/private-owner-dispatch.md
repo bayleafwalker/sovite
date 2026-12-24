@@ -76,6 +76,48 @@ Legacy already-admitted Jobs can still use the private dispatch seam. This
 requires an owner resolver that confirms that exact attempt before provider
 entry. They are never rebound to a different grant, including after a refusal.
 
+## Time-bounded model trials and offer observations
+
+A route may include an explicit `trial` object in its saved versioned
+preferences:
+
+```json
+{
+  "id": "model-trial-q1",
+  "starts_at": 1798761600,
+  "ends_at": 1801440000,
+  "basis_points": 1000
+}
+```
+
+The interval is start-inclusive and end-exclusive. `basis_points` is an integer
+from 0 through 10000. Admission hashes the authenticated logical occurrence's
+principal, workspace, repository, work item and occurrence ID together with the
+stable trial ID. It does not use task text, model output or provider calls. The
+same occurrence gets the same cohort on replay. A route outside its time window
+or outside its cohort is removed before owner evidence resolution and cannot
+become a trial fallback. The occurrence journal captures the policy revision
+and route snapshot, so later preference edits do not change a captured replay.
+Existing routes without `trial` retain their existing selection behavior.
+
+The route console has no authenticated occurrence proof. It therefore labels a
+trial candidate as conditional and requires actual owner admission to make the
+cohort decision; it does not claim that a previewed candidate will be admitted.
+Legacy already-admitted jobs without an occurrence binding cannot enter a
+trial route.
+
+Operator observations may include a time-bounded `offer` with kind
+`unit_cost_reduction`, a 1–100 integer percentage, source provenance, explicit
+billing basis, and observed/expiry epochs. For example, an operator could
+record a **public-source DeepSeek offer observation** as a 50% unit-cost
+reduction for an explicitly named eligible API billing basis, with the public
+offer page and its checked interval in `provenance`, `observed_at` and
+`expires_at`. This illustrates how to record a claim; it does not assert that a
+particular promotion is currently available. The console displays its source,
+basis and freshness window. Offer observations do not alter reservation
+amounts, establish entitlement, or qualify a model; only injected current
+owner evidence and shared budget authority can do that.
+
 ## Remaining production composition
 
 The unit and integration fixtures use distinct concrete installed grants,

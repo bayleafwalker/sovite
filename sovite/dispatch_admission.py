@@ -14,6 +14,7 @@ from .dispatch_coordinator import (
     _matches, _priority, _release_key, evidence_identity, exact_evidence, check_live_job_fence,
 )
 from .route_policy_store import read_policy
+from .route_policy import trial_exclusion
 from .service import PlatformError
 
 _SCHEMA = "sovite.dispatch-occurrence/v1"
@@ -96,6 +97,11 @@ def _select(coordinator, proof, policy):
     now = coordinator.clock()
     groups = []
     for index, route in enumerate(policy["policy"]["routes"]):
+        # A trial's cohort is fixed by the authenticated logical occurrence.
+        # Check before resolving any grant evidence so a nonmember cannot
+        # accidentally enter the trial route or cause it to act as fallback.
+        if trial_exclusion(route, now, proof) is not None:
+            continue
         candidates = []
         for grant_id in grants:
             if grant_id not in route.get("grant_ids", [grant_id]):

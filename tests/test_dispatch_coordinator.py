@@ -12,6 +12,7 @@ from sovite.dispatch_coordinator import (
     DispatchCoordinator, DispatchRefused, DispatchUncertain, OwnerOccurrenceProof, OwnerRunProof, TrustedRouteEvidence,
 )
 from sovite.route_policy_store import read_policy, save_policy
+from sovite.route_policy import trial_cohort
 from sovite.db import Job, MetadataRow, digest
 from sovite.lease_service import LeaseService
 from sqlalchemy import select
@@ -703,3 +704,49 @@ def test_scoped_claim_does_not_change_ordinary_fairness_progress(installed):
         dispatch_occurrence_key=job.resolved["dispatch_occurrence"]["key"])
     assert private_leases.claim().id == job.id
     assert cursor_snapshot() == before
+
+
+@pytest.mark.parametrize("trial_mode,expected", [("zero", "change-assessment"),
+                                                   ("full", "incident-forensics"),
+                                                   ("expired", "change-assessment")])
+def test_trial_cohort_and_window_gate_actual_owner_admission(installed, trial_mode, expected):
+    now = time.time()
+    trial = {"id": "model-trial-public-a", "starts_at": now - 20, "ends_at": now + 60,
+             "basis_points": 10000}
+    if trial_mode == "zero":
+        trial["basis_points"] = 0
+    elif trial_mode == "expired":
+        trial["starts_at"], trial["ends_at"] = now - 20, now
+    routes = [{"id": "trial-model", "selection": "specific", "grant_ids": ["incident-forensics"],
+               "trial": trial},
+              {"id": "general", "selection": "specific", "grant_ids": ["change-assessment"]}]
+    platform, coordinator, owner, _ = _multi(installed, routes)
+    job = coordinator.admit(owner.occurrence, TASK)
+    assert job.grant_id == expected
+    if trial_mode == "full":
+        assert trial_cohort(owner.occurrence, trial["id"]) in range(10000)
+
+
+def test_trial_replay_keeps_captured_cohort_after_policy_edit(installed):
+    now = time.time()
+    trial = {"id": "replay-stable-trial", "starts_at": now - 10, "ends_at": now + 60,
+             "basis_points": 10000}
+    routes = [{"id": "trial-model", "selection": "specific", "grant_ids": ["incident-forensics"], "trial": trial},
+              {"id": "general", "selection": "specific", "grant_ids": ["change-assessment"]}]
+    platform, coordinator, owner, saved = _multi(installed, routes)
+    job = coordinator.admit(owner.occurrence, TASK)
+    assert job.grant_id == "incident-forensics"
+    save_policy(platform, "dispatch-test", saved["revision"],
+                {"schema_version": "sovite.route-policy/v1", "routes": routes[1:]}, actor="operator")
+    replay = coordinator.admit(owner.occurrence, TASK)
+    assert replay.id == job.id and replay.grant_id == "incident-forensics"
+    assert replay.resolved["dispatch_occurrence"]["policy_revision"] == saved["revision"]
+
+
+def test_trial_cohort_uses_logical_scope_and_stable_trial_id_only(installed):
+    _, _, owner, _ = _multi(installed, _specific())
+    proof = owner.occurrence
+    cohort = trial_cohort(proof, "stable-trial")
+    assert 0 <= cohort < 10000
+    assert trial_cohort(replace(proof, task_digest="f" * 64, run_id="another-run",
+                                attempt_id="another-attempt"), "stable-trial") == cohort
