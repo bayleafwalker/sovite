@@ -130,3 +130,26 @@ resolver are absent. Deployment must supply and qualify those actual owner
 interfaces, including native recipient authorization and fault recovery. Keep
 application startup and the ordinary execution API independent of this private
 seam until those dependencies are available.
+
+`sovite.vuoro_commitment_budget.VuoroCommitmentBudget` is the public-source
+transport implementation for that seam. It requires an installed per-proof
+context resolver. Each result binds a budget, profile credential reference,
+explicit SSL context, HTTPS origin/environment, and owner-enrolled provider and
+budget route to the exact principal, workspace, repository, work item, run,
+attempt, lease and fence in the proof. A route is never inferred from saved user
+policy. The adapter uses the released `vuoro-client` invocation API with a
+custom TLS transport (no environment proxy trust and no redirects), performs
+the client's authenticated environment handshake, and does not expose bearer
+values.
+
+Reserve calls `budget.reservation.reserve-v1` with the coordinator reserve key
+as its Vuoro idempotency key and the decimal string work item ID. Only exact
+owner-confirmed 409 `insufficient-headroom` or `unknown-spend`, and 422
+`unknown-route`, become pre-effect refusals. Mark calls
+`budget.reservation.mark-dispatched-v1` with the exact reservation and stable
+dispatch key. Lost responses are reconciled only through
+`budget.reservation.operation-receipt-v1`, with no idempotency key on the read
+and the original operation key in its exact query. A scoped 404 means unknown;
+it never authorizes another reserve or mark. This source adapter remains
+uncomposed until an installed owner enrolls the real credentials, budget, scope,
+route, environment and TLS trust.
