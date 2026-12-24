@@ -63,7 +63,7 @@ def route_evidence_scope(proof, input_class):
         _deny()
     if isinstance(proof, OwnerOccurrenceProof) and input_class != proof.input_class:
         _deny()
-    return "sha256:" + digest({
+    scope = {
         "principal_id": proof.principal_id, "workspace_id": proof.workspace_id,
         "repository_id": proof.repository_id, "work_item_id": proof.work_item_id,
         "run_id": proof.run_id, "attempt_id": proof.attempt_id,
@@ -71,7 +71,10 @@ def route_evidence_scope(proof, input_class):
         "fence": proof.fence, "occurrence_id": proof.occurrence_id,
         "generation": proof.generation, "task_digest": proof.task_digest,
         "input_class": input_class,
-    })
+    }
+    if proof.budget_dispatch_scope_digest is not None:
+        scope["budget_dispatch_scope_digest"] = proof.budget_dispatch_scope_digest
+    return "sha256:" + digest(scope)
 
 
 def _candidate(value, now):

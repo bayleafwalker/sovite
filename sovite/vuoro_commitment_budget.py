@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .dispatch_coordinator import DispatchRefused, DispatchUncertain, OwnerOccurrenceProof, OwnerRunProof
+from .vuoro_budget_dispatch import CloudCommitmentBudgetContext, invoke_cloud_budget
 
 
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -51,7 +52,7 @@ class CommitmentBudgetContextResolver:
     using the original key or reservation ID. Never derive it from a caller.
     """
     def resolve(self, proof: OwnerOccurrenceProof | OwnerRunProof, *, operation_key: str,
-                evidence=None, reservation_id: str | None = None) -> CommitmentBudgetContext | None:  # pragma: no cover - interface
+                evidence=None, reservation_id: str | None = None) -> CommitmentBudgetContext | CloudCommitmentBudgetContext | None:  # pragma: no cover - interface
         raise NotImplementedError
 
 
@@ -73,6 +74,11 @@ def _proof_matches(context: CommitmentBudgetContext, proof: OwnerOccurrenceProof
 
 
 def _validate_context(context, proof):
+    if type(context) is CloudCommitmentBudgetContext:
+        return context.validate(proof)
+    # A proof enrolled for the Cloud adjunct must never fall back to the
+    # direct-owner credential or lose its exact external scope.
+    _need(proof.budget_dispatch_scope_digest is None)
     _need(isinstance(context, CommitmentBudgetContext) and _proof_matches(context, proof))
     _need(type(context.budget_id) is str and bool(_TOKEN.fullmatch(context.budget_id)))
     _need(type(context.work_item_id) is int and 0 < context.work_item_id < 2**63)
@@ -111,8 +117,8 @@ class VuoroCommitmentBudget:
                 proof, operation_key=key, evidence=evidence, reservation_id=reservation_id), proof)
         except DispatchUncertain:
             raise
-        except Exception as exc:
-            raise DispatchUncertain("Vuoro owner context is unavailable") from exc
+        except Exception:
+            raise DispatchUncertain("Vuoro owner context is unavailable") from None
 
     @staticmethod
     def _sync(awaitable):
@@ -128,15 +134,18 @@ class VuoroCommitmentBudget:
         raise DispatchUncertain("Vuoro budget transport cannot run inside an active event loop")
 
     def _invoke(self, context, operation, arguments, *, idempotency_key=None, repo_id=None):
-        from vuoro_client import AsyncVuoroClient
         _need(type(operation) is str and operation.startswith("budget.reservation."))
-        transport = httpx.AsyncHTTPTransport(verify=context.tls_context, proxy=None, retries=0)
 
         async def reject_redirect(response):
             if 300 <= response.status_code < 400:
                 raise DispatchUncertain("Vuoro transport redirected")
 
         async def call():
+            if type(context) is CloudCommitmentBudgetContext:
+                return await invoke_cloud_budget(context, operation, arguments,
+                                                 idempotency_key=idempotency_key, repo_id=repo_id)
+            from vuoro_client import AsyncVuoroClient
+            transport = httpx.AsyncHTTPTransport(verify=context.tls_context, proxy=None, retries=0)
             # Bind a single owner credential to the entire handshake/catalog/invocation.
             token = context.credential_resolver(context.profile.credential_ref)
             _need(type(token) is str and bool(token) and token.isprintable())
