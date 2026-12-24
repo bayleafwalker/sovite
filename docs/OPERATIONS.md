@@ -837,3 +837,17 @@ The optional separate-container native recipient profile holds the TLS key
 and check-only owner permit token outside the recipient container. The
 [guest boundary design](native-recipient-guest-boundary.md) identifies the
 remaining separate guest, ledger and provider-account isolation qualification.
+
+### Candidate 0.1.32
+
+The optional fixed C0 Castle SIG guest route uses the reviewed Sandbox
+controller and exact template, pool, claim, runtime and Pod identity. See
+[Castle recipient operations](operations/castle-recipient.md) for qualification
+and the independent absence and expiry boundaries. The Routes editor now
+supports a provider preference with stable harness kinds and model destination
+boundary plus latest-qualified family/class selection. Typed review packet
+admission can compose a dedicated [private owner dispatcher](private-owner-dispatch.md)
+with exact independently enrolled Work proof, budget and route evidence. The
+new proof client is source-compatible with the separately qualified scoped
+owner endpoint; installed owner enrollment and actual worker/provider
+qualification determine live availability.

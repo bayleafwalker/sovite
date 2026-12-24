@@ -170,3 +170,29 @@ def test_noncurrent_packet_and_foreign_work_proof_refused_before_reserve(install
     bundle["operator_recipes"][0].pop("review_packet")
     with pytest.raises(PolicyError):
         validate_bundle(bundle)
+
+
+def test_typed_review_uses_enrolled_work_proof_resolver_and_replays_own_receipt(installed):
+    from sovite.vuoro_work_proof import VuoroWorkProofResolver
+    from test_vuoro_work_proof import enrollment as work_enrollment, facts, Reader
+
+    platform, recipe, body, occurrence, task, issuer, budget, coordinator, owner = fixture(installed)
+    enrollment = replace(work_enrollment(issuer.occurrence), recipe_id=recipe["id"])
+    issuer.occurrence = enrollment.occurrence
+    reader = Reader(facts(enrollment, time.time()))
+    resolver = VuoroWorkProofResolver(platform, reader, (enrollment,))
+    coordinator.owner_proof = resolver
+    with TestClient(create_app(platform.settings, platform, review_dispatch_owner=owner)) as client:
+        accepted = client.post(PATH, headers=headers(CALLER), json=body)
+        assert accepted.status_code == 201, accepted.text
+        with platform.db.sessions() as session:
+            job = session.scalar(select(Job))
+        proof = _run_proof(coordinator, issuer, job)
+        assert resolver.resolve(proof) == proof
+        # A live foreign or stale Work lease cannot launch through the resolver;
+        # the caller's exact previously accepted occurrence receipt stays valid.
+        reader.value[2]["current_lease"]["stale"] = True
+        assert resolver.resolve(proof) is None
+        replay = client.post(PATH, headers=headers(CALLER), json=body)
+        assert replay.status_code == 201 and replay.json()["receipt"] == accepted.json()["receipt"]
+        assert len(budget.calls) == 1 and coordinator.worker.calls == 0
