@@ -114,6 +114,23 @@ def model_verify(model: dict) -> ssl.SSLContext | bool:
         raise RuntimeFailure("model_trust_missing") from None
 
 
+def harness_verify(harness: dict) -> ssl.SSLContext | bool:
+    name = harness.get("tls_trust")
+    if not name:
+        return True
+    path = Path(os.environ.get("SOVITE_HARNESS_TRUST_DIR", "/harness-trust")) / f"{name}.pem"
+    if not path.is_file():
+        raise RuntimeFailure("model_trust_missing")
+    try:
+        # A harness pin is the complete trust store for this peer. Do not add
+        # operating-system roots or consult proxy-provided TLS settings.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(path))
+        return context
+    except (OSError, ssl.SSLError):
+        raise RuntimeFailure("model_trust_missing") from None
+
+
 def token_headers(config: dict) -> dict[str, str]:
     env_name = config.get("api_key_env")
     if not env_name:
@@ -369,7 +386,7 @@ class AdapterRunner:
         try:
             result = await self.request_json("POST", endpoint, payload=payload, headers=headers,
                 timeout=int(recipe["grant"].get("timeout_seconds", 300)),
-                native_dispatch=witness)
+                verify=harness_verify(harness), native_dispatch=witness)
             if native_external:
                 # Preserve the exact fixed Responses harness result contract;
                 # an arbitrary successful HTTP dictionary is not a completion.

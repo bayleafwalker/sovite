@@ -5,7 +5,12 @@ kind: Service
 metadata: {name: {{ $name }}-native-harness}
 spec:
   selector: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: native-harness}
-  ports: [{name: http, port: 8090, targetPort: http}]
+  ports:
+    {{- if .Values.nativePermit.enabled }}
+    - {name: https, port: 8443, targetPort: https}
+    {{- else }}
+    - {name: http, port: 8090, targetPort: http}
+    {{- end }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -61,8 +66,28 @@ spec:
         - name: native-harness
           image: {{ include "sovite.image" .Values.nativeHarness.image | quote }}
           command: [uvicorn]
-          args: [sovite.harness_api:create_app, --factory, --host, 0.0.0.0, --port, "8090"]
-          ports: [{name: http, containerPort: 8090}]
+          args:
+            - sovite.harness_api:create_app
+            - --factory
+            - --host
+            - 0.0.0.0
+            {{- if .Values.nativePermit.enabled }}
+            - --port
+            - "8443"
+            - --ssl-certfile
+            - /harness-tls/tls.crt
+            - --ssl-keyfile
+            - /harness-tls/tls.key
+            {{- else }}
+            - --port
+            - "8090"
+            {{- end }}
+          ports:
+            {{- if .Values.nativePermit.enabled }}
+            - {name: https, containerPort: 8443}
+            {{- else }}
+            - {name: http, containerPort: 8090}
+            {{- end }}
           env:
             - {name: SOVITE_BUNDLE_PATH, value: /config/bundle.yaml}
             - {name: SOVITE_HARNESS_AGENT_ID, value: {{ .Values.nativeHarness.agentId | quote }}}
@@ -72,19 +97,39 @@ spec:
             {{- end }}
             - name: SOVITE_HARNESS_TOKEN
               valueFrom:
+                {{- if .Values.nativePermit.enabled }}
+                secretKeyRef: {name: {{ .Values.nativePermit.harnessTokenSecret }}, key: token}
+                {{- else }}
                 secretKeyRef: {name: {{ .Values.runtimeSecret }}, key: SOVITE_HARNESS_TOKEN}
+                {{- end }}
+            {{- if .Values.nativePermit.enabled }}
+            - {name: SOVITE_NATIVE_PERMIT_ORIGIN, value: {{ printf "https://%s-control.%s.svc.%s:8443" (include "sovite.fullname" .) .Release.Namespace .Values.networkPolicy.clusterDomain | quote }} }
+            - {name: SOVITE_NATIVE_PERMIT_CA, value: /owner-trust/ca.crt}
+            - name: SOVITE_NATIVE_PERMIT_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.nativePermit.permitTokenSecret }}, key: token}
+            {{- end }}
             {{- with include "sovite.modelCredentialEnv" . }}{{ . | nindent 12 }}{{- end }}
             {{- with include "sovite.modelTrustEnv" . }}{{ . | nindent 12 }}{{- end }}
             - {name: SOVITE_NATIVE_HOME_ROOT, value: /native-home}
           resources: {{ toYaml .Values.nativeHarness.resources | nindent 12 }}
           securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          {{- if .Values.nativePermit.enabled }}
+          readinessProbe: {httpGet: {scheme: HTTPS, path: /health/ready, port: https}, initialDelaySeconds: 10, periodSeconds: 10}
+          livenessProbe: {httpGet: {scheme: HTTPS, path: /health/live, port: https}, initialDelaySeconds: 30, periodSeconds: 20}
+          {{- else }}
           readinessProbe: {httpGet: {path: /health/ready, port: http}, initialDelaySeconds: 10, periodSeconds: 10}
           livenessProbe: {httpGet: {path: /health/live, port: http}, initialDelaySeconds: 30, periodSeconds: 20}
+          {{- end }}
           volumeMounts:
             - {name: bundle, mountPath: /config, readOnly: true}
             - {name: state, mountPath: /state/harness}
             - {name: tmp, mountPath: /tmp}
             - {name: native-home, mountPath: /native-home}
+            {{- if .Values.nativePermit.enabled }}
+            - {name: harness-tls, mountPath: /harness-tls, readOnly: true}
+            - {name: owner-trust, mountPath: /owner-trust, readOnly: true}
+            {{- end }}
             {{- if .Values.modelTrust }}
             - {name: model-trust, mountPath: /model-trust, readOnly: true}
             {{- end }}
@@ -105,6 +150,12 @@ spec:
           persistentVolumeClaim: {claimName: {{ $name }}-native-harness}
         - {name: tmp, emptyDir: {sizeLimit: 256Mi}}
         - {name: native-home, emptyDir: {sizeLimit: 256Mi}}
+        {{- if .Values.nativePermit.enabled }}
+        - name: harness-tls
+          secret: {secretName: {{ .Values.nativePermit.harnessTlsSecret }}, defaultMode: 0440}
+        - name: owner-trust
+          secret: {secretName: {{ .Values.nativePermit.harnessTrustSecret }}, items: [{key: ca.crt, path: ca.crt}], defaultMode: 0444}
+        {{- end }}
         {{- if .Values.modelTrust }}
         - name: model-trust
           configMap: {name: {{ $name }}-model-trust}

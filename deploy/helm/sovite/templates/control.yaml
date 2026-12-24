@@ -13,7 +13,13 @@ metadata:
   labels: {{ include "sovite.labels" . | nindent 4 }}
 spec:
   selector: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: control}
+  {{- if .Values.nativePermit.enabled }}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+    - {name: native-permit-https, port: 8443, targetPort: native-permit-https}
+  {{- else }}
   ports: [{name: http, port: 8080, targetPort: http}]
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -46,6 +52,11 @@ spec:
             {{- if .Values.control.operatorRecipesSchedulerEnabled }}
             - {name: SOVITE_OPERATOR_RECIPES_SCHEDULER_ENABLED, value: "true"}
             {{- end }}
+            {{- if .Values.nativePermit.enabled }}
+            - name: SOVITE_NATIVE_PERMIT_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.nativePermit.permitTokenSecret }}, key: token}
+            {{- end }}
           resources: {{ toYaml .Values.control.resources | nindent 12 }}
           securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           livenessProbe: {httpGet: {path: /health/live, port: http}, initialDelaySeconds: 15, periodSeconds: 20}
@@ -55,6 +66,18 @@ spec:
             - {name: bundle, mountPath: /config, readOnly: true}
             - {name: trust, mountPath: /trust, readOnly: true}
             - {name: tmp, mountPath: /tmp}
+        {{- if .Values.nativePermit.enabled }}
+        - name: native-permit-verifier
+          image: {{ .Values.nativePermit.verifierImage | quote }}
+          ports: [{name: native-permit-https, containerPort: 8443}]
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {httpGet: {scheme: HTTPS, path: /healthz, port: native-permit-https}, periodSeconds: 10}
+          livenessProbe: {httpGet: {scheme: HTTPS, path: /healthz, port: native-permit-https}, periodSeconds: 20}
+          volumeMounts:
+            - {name: native-permit-nginx, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf, readOnly: true}
+            - {name: owner-verifier-tls, mountPath: /verifier-tls, readOnly: true}
+            - {name: nginx-tmp, mountPath: /tmp}
+        {{- end }}
       volumes:
         - name: bundle
           configMap:
@@ -64,6 +87,14 @@ spec:
           configMap: {name: {{ .Values.qualification.configMap }}}
         - name: tmp
           emptyDir: {sizeLimit: 128Mi}
+        {{- if .Values.nativePermit.enabled }}
+        - name: native-permit-nginx
+          configMap: {name: {{ $name }}-native-permit-verifier}
+        - name: owner-verifier-tls
+          secret: {secretName: {{ .Values.nativePermit.ownerTlsSecret }}, defaultMode: 0440}
+        - name: nginx-tmp
+          emptyDir: {sizeLimit: 16Mi}
+        {{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

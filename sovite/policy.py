@@ -165,6 +165,7 @@ DEFINITIONS = {
         "capabilities": REFS, "endpoint": TEXT,
         "cancel_endpoint": TEXT,
         "api_key_env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,95}$"},
+        "tls_trust": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
         "executable": {"type": "string", "minLength": 1, "maxLength": 512},
         "idempotent": {"type": "boolean"},
         "authentication": obj(["mode"], {
@@ -498,6 +499,8 @@ def validate_bundle(bundle: dict) -> dict:
             if not harness.get("endpoint"):
                 _fail(f"{harness['id']}: agent-http requires an endpoint")
             _endpoint(harness["endpoint"], harness["id"], local=True)
+            if harness.get("tls_trust") and urlsplit(harness["endpoint"]).scheme != "https":
+                _fail(f"{harness['id']}: tls_trust requires an HTTPS endpoint")
             if urlsplit(harness["endpoint"]).path == RUN_PATH and (
                     not fenced_harness(harness) or not native_harness_kind(harness)):
                 _fail("The fenced route requires a fixed native harness and its dedicated credential")

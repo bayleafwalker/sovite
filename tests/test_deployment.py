@@ -293,6 +293,72 @@ def test_model_trust_is_mounted_where_models_are_called(tmp_path):
     assert render(tmp_path, {'modelTrust': {'model-host': 'not a certificate'}}).returncode != 0
 
 
+def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
+    legacy = render(tmp_path, {'nativeHarness': {'enabled': True}})
+    assert legacy.returncode == 0, legacy.stderr
+    legacy_rows = [r for r in yaml.safe_load_all(legacy.stdout) if r]
+    assert not any(r['metadata']['name'].endswith('-native-permit-verifier') for r in legacy_rows)
+    old_service = next(r for r in legacy_rows if r['kind'] == 'Service' and r['metadata']['name'] == 'sovite-native-harness')
+    assert old_service['spec']['ports'] == [{'name': 'http', 'port': 8090, 'targetPort': 'http'}]
+
+    result = render(tmp_path, {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True}})
+    assert result.returncode == 0, result.stderr
+    rows = [r for r in yaml.safe_load_all(result.stdout) if r]
+    resources = {(r['kind'], r['metadata']['name']): r for r in rows}
+    harness = resources[('Deployment', 'sovite-native-harness')]['spec']['template']['spec']
+    worker = resources[('Deployment', 'sovite-worker')]['spec']['template']['spec']
+    control = resources[('Deployment', 'sovite-control')]['spec']['template']['spec']
+    hcontainer = harness['containers'][0]
+    henv = {e['name']: e for e in hcontainer['env']}
+    assert henv['SOVITE_NATIVE_PERMIT_ORIGIN']['value'] == 'https://sovite-control.sovite.svc.cluster.local:8443'
+    assert henv['SOVITE_NATIVE_PERMIT_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-permit-token'
+    assert henv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-harness-token'
+    assert all(not e['name'].startswith('SOVITE_NATIVE_PERMIT') for e in worker['containers'][0]['env'])
+    worker_secret_names = {v['secret']['secretName'] for v in worker['volumes'] if 'secret' in v}
+    assert worker_secret_names == {'sovite-native-harness-ca'}
+    assert 'SOVITE_NATIVE_PERMIT_TOKEN' in {e['name'] for e in control['containers'][0]['env']}
+    assert next(c for c in control['containers'] if c['name'] == 'native-permit-verifier')['ports'] == [{'name': 'native-permit-https', 'containerPort': 8443}]
+    config = resources[('ConfigMap', 'sovite-native-permit-verifier')]['data']['default.conf']
+    assert 'location = /internal/native/v1/check' in config
+    assert 'location / { return 404; }' in config
+    assert 'proxy_pass http://127.0.0.1:8080/internal/native/v1/check' in config
+    policies = {r['metadata']['name']: r['spec'] for r in rows if r['kind'] == 'NetworkPolicy'}
+    assert policies['sovite-native-harness']['ingress'][0]['ports'] == [{'protocol': 'TCP', 'port': 8443}]
+    assert policies['sovite-native-harness']['egress'][-1]['ports'] == [{'protocol': 'TCP', 'port': 8443}]
+    assert policies['sovite-control-ingress']['ingress'][0]['ports'] == [{'protocol': 'TCP', 'port': 8443}]
+
+    for bad in (
+        {'nativePermit': {'enabled': True}},
+        {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, 'harnessTokenSecret': 'bad_name'}},
+        {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, 'harnessTokenSecret': 'shared', 'permitTokenSecret': 'shared'}},
+    ):
+        assert render(tmp_path, bad).returncode != 0
+
+
+def test_deployment_contract_requires_pinned_https_fenced_native_binding():
+    import sys
+    sys.path.insert(0, str(CHART.parents[2] / 'scripts'))
+    from deployment_contract import load_values, validate_bindings
+    from sovite.policy import load_bundle
+
+    bundle, _ = load_bundle(CHART.parents[2] / 'config/platform.kubernetes.yaml')
+    native = next(h for h in bundle['harnesses'] if h['kind'] == 'agent-http')
+    native.update(endpoint='https://sovite-native-harness.sovite.svc.cluster.local:8443/run-fenced',
+                  cancel_endpoint='https://sovite-native-harness.sovite.svc.cluster.local:8443/cancel',
+                  tls_trust='recipient-harness')
+    values = load_values(CHART, [])
+    values['nativeHarness']['enabled'] = True
+    values['nativePermit']['enabled'] = True
+    values['kubernetesTools'].update(enabled=True, namespace='sovite', apiServerCIDRs=['192.0.2.10/32'])
+    validate_bindings(bundle, values, 'sovite')
+    native['endpoint'] = 'https://sovite-native-harness:8443/run-fenced'
+    with pytest.raises(ValueError, match='exact enrolled cluster DNS'):
+        validate_bindings(bundle, values, 'sovite')
+    native['endpoint'] = 'http://sovite-native-harness.sovite.svc.cluster.local:8443/run-fenced'
+    with pytest.raises(ValueError, match='HTTPS'):
+        validate_bindings(bundle, values, 'sovite')
+
+
 def test_native_sandbox_needs_user_namespace_with_localhost_profile(tmp_path):
     def pod(values):
         result = render(tmp_path, values)

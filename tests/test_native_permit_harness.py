@@ -2,7 +2,9 @@
 import asyncio
 import json
 import os
+import re
 import signal
+import ssl
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,7 +16,7 @@ import httpx
 import yaml
 
 from sovite import harness_api, policy
-from sovite.adapters import AdapterRunner, RuntimeFailure
+from sovite.adapters import AdapterRunner, RuntimeFailure, harness_verify
 from sovite.native_permit import (CHECK_PATH, PERMIT_TOKEN, PROOF_HEADER, RUN_PATH,
                                   attempt_proof, body_digest)
 from sovite.native_permit_client import Attempt, PermitClient, PermitDenied
@@ -46,6 +48,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
             "SOVITE_HARNESS_TOKEN": BEARER, "SOVITE_BUNDLE_PATH": str(self.path),
             "SOVITE_HARNESS_STATE_PATH": str(self.root / "ledger"),
             "SOVITE_NATIVE_PERMIT_ORIGIN": ORIGIN, PERMIT_TOKEN: TOKEN,
+            "SOVITE_NATIVE_PERMIT_CA": ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt",
         }, clear=True))
         self.calls, self.runs = [], []
         self.allowed = True
@@ -88,10 +91,28 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.root / "ledger/tasks.sqlite3") as db:
             return db.execute("SELECT id,state,result FROM tasks ORDER BY id").fetchall()
 
+    async def test_recipient_trust_is_one_pinned_ca_and_client_ignores_proxy_env(self):
+        source = Path(ssl.get_default_verify_paths().cafile or "/etc/ssl/certs/ca-certificates.crt").read_text()
+        ca = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", source, re.S).group(0)
+        trust = self.root / "trust"
+        trust.mkdir()
+        (trust / "recipient-harness.pem").write_text(ca + "\n")
+        with patch.dict(os.environ, {"SOVITE_HARNESS_TRUST_DIR": str(trust)}):
+            context = harness_verify({"tls_trust": "recipient-harness"})
+        self.assertEqual(len(context.get_ca_certs()), 1)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        client = AdapterRunner().client(verify=context)
+        try:
+            self.assertFalse(client.trust_env)
+        finally:
+            await client.aclose()
+
     def test_explicit_config_fails_before_ledger(self):
         for field, value in [(PERMIT_TOKEN, ""), (PERMIT_TOKEN, BEARER),
                              ("SOVITE_NATIVE_PERMIT_ORIGIN", "http://owner.invalid"),
-                             ("SOVITE_NATIVE_PERMIT_ORIGIN", "https://owner.invalid/other")]:
+                             ("SOVITE_NATIVE_PERMIT_ORIGIN", "https://owner.invalid/other"),
+                             ("SOVITE_NATIVE_PERMIT_CA", "")]:
             with patch.dict(os.environ, {field: value}), self.assertRaises(ValueError):
                 harness_api.create_app()
         self.assertFalse((self.root / "ledger").exists())

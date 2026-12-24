@@ -43,7 +43,14 @@ class PermitClient:
         parsed = urlsplit(origin)
         if not parsed.hostname or parsed.port == 0:
             raise ValueError("Invalid native permit origin")
-        return cls(origin, token, ssl.create_default_context(cafile=ca or None))
+        if not ca:
+            raise ValueError("Fenced harness requires an exact owner CA pin")
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=ca)
+        except (OSError, ssl.SSLError):
+            raise ValueError("Fenced harness owner CA pin is unavailable") from None
+        return cls(origin, token, context)
 
     async def check(self, task_id, digest, proof):
         nonce = secrets.token_hex(16)
