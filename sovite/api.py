@@ -241,6 +241,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     install_execution_routes(app, platform, settings)
     from .native_permit_api import install_routes as install_native_permit_routes
     install_native_permit_routes(app, platform, settings)
+    from .model_peer_scope import install_routes as install_model_peer_scope_routes
+    install_model_peer_scope_routes(app, platform, settings)
     from .resource_owner_api import install_routes as install_resource_owner_routes
     install_resource_owner_routes(app, platform, settings)
 
@@ -259,6 +261,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             limit = 4096 if recovery_metadata_route else (65_536 if execution_route else settings.max_request_bytes + 4096)
             if request.url.path == "/internal/native/v1/check":
                 limit = 4096
+            elif request.url.path == "/internal/operator-peer/v1/job-scope":
+                limit = 16 * 1024
             length = request.headers.get("content-length")
             try:
                 if length is not None and int(length) > limit:
