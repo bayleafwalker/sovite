@@ -1,0 +1,158 @@
+name: Publish Sovite source and wheel
+on:
+  push:
+    tags: ['v*']
+permissions:
+  actions: read
+  attestations: write
+  contents: write
+  id-token: write
+concurrency:
+  group: sovite-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          version: '0.13.13'
+          python-version: '3.12.14'
+          enable-cache: true
+      - name: Require exact canonical CI and immutable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          commit=$(git rev-parse "refs/tags/$tag^{commit}")
+          test "$commit" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$commit" origin/main
+          python - "$tag" <<'PY'
+          import sys
+          from pathlib import Path
+          from scripts.verify_release_assets import package_version
+          print(package_version(sys.argv[1], Path.cwd()))
+          PY
+          mkdir -p "$RUNNER_TEMP/sovite-release"
+          for attempt in $(seq 1 90); do
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yaml --commit "$commit" --branch main --event push --limit 10 --json databaseId,status,conclusion --jq '[.[] | select(.status=="completed" and .conclusion=="success")] | min_by(.databaseId).databaseId // empty')
+            if [[ -n "$run" ]]; then
+              gh run view "$run" --repo "$GITHUB_REPOSITORY" --json databaseId,headSha,headBranch,event,status,conclusion,jobs > "$RUNNER_TEMP/sovite-release/ci.json"
+              python - "$commit" "$RUNNER_TEMP/sovite-release/ci.json" <<'PY'
+          import json, sys
+          from scripts.verify_release_assets import verify_ci
+          with open(sys.argv[2]) as source:
+              verify_ci(json.load(source), sys.argv[1])
+          PY
+              exit 0
+            fi
+            sleep 20
+          done
+          echo 'Exact canonical CI did not pass within the release window' >&2
+          exit 1
+      - name: Build twice from exact tracked source and install locked wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_dir="$RUNNER_TEMP/sovite-release"
+          version="${GITHUB_REF_NAME#v}"
+          export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          umask 022
+          uv venv --python 3.12.14 "$release_dir/builder"
+          uv pip install --python "$release_dir/builder/bin/python" -r requirements.lock
+          uv lock --check
+          for build in first second; do
+            mkdir -p "$release_dir/source-$build" "$release_dir/$build"
+            git archive HEAD | tar -x -C "$release_dir/source-$build"
+            (
+              cd "$release_dir/source-$build"
+              "$release_dir/builder/bin/python" scripts/package_release.py --output "$release_dir/$build/sovite-platform-$version.zip"
+              uv build --wheel --no-build-isolation --python "$release_dir/builder/bin/python" --no-sources --out-dir "$release_dir/$build"
+            )
+          done
+          uv venv --python 3.12.14 "$release_dir/install"
+          uv pip install --python "$release_dir/install/bin/python" -r requirements.lock "$release_dir/first/sovite_platform-$version-py3-none-any.whl"
+          uv pip check --python "$release_dir/install/bin/python"
+          (
+            cd "$release_dir"
+            test "$("$release_dir/install/bin/sovite" --version)" = "sovite $version"
+            "$release_dir/install/bin/sovite-opencode-catalog" --help >/dev/null
+            "$release_dir/install/bin/sovite-route-evidence-attestor" --help >/dev/null
+          )
+          python scripts/verify_release_assets.py --tag "$GITHUB_REF_NAME" --ci "$release_dir/ci.json" --first "$release_dir/first" --second "$release_dir/second"
+          (cd "$release_dir/first"; sha256sum -c SHA256SUMS)
+      - name: Attest the source archive, wheel and integrity records
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ${{ runner.temp }}/sovite-release/first/*.zip
+            ${{ runner.temp }}/sovite-release/first/*.whl
+            ${{ runner.temp }}/sovite-release/first/SHA256SUMS
+            ${{ runner.temp }}/sovite-release/first/release-provenance.json
+      - name: Publish only independently verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          commit=$(git rev-parse HEAD)
+          release_dir="$RUNNER_TEMP/sovite-release"
+          assets=("sovite-platform-$version.zip" "sovite_platform-$version-py3-none-any.whl" SHA256SUMS release-provenance.json)
+          marker="Automated Sovite immutable release for $commit"
+          printf '%s\n\nExact canonical CI, deterministic tracked-source builds, locked installation, archive checksums and GitHub artifact attestations were verified.\n' "$marker" > "$release_dir/notes.md"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,body,assets > "$release_dir/existing.json" 2>/dev/null; then
+            # A failed run may have left its own incomplete draft. Refuse any
+            # other draft, extra assets or any already published release.
+            python - "$release_dir/existing.json" "$marker" "${assets[@]}" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as source:
+              release = json.load(source)
+          if (not release['isDraft'] or release['body'].splitlines()[:1] != [sys.argv[2]]
+                  or not {asset['name'] for asset in release['assets']} <= set(sys.argv[3:])):
+              raise SystemExit('Existing release is not this workflow\'s recoverable draft')
+          PY
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Sovite $version" --notes-file "$release_dir/notes.md"
+          fi
+          # Resume only missing assets and confirm the draft immediately before
+          # uploading. Existing bytes must match; never overwrite any asset.
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > "$release_dir/draft.json"
+          test "$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["isDraft"])' "$release_dir/draft.json")" = True
+          mkdir "$release_dir/partial"
+          mapfile -t existing < <(python -c 'import json,sys; print("\n".join(a["name"] for a in json.load(open(sys.argv[1]))["assets"]))' "$release_dir/draft.json")
+          for name in "${existing[@]}"; do
+            [[ -z "$name" ]] && continue
+            matched=false
+            for expected in "${assets[@]}"; do [[ "$name" == "$expected" ]] && matched=true; done
+            test "$matched" = true
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$release_dir/partial"
+            cmp "$release_dir/first/$name" "$release_dir/partial/$name"
+          done
+          uploads=()
+          for name in "${assets[@]}"; do
+            [[ -f "$release_dir/partial/$name" ]] || uploads+=("$release_dir/first/$name")
+          done
+          if (( ${#uploads[@]} )); then gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "${uploads[@]}"; fi
+          mkdir "$release_dir/downloaded"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$release_dir/downloaded"
+          for name in "${assets[@]}"; do cmp "$release_dir/first/$name" "$release_dir/downloaded/$name"; done
+          (cd "$release_dir/downloaded"; sha256sum -c SHA256SUMS)
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,body,assets > "$release_dir/final.json"
+          python - "$release_dir/final.json" "$marker" "${assets[@]}" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as source:
+              release = json.load(source)
+          if (not release['isDraft'] or release['body'].splitlines()[:1] != [sys.argv[2]]
+                  or {asset['name'] for asset in release['assets']} != set(sys.argv[3:])):
+              raise SystemExit('Release draft identity or inventory changed before publication')
+          PY
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

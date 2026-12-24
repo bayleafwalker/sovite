@@ -766,3 +766,14 @@ credential-free inventory or separately signed reviewed catalog evidence
 with an independent positive account entitlement assertion. It supplies
 signed route attestor facts for an explicit enrollment and expiry. See
 `docs/private-owner-dispatch.md` for the operational qualification.
+
+### Attested source releases
+
+Future version tags use the repository's `publish-release.yaml` workflow.
+The workflow requires the exact tagged commit on canonical main and all five
+CI jobs to pass. Two independent tracked-source builds must produce the same
+source archive and wheel, and an isolated locked installation must pass.
+The source manifest and wheel RECORD are independently verified, and the
+workflow attests the four release assets before publication. A retry of an
+incomplete draft verifies every existing asset and uploads only missing
+assets. A published release or mismatched draft requires operator review.

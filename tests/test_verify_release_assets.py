@@ -1,0 +1,116 @@
+import base64
+import copy
+import csv
+import hashlib
+import io
+import json
+import shutil
+from zipfile import ZipFile
+
+import pytest
+
+from scripts.verify_release_assets import CI_JOBS, bind_assets, sha256, verify_ci, verify_source, verify_wheel
+
+
+VERSION = "0.1.29"
+COMMIT = "a" * 40
+TREE = "b" * 40
+SOURCE = f"sovite-platform-{VERSION}.zip"
+WHEEL = f"sovite_platform-{VERSION}-py3-none-any.whl"
+INFO = f"sovite_platform-{VERSION}.dist-info/"
+
+
+def ci():
+    return {"headSha": COMMIT, "headBranch": "main", "event": "push", "status": "completed",
+            "conclusion": "success", "databaseId": 123,
+            "jobs": [{"name": name, "conclusion": "success"} for name in sorted(CI_JOBS)]}
+
+
+def source(path, *, corrupt=False, extra=None):
+    body = b"fixed source"
+    manifest = {"format": "sovite-source-release/v1", "version": VERSION,
+                "files": {"file.txt": {"sha256": sha256(body), "bytes": len(body) + int(corrupt)}}}
+    with ZipFile(path, "w") as archive:
+        archive.writestr("sovite/file.txt", body)
+        archive.writestr("sovite/RELEASE-MANIFEST.json", json.dumps(manifest))
+        if extra is not None:
+            archive.writestr(extra, b"unexpected")
+
+
+def wheel(path, *, corrupt=False):
+    files = {INFO + "METADATA": f"Name: sovite-platform\nVersion: {VERSION}\n\n".encode(),
+             "sovite/__init__.py": b"# fixed"}
+    record = io.StringIO()
+    writer = csv.writer(record)
+    for name, body in files.items():
+        expected = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode().rstrip("=")
+        writer.writerow([name, expected, len(body) + int(corrupt)])
+    writer.writerow([INFO + "RECORD", "", ""])
+    with ZipFile(path, "w") as archive:
+        for name, body in files.items():
+            archive.writestr(name, body)
+        archive.writestr(INFO + "RECORD", record.getvalue())
+
+
+def test_exact_release_binding(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    (tmp_path / "pyproject.toml").write_text(f'[project]\nversion = "{VERSION}"\n')
+    source(first / SOURCE)
+    wheel(first / WHEEL)
+    shutil.copytree(first, second)
+    data = bind_assets("v" + VERSION, COMMIT, TREE, 123, ci(), first, second, tmp_path)
+    assert data["verification"]["source_files"] == 1
+    assert data["verification"]["wheel_records"] == 3
+    assert data["verification"]["canonical_ci"]["head_sha"] == COMMIT
+    original = (first / "release-provenance.json").read_bytes()
+    bind_assets("v" + VERSION, COMMIT, TREE, 123, ci(), first, second, tmp_path)
+    assert (first / "release-provenance.json").read_bytes() == original
+    for line in (first / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        assert sha256((first / name).read_bytes()) == digest
+    with pytest.raises(ValueError, match="release tag"):
+        bind_assets("v1.0.0", COMMIT, TREE, 123, ci(), first, second, tmp_path)
+    (second / WHEEL).write_bytes(b"not equal")
+    with pytest.raises(ValueError, match="byte-identical"):
+        bind_assets("v" + VERSION, COMMIT, TREE, 123, ci(), first, second, tmp_path)
+
+
+@pytest.mark.parametrize("field,value", [("headSha", "f" * 40), ("headBranch", "release"),
+                                        ("event", "pull_request"), ("conclusion", "failure")])
+def test_canonical_ci_rejects_wrong_authority(field, value):
+    record = copy.deepcopy(ci())
+    record[field] = value
+    with pytest.raises(ValueError, match="canonical main CI"):
+        verify_ci(record, COMMIT)
+
+
+def test_missing_or_failed_ci_job_rejected():
+    record = ci()
+    record["jobs"].pop()
+    with pytest.raises(ValueError, match="canonical main CI"):
+        verify_ci(record, COMMIT)
+    record = ci()
+    record["jobs"][0]["conclusion"] = "cancelled"
+    with pytest.raises(ValueError, match="canonical main CI"):
+        verify_ci(record, COMMIT)
+
+
+def test_rejects_manifest_size_mismatch_and_unexpected_member(tmp_path):
+    path = tmp_path / SOURCE
+    source(path, corrupt=True)
+    with pytest.raises(ValueError, match="source member integrity"):
+        verify_source(path, VERSION)
+    source(path, extra="sovite/unlisted.txt")
+    with pytest.raises(ValueError, match="source manifest inventory"):
+        verify_source(path, VERSION)
+    source(path, extra="sovite/../unexpected")
+    with pytest.raises(ValueError, match="unsafe ZIP member"):
+        verify_source(path, VERSION)
+
+
+def test_rejects_wrong_wheel_record(tmp_path):
+    path = tmp_path / WHEEL
+    wheel(path, corrupt=True)
+    with pytest.raises(ValueError, match="wheel member integrity"):
+        verify_wheel(path, VERSION)
