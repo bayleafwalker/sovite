@@ -76,6 +76,50 @@ def route_allowed(session, resolved, *, starting=False) -> bool:
     return handling == MEDIATED and not starting
 
 
+def request_allowed(session, resolved) -> bool:
+    """Decide whether the gateway may admit a provider request for this Job.
+
+    A permit carries no reference to a ledger call, so the gateway cannot tell a
+    prepared request from one sent by a worker that predates the gate. It refuses
+    both. That loses nothing while the production owner prepares no call.
+    """
+    return ROUTES[route_for(resolved)] == OUTSIDE_SCOPE or not governed(session)
+
+
+def committed(projection, unit: str) -> int:
+    """Micro-units one ledger call takes from its run: the actual once settled."""
+    reserved, actual = (int(getattr(projection, f"{state}_{unit}_micro") or 0) for state in ("reserved", "actual"))
+    return actual if projection.reservation_state == "settled" else max(reserved, actual)
+
+
+def run_limit_exceeded(run, projections, allowance_limit_micro=None) -> str | None:
+    """Name the run limit that legacy and ledger effects break together, or None.
+
+    Ledger amounts stay in their projections and are never copied to
+    ``usage_usd``, which holds legacy cost only. Each cost therefore counts
+    once, however often a receipt is replayed or the gate changes.
+    """
+    def micro(value):
+        return micro_units(Decimal(str(value)))
+    maximum, concurrency = run.get("max_cost_usd"), run.get("concurrency")
+    if type(maximum) not in (int, float) or type(concurrency) is not int:
+        return "stored"
+    legacy = run.get("budget_reservations", [])
+    usd = sum(committed(item, "usd") for item in projections) + micro(run.get("usage_usd", 0)) + sum(
+        micro(row["reserved_usd"]) for row in legacy if row["state"] != "settled")
+    if Decimal(usd) > Decimal(str(maximum)) * 1_000_000:
+        return "cost"
+    if sum(item.slot_state != "released" for item in projections) + len(run.get("active_slots", [])) > concurrency:
+        return "concurrency"
+    if allowance_limit_micro is not None:
+        quotas = [(row["state"], row["quota"]) for row in legacy if "quota" in row]
+        allowance = sum(committed(item, "allowance") for item in projections) + sum(
+            micro(quota["actual"] if state == "settled" else quota["reserved"]) for state, quota in quotas)
+        if allowance > allowance_limit_micro:
+            return "allowance"
+    return None
+
+
 def micro_units(value: Decimal) -> int:
     """Round up, so a stored amount is never below the exact amount."""
     return int((value * 1_000_000).to_integral_value(rounding=ROUND_CEILING))

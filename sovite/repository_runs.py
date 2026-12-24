@@ -21,7 +21,7 @@ from typing import Any, Mapping, Protocol
 
 from .adapters import RuntimeFailure
 from .db import Base, ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease
-from .provider_effects import UnavailableOwner, governed
+from .provider_effects import UnavailableOwner, committed, governed, run_limit_exceeded
 from .repository_sessions import RepositorySessionManager, RepositoryWorkspace
 from .service import Platform, PlatformError
 
@@ -613,6 +613,19 @@ class RepositoryAttemptContext:
     deadline: float
 
 
+def ledger_projections(session, job) -> tuple:
+    """Return the program ledger calls stored in one Job; damaged ones are refused."""
+    from sqlalchemy import Text, cast, select
+    from .work_projection import WorkProjectionError, work_projections_from_job
+    if "program_ledger_projections_v1" not in job.resolved.get("repository_run", {}):
+        return ()
+    raw = session.execute(select(cast(Job.resolved, Text)).where(Job.id == job.id)).scalar_one()
+    try:
+        return work_projections_from_job(raw)
+    except WorkProjectionError:
+        raise RuntimeFailure("repository_run_invalid") from None
+
+
 class RepositoryRunAttemptExecutor:
     """Fenced, bounded lifecycle around an injected executor implementation.
 
@@ -657,6 +670,13 @@ class RepositoryRunAttemptExecutor:
             resolved = copy.deepcopy(job.resolved)
             run = resolved.get("repository_run", {})
             mutate(run)
+            if quota is not None or provider_effect:
+                # The budget in memory does not see calls stored by the ledger.
+                spent = ledger_projections(session, job)
+                exceeded = run_limit_exceeded(run, spent) if spent else None
+                if exceeded is not None:
+                    raise RuntimeFailure({"cost": "repository_cost_limit_exceeded",
+                        "concurrency": "repository_concurrency_limit_exceeded"}.get(exceeded, "repository_run_invalid"))
             resolved["repository_run"] = run
             job.resolved = resolved
             job.updated_at = time.time()
@@ -841,6 +861,7 @@ class RepositoryRunAttemptExecutor:
             raise RuntimeFailure('repository_quota_unavailable')
         used=Decimal(0)
         for row in chain:
+            used+=Decimal(sum(committed(item,'allowance') for item in ledger_projections(session,row)))/1000000
             prior=row.resolved.get('repository_run',{})
             if any(prior.get(key)!=run.get(key) for key in ('workspace_id','repository_id','principal_id',
                 'base_sha','grant_id','generation','executor_id','binding_id')):

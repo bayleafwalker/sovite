@@ -15,6 +15,7 @@ from sqlalchemy import create_engine
 from sovite.db import Base
 from sovite.repository_runs import RepositoryRunAttemptExecutor
 from sovite.service import Platform,PlatformError
+from sovite.work_projection import SCHEMA_VERSION,validate_payload
 from sovite.worker import Worker
 from test_repository_candidate_export import prepared
 from test_repository_candidate_retention import served_workspace
@@ -151,5 +152,61 @@ def test_known_zero_charge_repairs_still_share_one_root_allowance(owner_backend,
             assert await Worker(root[0],repository_run_executor=successor.owner.executor).run_once()
             stopped=root[0].get_job(grandchild['run_id'])
             assert stopped.status=='blocked' and calls==['synthetic-provider-operation']
+        finally:await client.__aexit__(None,None,None)
+    asyncio.run(scenario())
+
+
+def add_ledger_call(platform,job_id,*,usd,allowance,settled=True):
+    """Store one valid ledger projection on the root, as the ledger writer would."""
+    from sovite.db import Job
+    digest='a'*64
+    known=settled
+    entry={'schema_version':SCHEMA_VERSION,'scope_id':'scope','work_job_id':job_id,'subject_id':job_id,
+        'attempt_id':'attempt','call_id':'ledger-call','slot_id':'ledger-slot','effect_key':'ledger-effect',
+        'purpose':'work','lease_digest':digest,'request_digest':digest,'policy_digest':digest,'policy_revision':'1',
+        'allowance_unit':'opencode-go-allowance','period_start_ms':'1','period_end_ms':'20',
+        'projection_revision':'2' if known else '1','audit_sequence':'1','evidence_id':None,
+        'receipt_id':'receipt' if known else None,'receipt_digest':digest if known else None,
+        'intent_state':'known' if known else 'committed','reservation_state':'settled' if known else 'reserved',
+        'slot_state':'released' if known else 'held','reserved_usd_micro':str(max(1,usd)),
+        'reserved_allowance_micro':str(allowance),'actual_usd_micro':str(usd) if known else None,
+        'actual_allowance_micro':str(allowance) if known else None}
+    validate_payload(entry)
+    with platform.db.sessions.begin() as session:
+        job=session.get(Job,job_id)
+        run={**job.resolved['repository_run'],'program_ledger_projections_v1':[entry]}
+        job.resolved={**job.resolved,'repository_run':run}
+
+
+@pytest.mark.parametrize('call,code',[
+    # The child asks for the root's whole cost limit, so any root cost is too much.
+    ({'usd':1,'allowance':1},'repository_repair_budget_exceeded'),
+    ({'usd':1,'allowance':1,'settled':False},'repository_repair_usage_unknown')])
+def test_repair_admission_counts_root_ledger_cost(owner_backend,served_workspace,tmp_path,call,code):
+    async def scenario():
+        root=await root_with_quota(owner_backend)
+        service,body,client=await configured(root,served_workspace,tmp_path)
+        try:
+            add_ledger_call(root[0],root[2].id,**call)
+            with pytest.raises(PlatformError) as refused:
+                await service.submit(body,principal_id=root[2].caller,idempotency_key='ledger-'+uuid.uuid4().hex)
+            assert refused.value.code==code
+        finally:await client.__aexit__(None,None,None)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('allowance,allowed',[(100_000,True),(100_001,False)])
+def test_repair_shares_root_ledger_allowance(owner_backend,served_workspace,tmp_path,allowance,allowed):
+    # The root used .6 of its allowance of 1 in legacy calls; the child asks for .3.
+    async def scenario():
+        root=await root_with_quota(owner_backend)
+        service,body,client=await configured(root,served_workspace,tmp_path)
+        calls=[];service.owner.executor.executor=repair_executor(calls)
+        try:
+            add_ledger_call(root[0],root[2].id,usd=0,allowance=allowance)
+            child=await service.submit(body,principal_id=root[2].caller,idempotency_key='ledger-'+uuid.uuid4().hex)
+            assert await Worker(root[0],repository_run_executor=service.owner.executor).run_once()
+            assert (root[0].get_job(child['run_id']).status=='completed') is allowed
+            assert calls==(['synthetic-provider-operation'] if allowed else [])
         finally:await client.__aexit__(None,None,None)
     asyncio.run(scenario())
