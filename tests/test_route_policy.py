@@ -260,6 +260,21 @@ def test_trial_preview_is_conditional_and_offer_is_displayable_observation(insta
     assert preview(platform, document([grant], routes=[route]), now=now)["exclusions"][0]["reason"] == "trial_outside_window"
 
 
+def test_offer_claim_does_not_qualify_unknown_or_unqualified_model(installed):
+    platform, _ = installed
+    grant = "implementer-grant"
+    route = {"id": "latest", "grant_ids": [grant], "selection": "latest_qualified"}
+    offer = {"kind": "unit_cost_reduction", "reduction_percent": 50,
+             "provenance": "public offer page", "billing_basis": "eligible API unit cost",
+             "observed_at": time.time() - 2, "expires_at": time.time() + 100}
+    observation = obs(platform, grant, offer=offer)
+    result = preview(platform, document([grant], routes=[route], observations=[observation]))
+    assert result["exclusions"][0]["reason"] == "model_fitness_unknown"
+    observation["model_fitness"] = {"state": "unqualified", "provenance": "operator review"}
+    result = preview(platform, document([grant], routes=[route], observations=[observation]))
+    assert result["exclusions"][0]["reason"] == "model_fitness_unqualified"
+
+
 @pytest.mark.parametrize("basis_points", [-1, 10001, True])
 def test_trial_basis_points_are_strict_integer_range(installed, basis_points):
     platform, _ = installed
