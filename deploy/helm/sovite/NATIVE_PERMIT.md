@@ -1,7 +1,11 @@
 # Native recipient permit profile
 
 `nativePermit.enabled` is opt-in. The default chart keeps the existing native
-harness HTTP service on port 8090 and does not create the owner verifier.
+harness HTTP service on port 8090 and does not create the owner verifier. The
+opt-in profile currently serves disposable development-mode C0 qualification
+with fresh synthetic credentials and no mounted workspace. Protected inputs
+require an independently qualified execution boundary separating recipient
+TLS and permit authority from untrusted native commands.
 
 ## Provisioning
 
@@ -87,6 +91,15 @@ harness bearer and pinned recipient CA. The permit token and TLS private keys
 are confined to the recipient and owner components that require them. The same
 CA and enrolled HTTPS origin apply to dispatch and best-effort cancellation.
 The native CLI process uses an explicit credential environment allowlist.
+The site canary observed that the same-UID recipient process could read the
+TLS key and the parent permit environment. The Codex command sandbox failed
+to mount proc, so command-level credential denial was not established. The
+chart, deployment validator and recipient fail closed for protected classes
+or workspaces in this profile. Use fresh synthetic credentials only.
+The Cilium exact service DNS configuration uses `ndots:1` on the native pod.
+An actual site C0 run completed after that correction; a real owner-verifier
+network partition blocked running and queued jobs, disconnected the inert
+provider and produced zero queued provider calls.
 
 The released `agent-http-v1` external lease recipe lacks a recipient trust
 field. The native permit profile therefore refuses the bundled remote worker.

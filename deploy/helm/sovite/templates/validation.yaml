@@ -36,9 +36,8 @@
 {{- if has $secret $secretNames -}}{{ fail "nativePermit requires six distinct Secrets, each separate from runtimeSecret" }}{{- end -}}
 {{- $secretNames = append $secretNames $secret -}}
 {{- end -}}
-{{- if and (eq .Values.mode "enforced") (not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.nativePermit.verifierImage)) -}}
-{{- fail "enforced mode requires nativePermit.verifierImage to use an immutable digest" -}}
-{{- end -}}
+{{- if ne .Values.mode "development" -}}{{ fail "nativePermit currently requires development-mode C0 qualification" }}{{- end -}}
+{{- if or .Values.nativeHarness.workspace.configMap .Values.nativeHarness.workspace.existingClaim -}}{{ fail "nativePermit qualification cannot mount a workspace" }}{{- end -}}
 {{- end -}}
 {{- if and (not .Values.garage.enabled) (not .Values.artifacts.endpoint) -}}
 {{- fail "artifacts.endpoint is required when bundled Garage is disabled" -}}

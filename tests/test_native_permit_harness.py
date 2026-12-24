@@ -170,6 +170,20 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(policy.PolicyError):
             policy.validate_bundle(bundle)
 
+    def test_chart_qualification_recipient_refuses_protected_input_and_workspace(self):
+        bundle = yaml.safe_load(self.path.read_text())
+        grant = next(row for row in bundle["grants"] if row["agent"] == "code-review")
+        with patch.dict(os.environ, {"SOVITE_NATIVE_QUALIFICATION_ONLY": "1"}):
+            with self.assertRaisesRegex(ValueError, "development-mode C0"):
+                harness_api.create_app()
+            self.assertFalse((self.root / "ledger").exists())
+            grant.update(input_class="C0", output_class="C0")
+            self.path.write_text(yaml.safe_dump(bundle))
+            with patch.dict(os.environ, {"SOVITE_NATIVE_WORKSPACE": "/workspace/input"}):
+                with self.assertRaisesRegex(ValueError, "without a workspace"):
+                    harness_api.create_app()
+            self.assertIsNotNone(harness_api.create_app())
+
     async def test_no_downgrade_and_no_ledger_poisoning(self):
         async with self.client() as client:
             body, headers = self.request()

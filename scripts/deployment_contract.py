@@ -82,6 +82,8 @@ def validate_bindings(bundle, values, namespace, *, release="sovite", live_api_a
     enrolled_recipient = f"https://{name}-native-harness.{namespace}.svc.{domain}:8443"
     if native_permit and values["remoteWorker"]["enabled"]:
         raise ValueError("nativePermit does not support a remoteWorker recipe without recipient TLS trust")
+    if native_permit and bundle["mode"] != "development":
+        raise ValueError("nativePermit currently requires development-mode C0 qualification")
     native_agents = set()
     checked_models, checked_tools = set(), set()
     for agent_id in active_agents:
@@ -135,6 +137,11 @@ def validate_bindings(bundle, values, namespace, *, release="sovite", live_api_a
                         raise ValueError("Native permit recipient requires its exact enrolled cluster DNS origin")
                     if native_permit and field == "endpoint" and not fenced_harness(harness):
                         raise ValueError("Native permit recipient must use the fixed fenced harness route and credential")
+                    if native_permit and any(
+                        grant["input_class"] != "C0" or grant["output_class"] != "C0"
+                        for grant in active if grant["agent"] == agent_id
+                    ):
+                        raise ValueError("nativePermit qualification requires C0 input and output")
                     native_agents.add(agent_id)
                     if bundle["mode"] == "enforced" and harness.get("digest") != values["nativeHarness"]["image"].get("digest"):
                         raise ValueError("Native harness digest and deployed native image disagree")

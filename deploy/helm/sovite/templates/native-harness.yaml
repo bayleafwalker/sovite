@@ -43,6 +43,10 @@ spec:
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
+      {{- if .Values.nativePermit.enabled }}
+      # Cilium allows exact service FQDNs; avoid Rust DNS search expansion first.
+      dnsConfig: {options: [{name: ndots, value: "1"}]}
+      {{- end }}
       {{- if .Values.nativeHarness.sandbox.userNamespace }}
       # Codex's own read-only sandbox (bubblewrap) needs namespace syscalls. A user
       # namespace confines them to namespaces this pod owns.
@@ -87,6 +91,7 @@ spec:
                 secretKeyRef: {name: {{ .Values.runtimeSecret }}, key: SOVITE_HARNESS_TOKEN}
                 {{- end }}
             {{- if .Values.nativePermit.enabled }}
+            - {name: SOVITE_NATIVE_QUALIFICATION_ONLY, value: "1"}
             - {name: SOVITE_NATIVE_PERMIT_ORIGIN, value: {{ printf "https://%s-control.%s.svc.%s:8443" (include "sovite.fullname" .) .Release.Namespace .Values.networkPolicy.clusterDomain | quote }} }
             - {name: SOVITE_NATIVE_PERMIT_CA, value: /owner-trust/ca.crt}
             - name: SOVITE_NATIVE_PERMIT_TOKEN

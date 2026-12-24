@@ -308,8 +308,10 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
     harness = resources[('Deployment', 'sovite-native-harness')]['spec']['template']['spec']
     worker = resources[('Deployment', 'sovite-worker')]['spec']['template']['spec']
     control = resources[('Deployment', 'sovite-control')]['spec']['template']['spec']
+    assert harness["dnsConfig"] == {"options": [{"name": "ndots", "value": "1"}]}
     hcontainer = harness['containers'][0]
     henv = {e['name']: e for e in hcontainer['env']}
+    assert henv["SOVITE_NATIVE_QUALIFICATION_ONLY"]["value"] == "1"
     assert henv['SOVITE_NATIVE_PERMIT_ORIGIN']['value'] == 'https://sovite-control.sovite.svc.cluster.local:8443'
     assert henv['SOVITE_NATIVE_PERMIT_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-permit-token'
     assert henv['SOVITE_HARNESS_TOKEN']['valueFrom']['secretKeyRef']['name'] == 'sovite-native-harness-token'
@@ -345,6 +347,7 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
 
     for bad in (
         {'nativePermit': {'enabled': True}},
+        {"nativeHarness": {"enabled": True, "workspace": {"configMap": "input"}}, "nativePermit": {"enabled": True}},
         {'remoteWorker': {'enabled': True}, 'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True}},
         {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, 'harnessTokenSecret': 'bad_name'}},
         {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True, 'harnessTokenSecret': 'shared', 'permitTokenSecret': 'shared'}},
@@ -367,6 +370,10 @@ def test_deployment_contract_requires_pinned_https_fenced_native_binding():
     values['nativeHarness']['enabled'] = True
     values['nativePermit']['enabled'] = True
     values['kubernetesTools'].update(enabled=True, namespace='sovite', apiServerCIDRs=['192.0.2.10/32'])
+    with pytest.raises(ValueError, match="requires C0 input and output"):
+        validate_bindings(bundle, values, "sovite")
+    active = next(grant for grant in bundle["grants"] if grant["agent"] == "code-review")
+    active.update(input_class="C0", output_class="C0")
     validate_bindings(bundle, values, 'sovite')
     native['endpoint'] = 'https://sovite-native-harness:8443/run-fenced'
     with pytest.raises(ValueError, match='exact enrolled cluster DNS'):
