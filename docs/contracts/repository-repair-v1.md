@@ -240,7 +240,7 @@ unqualified fixture drivers; they do not qualify a deployed native service.
 
 ## Supported releases
 
-Sovite supports the current release and the one before it: 1.4.0 (Sovite 0.1.25) and
+Sovite supports the current release and the one before it: 1.4.0 (Sovite 0.1.25 to 0.1.30) and
 1.3.0 (Sovite 0.1.24). [`support.json`](../../contracts/support/repository-repair-v1/support.json)
 declares them, next to their retained generated bundles. The `contract-support` CI job
 generates the contract with Vuoro's pinned toolchain and requires that:
