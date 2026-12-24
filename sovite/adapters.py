@@ -47,6 +47,46 @@ def endpoint_url(endpoint: str, suffix: str) -> str:
     return endpoint.rstrip("/") if endpoint.rstrip("/").endswith(suffix) else endpoint.rstrip("/") + suffix
 
 
+def native_codex_catalog(model: dict, home: Path) -> Path:
+    """Install the exact, owner-declared Codex 0.163 ModelInfo for one binding."""
+    metadata = model.get("native_codex_catalog")
+    if not isinstance(metadata, dict) or metadata.get("slug") != model.get("model"):
+        raise RuntimeFailure("native_runtime_unavailable")
+    effort = model.get("parameters", {}).get("reasoning_effort")
+    levels = {item.get("effort") for item in metadata.get("supported_reasoning_levels", [])}
+    if effort is not None and effort not in levels:
+        raise RuntimeFailure("native_runtime_unavailable")
+    catalog_model = {
+        "slug": metadata["slug"], "display_name": metadata["display_name"],
+        "description": metadata["display_name"], "supported_reasoning_levels": metadata["supported_reasoning_levels"],
+        "shell_type": metadata["shell_type"], "visibility": metadata["visibility"],
+        "supported_in_api": metadata["supported_in_api"], "priority": 1,
+        "availability_nux": None, "upgrade": None,
+        "model_messages": {"instructions_template": metadata["instructions_template"]},
+        "include_skills_usage_instructions": False, "include_plugin_usage_instructions": False,
+        "include_apps_usage_instructions": False,
+        "supports_reasoning_summary_parameter": metadata["supports_reasoning_summary_parameter"],
+        "default_reasoning_summary": "none", "support_verbosity": metadata["support_verbosity"],
+        "default_verbosity": metadata.get("default_verbosity"),
+        "apply_patch_tool_type": metadata.get("apply_patch_tool_type"),
+        "web_search_tool_type": "text", "truncation_policy": metadata["truncation_policy"],
+        "supports_image_detail_original": False,
+        "effective_context_window_percent": 95, "experimental_supported_tools": [],
+        "input_modalities": metadata["input_modalities"], "supports_search_tool": False,
+        "supports_experimental_context": False, "use_responses_lite": False,
+        "supports_reasoning_effort_updates": False,
+    }
+    if "default_reasoning_level" in metadata:
+        catalog_model["default_reasoning_level"] = metadata["default_reasoning_level"]
+    for field in ("context_window", "max_context_window"):
+        if field in metadata:
+            catalog_model[field] = metadata[field]
+    catalog = home / "native-model-catalog.json"
+    catalog.write_text(json.dumps({"models": [catalog_model]}, separators=(",", ":")))
+    os.chmod(catalog, 0o600)
+    return catalog
+
+
 def require_model_adapter(model: dict) -> None:
     # EXACT_BINDING, PIN_BEFORE_PROMPT: no direct fallback while the gateway is unavailable.
     if model.get("connection", {}).get("kind") == "model-gateway":
@@ -739,6 +779,7 @@ class AdapterRunner:
             result_path = str(Path(work) / "result.txt")
             native_home = Path(separate_home) if separate_home else Path(work) / "home"
             native_home.mkdir(exist_ok=True)
+            catalog_path = native_codex_catalog(model, native_home)
             env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": str(native_home), "LANG": "C.UTF-8", "TMPDIR": work}
             trust = model_trust_path(model)
             if trust:
@@ -759,13 +800,14 @@ class AdapterRunner:
                 "-c", 'model_providers.sovite.name="Sovite configured provider"',
                 "-c", "model_providers.sovite.base_url=" + json.dumps(model["endpoint"]),
                 "-c", 'model_providers.sovite.wire_api="responses"',
+                "-c", "model_catalog_json=" + json.dumps(str(catalog_path)),
                 # The native service has no Internet path; an offered search tool only costs model turns.
                 "-c", 'web_search="disabled"']
             if auth_env:
                 command += ["-c", "model_providers.sovite.env_key=" + json.dumps(auth_env)]
             reasoning_effort = model.get("parameters", {}).get("reasoning_effort")
             if reasoning_effort is not None:
-                command += ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort), "-c", "model_supports_reasoning_summaries=true"]
+                command += ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)]
             command.append("-")
             try:
                 raw = await self.native_process(command, cwd=source_workspace or work, env=env,

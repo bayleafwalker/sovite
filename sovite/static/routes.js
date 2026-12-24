@@ -6,7 +6,8 @@ const ROUTE_DRAFT_MAX_BYTES = 65536;
 
 function freshRoutePolicyDraft() {
   return {text:JSON.stringify({schema_version:ROUTE_POLICY_VERSION,routes:[],observations:[]},null,2),
-    inputClass:"",revision:0,result:null,error:null,busy:false};
+    inputClass:"",revision:0,result:null,error:null,busy:false,policyName:"",saved:null,
+    history:[],nextHistory:null,storageBusy:false,storageError:null,storageNotice:null};
 }
 function readRoutePolicy(text) {
   if (new TextEncoder().encode(text).length > ROUTE_DRAFT_MAX_BYTES) throw new Error("Policy draft exceeds 64 KiB.");
@@ -80,18 +81,21 @@ function routePreviewResult() {
   if (!result) return `<div class="panel">${empty("No preview yet","Preview to see candidate order, owner checks and exclusion reasons.","routes","",true)}</div>`;
   const candidates=items(result.candidates),exclusions=items(result.exclusions);
   const current=result.generation===state.overview?.generation&&routePolicyAvailable();
+  const saved=result.saved_policy;
+  const origin=saved?`<div class="route-generation">Saved ${esc(saved.policy_id)} · revision ${esc(saved.revision_number)} ${generationCode(saved.revision,true)} · policy digest ${generationCode(saved.policy_digest,true)}${saved.revision!==saved.current_revision_at_read?" (historical at read)":""}</div>`:'<div class="route-generation">In-tab draft preview</div>';
   const rows=candidates.map(candidate=>`<tr><td><strong>${esc(candidate.order+1)}. ${esc(candidate.route_id)}</strong><div class="row-subtitle">Effective priority ${esc(candidate.priority)}</div></td><td><strong class="break">${esc(candidate.grant_id)}</strong><div class="row-subtitle break">${safeCode(candidate.provider_model)} · ${esc(candidate.model_adapter)}</div><div class="row-subtitle break">Model ${esc(candidate.model_id)}</div><div class="row-subtitle break">Harness ${esc(candidate.harness_id)} · ${esc(candidate.native_harness_kind||candidate.harness_kind)}</div></td><td>${pill("configured","Owner checks permitted")}<div class="row-subtitle">Input ${dataClass(candidate.input_class)}</div><div class="row-subtitle">Installation qualification ${esc(titleCase(candidate.installation_qualification))}</div></td><td>${candidateObservation(candidate)}</td></tr>`).join("");
   const excludedRows=exclusions.map(exclusion=>`<tr><td>${esc(exclusion.route_id)}</td><td class="break">${esc(exclusion.grant_id)}</td><td>${safeCode(exclusion.reason)}</td></tr>`).join("");
-  return `<section class="panel" aria-label="Route preview results"><div class="panel-header"><div><h2>Preview results</h2><p class="subtitle">Evaluated ${esc(fullTime(result.evaluated_at))} · Input ${esc(result.input_class)}</p></div>${pill(current?"configured":"stale",current?"Preview snapshot":"Superseded or offline")}</div><div class="panel-body"><div class="route-snapshot"><div>Generation ${generationCode(result.generation,true)}</div><div>${esc(numbered(candidates.length,"candidate"))} · ${esc(numbered(exclusions.length,"exclusion"))}</div></div><div class="boundary-note${current?"":" warning"}">${icon("info",16)}<span>${current?"Owner checks reflect this snapshot. Provider and account readiness have not been probed. Preview again after a priority or observation window changes.":"The generation or connection has changed since evaluation. Refresh and preview again before using these observations."}</span></div></div>${candidates.length?`<div class="table-wrap"><table class="data-table route-results-table"><thead><tr><th>Preference</th><th>Resolved binding</th><th>Owner admission</th><th>Submitted observation</th></tr></thead><tbody>${rows}</tbody></table></div>`:empty("No eligible candidates","Review the exclusion reasons or adjust the policy and input class.","warning","",true)}${exclusions.length?`<div class="panel-section"><h3>Excluded bindings</h3></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Route</th><th>Grant</th><th>Reason</th></tr></thead><tbody>${excludedRows}</tbody></table></div>`:""}</section>`;
+  return `<section class="panel" aria-label="Route preview results"><div class="panel-header"><div><h2>Preview results</h2><p class="subtitle">Evaluated ${esc(fullTime(result.evaluated_at))} · Input ${esc(result.input_class)}</p></div>${pill(current?"configured":"stale",current?"Preview snapshot":"Superseded or offline")}</div><div class="panel-body"><div class="route-snapshot"><div>Generation ${generationCode(result.generation,true)}</div><div>${esc(numbered(candidates.length,"candidate"))} · ${esc(numbered(exclusions.length,"exclusion"))}</div></div>${origin}<div class="boundary-note${current?"":" warning"}">${icon("info",16)}<span>${current?"Owner checks reflect this snapshot. Provider and account readiness have not been probed. Preview again after a priority or observation window changes.":"The generation or connection has changed since evaluation. Refresh and preview again before using these observations."}</span></div></div>${candidates.length?`<div class="table-wrap"><table class="data-table route-results-table"><thead><tr><th>Preference</th><th>Resolved binding</th><th>Owner admission</th><th>Submitted observation</th></tr></thead><tbody>${rows}</tbody></table></div>`:empty("No eligible candidates","Review the exclusion reasons or adjust the policy and input class.","warning","",true)}${exclusions.length?`<div class="panel-section"><h3>Excluded bindings</h3></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Route</th><th>Grant</th><th>Reason</th></tr></thead><tbody>${excludedRows}</tbody></table></div>`:""}</section>`;
 }
 function viewRoutes() {
   const draft=state.routePolicy;
   return heading("Execution bindings","Routes","Arrange installed grants, inspect route exclusions, and preview the policy against current owner authority.",'<a class="button" href="#recipes">'+icon("clock",16)+'Recipes</a>')+
-    `<div class="boundary-note private">${icon("info",16)}<span>Preview only. This draft is held in the tab until sign-out or reload. Download JSON to retain it in your policy files. Recipes use their configured fixed grant.</span></div>
+    `<div class="boundary-note private">${icon("info",16)}<span>Preview only. Save named preferences or download JSON. Observations stay in the tab until sign-out or reload. Recipes use their configured fixed grant.</span></div>
+    <section class="panel section-gap route-policy-storage" id="stored-route-policies">${viewStoredRoutePolicies()}</section>
     <div class="route-editor-grid section-gap"><section class="panel"><div class="panel-header"><div><h2>Route preference</h2><p class="subtitle">Earlier entries take precedence unless a priority window applies.</p></div></div><div class="panel-body"><form id="route-add-form"><div class="form-field"><label for="route-add-grant">Installed grant</label><div class="route-inline"><select name="grant_id" id="route-add-grant" required><option value="">Choose a grant</option>${grantChoices()}</select><button class="button" type="submit">${icon("plus",15)}Add route</button></div></div></form><div id="route-order-list">${routeOrderList()}</div></div>
     <details class="route-options panel-section"><summary>Priority window</summary><form id="route-window-form" class="route-option-form"><div class="form-field"><label for="route-window-route">Route</label><select id="route-window-route" name="route_index" required>${routeWindowChoices()}</select></div><div class="form-field"><label for="route-window-priority">Priority</label><input id="route-window-priority" type="number" name="priority" min="-1000000" max="1000000" step="1" value="-1" required><p class="help">Lower values take precedence. Enter a start and end in local time.</p></div><div class="form-row"><div class="form-field"><label for="route-window-start">Starts</label><input id="route-window-start" name="starts_at" type="datetime-local" step="1" required></div><div class="form-field"><label for="route-window-end">Ends</label><input id="route-window-end" name="ends_at" type="datetime-local" step="1" required></div></div><div class="route-inline route-action-row"><button class="button" type="submit">Apply window</button><button class="button quiet-button" type="button" data-action="route-clear-window">Clear window</button></div></form></details>
     <details class="route-options panel-section"><summary>Submit an observation in the draft</summary><form id="route-observation-form" class="route-option-form"><div class="form-field"><label for="route-observation-grant">Installed grant</label><select id="route-observation-grant" name="grant_id" required><option value="">Choose a grant</option>${grantChoices()}</select></div><div class="form-field"><label for="route-observation-source">Observation provenance</label><input id="route-observation-source" name="provenance" maxlength="512" required placeholder="Reference to the source of the observation"></div><div class="form-row"><div class="form-field"><label for="route-observed-at">Observed at</label><input id="route-observed-at" type="datetime-local" name="observed_at" step="1" required></div><div class="form-field"><label for="route-expires-at">Expires at</label><input id="route-expires-at" type="datetime-local" name="expires_at" step="1" required></div></div><div class="form-row"><div class="form-field"><label for="route-availability">Availability</label><select id="route-availability" name="availability"><option>unknown</option><option>available</option><option>unavailable</option></select></div><div class="form-field"><label for="route-entitlement">Entitlement</label><select id="route-entitlement" name="entitlement"><option>unknown</option><option>entitled</option><option>not_entitled</option></select></div></div><div class="form-field"><label for="route-billing">Billing basis</label><input id="route-billing" name="billing_basis" maxlength="512" value="unknown" required></div><div class="form-field"><label for="route-fitness">Model fitness</label><select id="route-fitness" name="fitness"><option>unknown</option><option>qualified</option><option>unqualified</option></select></div><div class="form-field"><label for="route-fitness-source">Fitness provenance <span class="optional">for a fitness claim</span></label><input id="route-fitness-source" name="fitness_provenance" maxlength="512"></div><p class="help route-help">These are your observations. Edit the JSON to add family, class or a structured release. Provide no credentials or private task data.</p><button class="button" type="submit">${icon("plus",15)}Insert observation</button></form></details></section>
-    <section class="panel"><div class="panel-header"><div><h2>Policy JSON</h2><p class="subtitle">Edit the versioned policy, or load a saved JSON document.</p></div></div><div class="panel-body"><form id="route-preview-form"><div class="form-field"><label for="route-input-class">Input class</label><select id="route-input-class" name="input_class">${routeClassChoices()}</select><p class="help">Use the class of the proposed task. Owner admission checks the grant and destinations.</p></div><div class="form-field"><label for="route-policy-json">Route policy</label><textarea class="route-json mono" id="route-policy-json" name="policy" maxlength="${ROUTE_DRAFT_MAX_BYTES}" spellcheck="false" autocomplete="off" rows="16" required>${esc(draft.text)}</textarea><p class="help" id="route-json-status" role="status">${esc(routeDraftStatus())}</p></div><div id="route-availability-note">${routeAvailabilityNote()}</div><div class="route-actions"><button class="button primary" type="submit" id="route-preview-button"${!routePolicyAvailable()||draft.busy?" disabled":""}>${icon("search",15)}${draft.busy?"Evaluating…":"Preview routes"}</button><button type="button" class="button" data-action="route-download">${icon("download",15)}Download JSON</button></div></form><div class="form-field route-file"><label for="route-policy-file">Load JSON from a file</label><input id="route-policy-file" type="file" accept="application/json,.json"><p class="help">Order, timing and observation edits reformat the JSON.</p></div></div></section></div><div id="route-preview-result" class="section-gap" aria-live="polite">${routePreviewResult()}</div>`;
+    <section class="panel"><div class="panel-header"><div><h2>Policy JSON</h2><p class="subtitle">Edit the versioned policy, or load a saved JSON document.</p></div></div><div class="panel-body"><form id="route-preview-form"><div class="form-field"><label for="route-input-class">Input class</label><select id="route-input-class" name="input_class">${routeClassChoices()}</select><p class="help">Use the class of the proposed task. Owner admission checks the grant and destinations.</p></div><div class="form-field"><label for="route-policy-json">Route policy</label><textarea class="route-json mono" id="route-policy-json" name="policy" maxlength="${ROUTE_DRAFT_MAX_BYTES}" spellcheck="false" autocomplete="off" rows="16" required>${esc(draft.text)}</textarea><p class="help" id="route-json-status" role="status">${esc(routeDraftStatus())}</p></div><div id="route-availability-note">${routeAvailabilityNote()}</div><div class="route-actions"><button class="button primary" type="submit" id="route-preview-button"${!routePolicyAvailable()||draft.busy?" disabled":""}>${icon("search",15)}${draft.busy?"Evaluating…":"Preview routes"}</button><button type="button" class="button" id="route-preview-saved" data-action="route-preview-saved"${!savedPreferencesMatch()||!routePolicyAvailable()||!routeStorageAvailable()||draft.busy?" disabled":""}>Preview saved revision</button><button type="button" class="button" data-action="route-download">${icon("download",15)}Download JSON</button></div></form><div class="form-field route-file"><label for="route-policy-file">Load JSON from a file</label><input id="route-policy-file" type="file" accept="application/json,.json"><p class="help">Order, timing and observation edits reformat the JSON.</p></div></div></section></div><div id="route-preview-result" class="section-gap" aria-live="polite">${routePreviewResult()}</div>`;
 }
 function updateRoutePolicyParts() {
   if(state.route!=="routes"||!$("#route-policy-json"))return;
@@ -105,6 +109,7 @@ function updateRoutePolicyParts() {
   $("#route-availability-note").innerHTML=routeAvailabilityNote();
   $("#route-json-status").textContent=routeDraftStatus();
   $("#route-preview-result").innerHTML=routePreviewResult();
+  updateSavedRouteStatus();
 }
 function replaceRouteDraft(text) {
   const draft=state.routePolicy;
@@ -176,7 +181,11 @@ async function loadRoutePolicy(file) {
   const draft=state.routePolicy;
   try {
     if(file.size>ROUTE_DRAFT_MAX_BYTES)throw new Error("Policy file exceeds 64 KiB.");
-    const text=await file.text();readRoutePolicy(text);
+    let text=await file.text();
+    const parsed=JSON.parse(text);
+    if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed)&&Object.keys(parsed).length===2&&
+        Object.hasOwn(parsed,"schema_version")&&Object.hasOwn(parsed,"routes")){text=text.trimEnd().slice(0,-1)+',"observations":[]}';}
+    readRoutePolicy(text);
     if(state.routePolicy===draft)replaceRouteDraft(text);
   }catch(error){if(state.routePolicy===draft)routeDraftError(error.message);}
 }
@@ -186,23 +195,153 @@ function downloadRoutePolicy() {
   const url=URL.createObjectURL(new Blob([text+"\n"],{type:"application/json"})),anchor=document.createElement("a");
   anchor.href=url;anchor.download="sovite-route-policy.json";anchor.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
-async function submitRoutePreview(form) {
+async function submitRoutePreview(form,useSaved=false) {
   const draft=state.routePolicy;
   if(draft.busy)return;
   if(!routePolicyAvailable()){routeDraftError("Refresh the current grants and catalog before previewing.");return;}
+  let policy;
   try {
-    const policy=readRoutePolicy(draft.text);
+    policy=readRoutePolicy(draft.text);
     if(!policy.routes.length)throw new Error("Add at least one route before previewing.");
+    if(useSaved&&(!savedPreferencesMatch()||!routeStorageAvailable()))throw new Error("Load or save matching route preferences before previewing a saved revision.");
   }catch(error){routeDraftError(error.message);return;}
   const generation=state.overview.generation,revision=draft.revision;
   // Preserve the supplied JSON text inside the request so server-side duplicate
   // key rejection remains effective even for a hand-edited policy file.
-  const body=`{"policy":${draft.text},"expected_generation":${JSON.stringify(generation)}${draft.inputClass?`,"input_class":${JSON.stringify(draft.inputClass)}`:""}}`;
+  const path=useSaved?`${routePolicyPath(draft.saved.policy_id)}/preview`:"/api/route-policy/preview";
+  const body=useSaved?JSON.stringify({revision:draft.saved.revision,observations:policy.observations,expected_generation:generation,
+    ...(draft.inputClass?{input_class:draft.inputClass}:{})}):`{"policy":${draft.text},"expected_generation":${JSON.stringify(generation)}${draft.inputClass?`,"input_class":${JSON.stringify(draft.inputClass)}`:""}}`;
   draft.busy=true;draft.error=null;draft.result=null;updateRoutePolicyParts();
   try {
-    const result=await api("/api/route-policy/preview",{method:"POST",body});
+    const result=await api(path,{method:"POST",body});
     if(state.routePolicy===draft&&draft.revision===revision)draft.result=result;
   }catch(error){if(state.routePolicy===draft&&draft.revision===revision)draft.error=error.message;}
   finally{if(state.routePolicy===draft){draft.busy=false;updateRoutePolicyParts();
     if(state.route==="routes"&&draft.revision===revision)$("#route-preview-result")?.scrollIntoView({block:"nearest"});}}
+}
+
+function routePreferences(document) {
+  return {schema_version:document.schema_version,routes:document.routes};
+}
+function canonicalPreference(value) {
+  if(Array.isArray(value))return value.map(canonicalPreference);
+  if(value&&typeof value==="object")return Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonicalPreference(value[key])]));
+  return value;
+}
+function savedPreferencesMatch() {
+  const draft=state.routePolicy,document=parsedRoutePolicy();
+  return !!draft.saved&&draft.policyName===draft.saved.policy_id&&!!document&&
+    JSON.stringify(canonicalPreference(routePreferences(document)))===JSON.stringify(canonicalPreference(draft.saved.policy));
+}
+function routeStorageAvailable() {
+  return state.online&&!state.errors.routePolicies&&!!state.data.routePolicies;
+}
+function savedRoutePolicyStatus() {
+  const draft=state.routePolicy,record=draft.saved;
+  if(!record)return `<p class="muted route-generation">No saved revision loaded. Save a new named policy or load one from the installation.</p>`;
+  const listed=items(state.data.routePolicies).find(item=>item.policy_id===record.policy_id);
+  const observedHead=draft.history.find(item=>item.revision===record.current_revision);
+  const knownHeadNumber=observedHead?.revision_number||(record.revision===record.current_revision?record.revision_number:null);
+  const current=listed&&knownHeadNumber!==null&&listed.revision_number>knownHeadNumber?listed.revision:record.current_revision;
+  const matches=savedPreferencesMatch();
+  return `<div class="route-saved-status"><div><strong>${esc(record.policy_id)}</strong> · Revision ${esc(record.revision_number)} ${pill(record.revision===current?"configured":"historical",record.revision===current?"Current revision":"Historical revision")}</div><div class="row-subtitle break">Revision ${generationCode(record.revision,true)}</div><div class="row-subtitle break">Policy digest ${generationCode(record.policy_digest,true)}</div><div class="row-subtitle">${matches?"Draft preferences match the saved revision. Observations remain separate.":"Draft preferences or name changed. Save a revision or preview the draft."}</div>${record.revision!==current?`<div class="row-subtitle break">Current head ${generationCode(current,true)}. Load current to edit.</div>`:""}</div>`;
+}
+function viewStoredRoutePolicies() {
+  const draft=state.routePolicy,records=items(state.data.routePolicies),busy=draft.storageBusy,
+    unavailable=!routeStorageAvailable(),disabled=busy||unavailable?" disabled":"";
+  const options=records.map(record=>`<option value="${esc(record.policy_id)}">Revision ${esc(record.revision_number)}</option>`).join("");
+  const history=draft.history.map(record=>`<option value="${esc(record.revision)}"${record.revision===draft.saved?.revision?" selected":""}>Revision ${esc(record.revision_number)} · ${esc(fullTime(record.created_at))} · ${esc(shortId(record.revision))}</option>`).join("");
+  return `<div class="panel-header"><div><h2>Saved preferences</h2><p class="subtitle">Versioned route preferences persist independently of the platform bundle. Submitted observations stay in your draft.</p></div>${pill(unavailable?"stale":"configured",unavailable?"Unavailable":"Private installation")}</div><div class="panel-body"><form id="route-policy-save-form"><div class="form-field"><label for="stored-route-id">Policy name</label><div class="route-inline"><input id="stored-route-id" name="policy_id" value="${esc(draft.policyName)}" list="stored-route-names" maxlength="96" autocomplete="off" placeholder="Name a policy"> <datalist id="stored-route-names">${options}</datalist><button class="button" type="button" data-action="route-load-current"${disabled}>Load current</button><button class="button primary" type="submit"${disabled}>Save preferences</button><button class="button" type="button" data-action="route-download-preferences">${icon("download",15)}Download preferences</button></div><p class="help">Save creates a new revision from the loaded base, or creates a new named policy. Loading replaces route preferences and retains parsed draft observations.</p></div></form><div id="stored-route-status">${savedRoutePolicyStatus()}</div>${state.data.routePolicies?.next_after?`<button class="button small" data-action="route-more-names"${disabled}>More policy names</button>`:""}${draft.saved?`<div class="route-history form-field"><label for="stored-route-revision">Revision history</label><div class="route-inline"><select id="stored-route-revision">${history}</select><button class="button" type="button" data-action="route-load-revision"${disabled||!history?" disabled":""}>Load revision</button>${draft.nextHistory?`<button class="button" type="button" data-action="route-more-revisions"${disabled}>Older revisions</button>`:""}</div></div>`:""}${unavailable?`<p class="boundary-note warning">${icon("warning",16)}<span>${esc(state.errors.routePolicies?.message||"Saved preferences are unavailable; refresh the operator connection.")}</span></p>`:""}${draft.storageError?`<div class="form-error" role="alert">${esc(draft.storageError)}</div>`:""}${draft.storageNotice?`<p class="route-generation" role="status">${esc(draft.storageNotice)}</p>`:""}${busy?'<p class="muted" role="status">Contacting the preference owner…</p>':""}</div>`;
+}
+function updateSavedRouteStatus() {
+  if(state.route!=="routes")return;
+  const status=$("#stored-route-status");if(status)status.innerHTML=savedRoutePolicyStatus();
+  const button=$("#route-preview-saved");if(button)button.disabled=!savedPreferencesMatch()||!routePolicyAvailable()||!routeStorageAvailable()||state.routePolicy.busy;
+}
+function renderStoredRoutePolicies() {
+  if(state.route!=="routes")return;
+  const panel=$("#stored-route-policies");if(panel)panel.innerHTML=viewStoredRoutePolicies();
+  updateSavedRouteStatus();
+}
+function routePolicyPath(name) {return `/api/route-policies/${encodeURIComponent(name)}`;}
+function validateRoutePolicyName(name) {
+  if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/.test(name))throw new Error("Enter a policy name using letters, numbers, dots, underscores, colons or hyphens.");
+}
+function routeStorageError(message) {
+  state.routePolicy.storageError=message;state.routePolicy.storageNotice=null;renderStoredRoutePolicies();
+}
+async function loadRouteHistory(draft,name,fromRevision=null) {
+  const query=fromRevision?`?from_revision=${encodeURIComponent(fromRevision)}`:"";
+  const result=await api(`${routePolicyPath(name)}/revisions${query}`);
+  if(state.routePolicy!==draft||draft.saved?.policy_id!==name)return;
+  draft.history=fromRevision?[...draft.history,...items(result)]:items(result);
+  draft.nextHistory=result.next_from_revision;
+  draft.saved.current_revision=result.current_revision;
+}
+async function refreshStoredRouteList(draft) {
+  try {const result=await api("/api/route-policies?limit=100");
+    if(state.routePolicy===draft){state.data.routePolicies=result;delete state.errors.routePolicies;}}
+  catch(error){if(state.routePolicy===draft)state.errors.routePolicies=error;}
+}
+function adoptStoredPolicy(draft,record,replaceDocument) {
+  const observations=parsedRoutePolicy()?.observations||[];
+  draft.saved=record;draft.policyName=record.policy_id;draft.history=[];draft.nextHistory=null;
+  if(replaceDocument)replaceRouteDraft(pretty({...record.policy,observations}));
+}
+async function loadStoredPolicy(revision=null) {
+  const draft=state.routePolicy,name=revision?draft.saved?.policy_id:draft.policyName,editRevision=draft.revision;
+  if(draft.storageBusy)return;
+  if(!routeStorageAvailable()){routeStorageError("Saved preferences are unavailable. Refresh before loading.");return;}
+  try{validateRoutePolicyName(name||"");}catch(error){routeStorageError(error.message);return;}
+  draft.storageBusy=true;draft.storageError=null;draft.storageNotice=null;renderStoredRoutePolicies();
+  try {
+    const record=await api(routePolicyPath(name)+(revision?`/revisions/${encodeURIComponent(revision)}`:""));
+    if(state.routePolicy!==draft)return;
+    if(draft.revision!==editRevision)throw new Error("Draft changed while loading. Load again to replace the route preferences.");
+    adoptStoredPolicy(draft,record,true);
+    draft.storageNotice=`Loaded ${record.policy_id} revision ${record.revision_number}.`;
+    await loadRouteHistory(draft,name);
+  }catch(error){if(state.routePolicy===draft)draft.storageError=error.message;}
+  finally{if(state.routePolicy===draft){draft.storageBusy=false;renderStoredRoutePolicies();}}
+}
+async function saveStoredPolicy() {
+  const draft=state.routePolicy,name=draft.policyName,editRevision=draft.revision;
+  if(draft.storageBusy)return;
+  if(!routeStorageAvailable()){routeStorageError("Saved preferences are unavailable. Refresh before saving.");return;}
+  let preferences;
+  try {validateRoutePolicyName(name);preferences=routePreferences(readRoutePolicy(draft.text));}
+  catch(error){routeStorageError(error.message);return;}
+  const expected_revision=draft.saved?.policy_id===name?draft.saved.revision:null;
+  draft.storageBusy=true;draft.storageError=null;draft.storageNotice=null;renderStoredRoutePolicies();
+  try {
+    const record=await api(routePolicyPath(name),{method:"PUT",body:JSON.stringify({expected_revision,policy:preferences})});
+    if(state.routePolicy!==draft)return;
+    const unchanged=draft.revision===editRevision;
+    adoptStoredPolicy(draft,record,unchanged);
+    draft.storageNotice=`${record.replayed?"Recovered saved":"Saved"} ${record.policy_id} revision ${record.revision_number}.${unchanged?"":" Newer draft edits are unsaved."}`;
+    await Promise.all([loadRouteHistory(draft,name),refreshStoredRouteList(draft)]);
+  }catch(error){if(state.routePolicy===draft)draft.storageError=error.message;}
+  finally{if(state.routePolicy===draft){draft.storageBusy=false;renderStoredRoutePolicies();}}
+}
+async function loadMoreRouteRevisions() {
+  const draft=state.routePolicy;if(!draft.saved||!draft.nextHistory||draft.storageBusy)return;
+  draft.storageBusy=true;renderStoredRoutePolicies();
+  try {await loadRouteHistory(draft,draft.saved.policy_id,draft.nextHistory);}
+  catch(error){if(state.routePolicy===draft)draft.storageError=error.message;}
+  finally{if(state.routePolicy===draft){draft.storageBusy=false;renderStoredRoutePolicies();}}
+}
+async function loadMoreRoutePolicyNames() {
+  const draft=state.routePolicy,cursor=state.data.routePolicies?.next_after;if(!cursor||draft.storageBusy)return;
+  draft.storageBusy=true;renderStoredRoutePolicies();
+  try {
+    const page=await api(`/api/route-policies?limit=100&after=${encodeURIComponent(cursor)}`);
+    if(state.routePolicy===draft){state.data.routePolicies={items:[...items(state.data.routePolicies),...items(page)],next_after:page.next_after};}
+  }catch(error){if(state.routePolicy===draft)draft.storageError=error.message;}
+  finally{if(state.routePolicy===draft){draft.storageBusy=false;renderStoredRoutePolicies();}}
+}
+function downloadRoutePreferences() {
+  let preferences;
+  try{preferences=routePreferences(readRoutePolicy(state.routePolicy.text));}catch(error){routeStorageError(error.message);return;}
+  const url=URL.createObjectURL(new Blob([pretty(preferences)+"\n"],{type:"application/json"})),anchor=document.createElement("a");
+  anchor.href=url;anchor.download="sovite-route-preferences.json";anchor.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
 }

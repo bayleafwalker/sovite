@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -56,8 +56,18 @@ class OperatorOccurrence(OperatorRecipeBinding):
     source_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 
 
+class ReviewPacketOccurrence(OperatorOccurrence):
+    packet: dict
+    packet_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
 class OperatorRecipePause(OperatorRecipeBinding):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class OperatorRecipeDraft(StrictBody):
+    recipe: dict
+    expected_generation: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class Reason(StrictBody):
@@ -66,6 +76,18 @@ class Reason(StrictBody):
 
 class RoutePolicyPreview(StrictBody):
     policy: dict
+    input_class: str | None = Field(default=None, min_length=1, max_length=96)
+    expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class RoutePolicySave(StrictBody):
+    expected_revision: str | None = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    policy: dict
+
+
+class SavedRoutePolicyPreview(StrictBody):
+    revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    observations: list[dict] = Field(max_length=512)
     input_class: str | None = Field(default=None, min_length=1, max_length=96)
     expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
@@ -226,7 +248,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                     return JSONResponse({"detail": {"code": code, "message": "Request exceeds the configured limit"}}, status_code=413)
             request._body = bytes(data)
             if (request.url.path.startswith("/api/workflows/")
-                or request.url.path in {"/api/output-releases", "/api/route-policy/preview"}
+                or request.url.path in {"/api/output-releases", "/api/route-policy/preview", "/api/operator-recipes/validate"}
+                or request.url.path.startswith("/api/route-policies/")
                 or request.url.path.startswith("/internal/execution/")):
                 from .hosting import bounded_json
                 try:
@@ -660,6 +683,43 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         except RoutePolicyError as exc:
             raise PlatformError("invalid_route_policy", str(exc), 422) from exc
 
+    @app.get("/api/route-policies")
+    async def route_policy_list(limit: int = Query(default=100, ge=1, le=100), after: str | None = None,
+                                auth=Depends(operator)):
+        from .route_policy_store import list_policies
+        return list_policies(platform, limit=limit, after=after)
+
+    @app.get("/api/route-policies/{policy_id}")
+    async def route_policy_read(policy_id: str, auth=Depends(operator)):
+        from .route_policy_store import read_policy
+        return read_policy(platform, policy_id)
+
+    @app.put("/api/route-policies/{policy_id}")
+    async def route_policy_save(policy_id: str, body: RoutePolicySave, auth=Depends(operator)):
+        from .route_policy_store import save_policy
+        return save_policy(platform, policy_id, body.expected_revision, body.policy, actor=auth[0])
+
+    @app.get("/api/route-policies/{policy_id}/revisions")
+    async def route_policy_revisions(policy_id: str, limit: int = Query(default=100, ge=1, le=100),
+                                     from_revision: str | None = None, auth=Depends(operator)):
+        from .route_policy_store import list_revisions
+        return list_revisions(platform, policy_id, limit=limit, from_revision=from_revision)
+
+    @app.get("/api/route-policies/{policy_id}/revisions/{revision}")
+    async def route_policy_read_revision(policy_id: str, revision: str, auth=Depends(operator)):
+        from .route_policy_store import read_policy
+        return read_policy(platform, policy_id, revision)
+
+    @app.post("/api/route-policies/{policy_id}/preview")
+    async def route_policy_preview_revision(policy_id: str, body: SavedRoutePolicyPreview, auth=Depends(operator)):
+        from .route_policy import RoutePolicyError
+        from .route_policy_store import preview_saved_policy
+        try:
+            return preview_saved_policy(platform, policy_id, body.revision, body.observations,
+                                        input_class=body.input_class, expected_generation=body.expected_generation)
+        except RoutePolicyError as exc:
+            raise PlatformError("invalid_route_policy", str(exc), 422) from exc
+
     @app.post("/api/grants/{grant_id}/inhibit")
     async def inhibit(grant_id: str, body: Reason, auth=Depends(operator)):
         return platform.inhibit(grant_id, body.reason)
@@ -681,11 +741,28 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         from .operator_recipes import list_recipes
         return list_recipes(platform, actor=auth[0])
 
+    @app.post("/api/operator-recipes/validate")
+    async def recipe_validate(body: OperatorRecipeDraft, auth=Depends(operator)):
+        from .operator_recipes import preview_recipe_definition
+        return preview_recipe_definition(platform, body.recipe, body.expected_generation)
+
     @app.post("/api/operator-recipes/{recipe_id}/occurrences", status_code=201)
     async def recipe_occurrence(recipe_id: str, body: OperatorOccurrence, auth=Depends(operator)):
         from .operator_recipes import run_occurrence
         row = run_occurrence(platform, recipe_id, body.model_dump(), actor=auth[0])
         return job_dict(row, detail=True)
+
+    @app.post("/api/operator-recipes/{recipe_id}/review-packets", status_code=201)
+    async def review_packet_occurrence(recipe_id: str, body: ReviewPacketOccurrence, auth=Depends(identity)):
+        if auth[1] != "caller":
+            raise PlatformError("forbidden", "A named collector caller is required", 403)
+        from .operator_recipes import run_review_occurrence
+        from .results import result_status
+        values = body.model_dump()
+        packet, packet_digest = values.pop("packet"), values.pop("packet_digest")
+        row = run_review_occurrence(platform, recipe_id, values, packet, packet_digest, caller=auth[0])
+        projection = result_status(platform, row.receipt, auth[0])
+        return {key: projection[key] for key in ("receipt", "status")}
 
     @app.post("/api/operator-recipes/{recipe_id}/pause")
     async def pause_recipe(recipe_id: str, body: OperatorRecipePause, auth=Depends(operator)):

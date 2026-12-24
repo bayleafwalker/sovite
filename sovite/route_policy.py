@@ -158,11 +158,18 @@ def _validate_observations(observations):
     return by_grant
 
 
+def validate_preferences(document):
+    """The versioned preference document excludes live/claimed observations."""
+    _need(type(document) is dict and set(document) == {"schema_version", "routes"},
+          "Policy preferences must contain schema_version and routes only")
+    _need(document["schema_version"] == VERSION, "Unsupported route policy version")
+    _validate_routes(document["routes"])
+
+
 def _validate(document):
     _need(type(document) is dict and set(document) == {"schema_version", "routes", "observations"},
           "Policy must contain schema_version, routes, and observations only")
-    _need(document["schema_version"] == VERSION, "Unsupported route policy version")
-    _validate_routes(document["routes"])
+    validate_preferences({"schema_version": document["schema_version"], "routes": document["routes"]})
     return document["routes"], _validate_observations(document["observations"])
 
 

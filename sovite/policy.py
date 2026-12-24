@@ -123,6 +123,32 @@ DEFINITIONS = {
         "api_key_env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,95}$"},
         "tls_trust": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
         "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 64},
+        # Codex CLI 0.163.0 replaces its built-in model catalog when this is
+        # installed. Keep this explicit on the trusted model binding: a model
+        # name alone is not evidence for Codex capabilities or token limits.
+        "native_codex_catalog": obj(["slug", "display_name", "instructions_template", "shell_type",
+            "visibility", "supported_in_api", "supported_reasoning_levels", "support_verbosity",
+            "default_verbosity", "apply_patch_tool_type", "truncation_policy",
+            "supports_reasoning_summary_parameter", "input_modalities"], {
+            "slug": {"type": "string", "minLength": 1, "maxLength": 512},
+            "display_name": {"type": "string", "minLength": 1, "maxLength": 512},
+            "instructions_template": {"type": "string", "maxLength": 16384},
+            "shell_type": {"enum": ["unified_exec", "disabled"]},
+            "visibility": {"enum": ["list", "hide", "none"]},
+            "supported_in_api": {"type": "boolean"},
+            "supported_reasoning_levels": {"type": "array", "items": obj(["effort", "description"], {
+                "effort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+                "description": {"type": "string", "maxLength": 1024}}), "uniqueItems": True},
+            "default_reasoning_level": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+            "support_verbosity": {"type": "boolean"},
+            "default_verbosity": {"anyOf": [{"enum": ["low", "medium", "high"]}, {"type": "null"}]},
+            "apply_patch_tool_type": {"anyOf": [{"const": "freeform"}, {"type": "null"}]},
+            "truncation_policy": obj(["mode", "limit"], {"mode": {"enum": ["bytes", "tokens"]}, "limit": {"type": "integer", "minimum": 1}}),
+            "supports_reasoning_summary_parameter": {"type": "boolean"},
+            "input_modalities": {"type": "array", "minItems": 1, "items": {"enum": ["text", "image", "audio"]}, "uniqueItems": True},
+            "context_window": {"type": "integer", "minimum": 1},
+            "max_context_window": {"type": "integer", "minimum": 1},
+        }),
         "parameters": obj([], {
             "temperature": {"type": "number", "minimum": 0, "maximum": 2},
             "think": {"type": "boolean"},
@@ -215,6 +241,17 @@ SCHEMA = {
                     "source_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$(?!\n)"},
                     "schedule_utc": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"},
                     "event_enabled": {"type": "boolean"},
+                    "review_packet": obj(["caller", "cluster_uid", "source_name", "collector_version",
+                                             "collector_source_digest", "collector_dependency_digests", "base_revision", "max_age_seconds"], {
+                        "caller": ID, "cluster_uid": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "source_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "collector_version": {"const": "appservice-update-review/exact-basis-v1"},
+                        "collector_source_digest": DIGEST,
+                        "collector_dependency_digests": {"type": "object", "minProperties": 1, "maxProperties": 20,
+                            "propertyNames": {"pattern": r"^[A-Za-z0-9_./-]{1,256}$"}, "additionalProperties": DIGEST},
+                        "base_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}$(?!\n)"},
+                        "max_age_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    }),
                 })},
             **{key: {"type": "array", "items": definition, "maxItems": 1000}
                for key, definition in DEFINITIONS.items()},
@@ -526,6 +563,19 @@ def validate_bundle(bundle: dict) -> dict:
             _fail(f"{agent['id']}: native Codex Go requires Responses through the repository runtime")
         if v2 and native == "native-codex" and model["adapter"] != "codex-subscription" and (model["adapter"] not in {"openai-compatible",'opencode-go'} or model.get("wire_api") != "responses"):
             _fail(f"{agent['id']}: native Codex requires a supported wire_api responses service")
+        if native == "native-codex" and model["adapter"] == "openai-compatible":
+            catalog = model.get("native_codex_catalog")
+            # Catalog metadata was added after native Codex bindings existed.
+            # Preserve readability of older bundles; the launch adapter still
+            # refuses to prompt unless a qualified exact model profile exists.
+            if catalog is not None:
+                if catalog.get("slug") != model["model"]:
+                    _fail(f"{agent['id']}: native_codex_catalog metadata must match the installed model slug")
+                if catalog.get("supported_in_api") is not True:
+                    _fail(f"{agent['id']}: native_codex_catalog model must declare API support")
+                effort = model.get("parameters", {}).get("reasoning_effort")
+                if effort is not None and effort not in {item["effort"] for item in catalog["supported_reasoning_levels"]}:
+                    _fail(f"{agent['id']}: reasoning_effort must be listed in native_codex_catalog.supported_reasoning_levels")
     for grant in bundle["grants"]:
         if v2 and any("connection" in model for model in bundle["models"]):
             if grant.get("on_outage", "queue") == "queue" and "availability_wait_seconds" not in grant:
@@ -591,6 +641,31 @@ def validate_bundle(bundle: dict) -> dict:
             check_role_input(bundle, recipe["grant_id"], recipe["input_class"])
         except FlowError as exc:
             _fail(f"{recipe['id']}: {exc}")
+        packet = recipe.get("review_packet")
+        if packet is not None:
+            grant = idx["grants"][recipe["grant_id"]]
+            if packet["caller"] not in grant["callers"]:
+                _fail(f"{recipe['id']}: review packet caller must already be named by its grant")
+            agent = idx["agents"][grant["agent"]]
+            model = idx["models"][agent["model"]]
+            harness = idx["harnesses"][agent["harness"]]
+            if agent["tools"] or harness["kind"] not in {"demo", "tool-agent"}:
+                _fail(f"{recipe['id']}: review packet admission requires a fixed no-tools grant")
+            if model["adapter"] not in {"demo", "ollama", "openai-compatible"}:
+                _fail(f"{recipe['id']}: review packets require a private inference adapter")
+            compute = idx["compute"][grant["compute"]]
+            for destination_id in (model["destination"], compute["destination"], grant["state_destination"]):
+                destination = idx["destinations"][destination_id]
+                if (destination["kind"] not in {"local", "private"}
+                        or destination.get("boundary") == "public"
+                        or (v2 and destination["trust_tier"] != "operator-owned")):
+                    _fail(f"{recipe['id']}: review packets require operator-owned private inference, compute and state")
+            if grant["return_contract"] != "reference":
+                _fail(f"{recipe['id']}: review packet admission requires reference-only caller receipts")
+            if "restricted_class" not in bundle:
+                _fail(f"{recipe['id']}: review packet admission requires an installed restricted class")
+            if recipe["input_class"] != bundle["restricted_class"]:
+                _fail(f"{recipe['id']}: review packet input must use the installed restricted class")
     if bundle.get("default_profile"):
         ref("profiles", bundle["default_profile"], "default_profile")
     try:
