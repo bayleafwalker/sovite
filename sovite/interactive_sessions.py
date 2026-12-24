@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from .db import Job, MetadataRow, WorkerExecutionLease, digest
 from .lease_service import execution_owner_key
+from .provider_effects import request_allowed
 from .remote_execution import RemoteExecution
 from .service import PlatformError
 
@@ -210,7 +211,10 @@ class InteractiveSessionOwner:
                     _deny("session_authority_stale", 403)
                 service.leases, _, _ = scoped_lease(platform, job.id)
             recipe = service.leases._authorize_current(session, job, time.time())
-            if (any(job.resolved.get(key) != value for key, value in recipe.items())
+            # Lease continuity lets a mediated Job finish. Session effects
+            # require the stricter per-request gate.
+            if (not request_allowed(session, job.resolved)
+                    or any(job.resolved.get(key) != value for key, value in recipe.items())
                     or recipe["compute"]["id"] != platform.settings.compute_id
                     or type(job.attempts) is not int or job.attempts < 1):
                 _deny("session_authority_stale", 403)
