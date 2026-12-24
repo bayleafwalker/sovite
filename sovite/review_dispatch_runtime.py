@@ -255,7 +255,7 @@ def compose_review_runtime(settings, platform, *, raw=None):
             enrollment.caller, enrollment.workspace_id, enrollment.repository_id, tuple(route["grant_ids"]),
             route["max_ttl_seconds"])
         items = document["occurrences"]
-        require(type(items) is list and 0 < len(items) <= 256)
+        require(type(items) is list and len(items) <= 256)
         entries = []
         for item in items:
             closed(item, "occurrence work budget_scope budget record_key policy_route_id evidence_path")

@@ -208,7 +208,7 @@ class VuoroWorkProofResolver:
     """Verify exact owner-enrolled proof at admission and every run boundary."""
     def __init__(self, platform, reader: WorkAuthorityReader, enrollments, *, clock=time.time):
         require(not platform.settings.hosting_envelope_path and callable(getattr(reader, "read", None)))
-        require(type(enrollments) is tuple and 0 < len(enrollments) <= 256
+        require(type(enrollments) is tuple and len(enrollments) <= 256
                 and all(isinstance(item, WorkProofEnrollment) for item in enrollments))
         self.platform, self.reader, self.clock = platform, reader, clock
         self.enrollments = {item.review_identity(): item for item in enrollments}

@@ -858,7 +858,13 @@ A private installation can explicitly set `SOVITE_REVIEW_DISPATCH_RUNTIME_CONFIG
 
 The owner file must be a regular, owner-readable-only file with an absolute path, and must be replaced atomically by the trusted owner when adding or withdrawing enrollments. On each proof and resource credential read the runtime revalidates the exact current entry. The control process and worker reload added entries without restarting. The existing active generation, recipe identity, Work receipt, budget scope and route evidence remain independently authoritative. This file must be materialized as an owner-owned file (for example by the private site's credential staging procedure); directly mounted symlinks are refused.
 
-The closed `sovite.private-review-runtime/v1` document contains `schema`, `policy_id`, `enrollment`, `route_evidence` and `occurrences` (1–256, with a 512 KiB file bound). The enrollment contains exactly `recipe_id`, `caller`, `workspace_id`, `repository_id`. The route evidence enrollment contains `issuer_id`, `public_key_pem`, `grant_ids`, `max_ttl_seconds`. Every occurrence has the following members.
+A static private runtime with an empty occurrence array can capture validated
+enrollment intents before the independent issuer publishes actual Work proof.
+The local owner observation command `sovite review-enrollment-intents` provides
+a bounded digest-only handoff. See [durable enrollment intent](private-owner-dispatch.md#durable-enrollment-intent)
+for the exact observation schema and issuer lifecycle.
+
+The closed `sovite.private-review-runtime/v1` document contains `schema`, `policy_id`, `enrollment`, `route_evidence` and `occurrences` (0–256, with a 512 KiB file bound). The enrollment contains exactly `recipe_id`, `caller`, `workspace_id`, `repository_id`. The route evidence enrollment contains `issuer_id`, `public_key_pem`, `grant_ids`, `max_ttl_seconds`. Every occurrence has the following members.
 
 - `occurrence`: the authenticated `OwnerOccurrenceProof` fields for the exact canonical recipe packet/task. It includes the owner-issued `budget_dispatch_scope_digest`.
 - `work`: the remote principal, OAuth client and grant, principal epoch, lease generation and exact run invocation receipt digest (`remote_principal_id`, `remote_client_id`, `remote_grant_id`, `principal_epoch`, `lease_generation`, `run_receipt_digest`).
