@@ -336,3 +336,123 @@ remain in that independent owner boundary. This source implementation does
 not enroll provider accounts or install upstream signers, and the static
 fact collection fixture does not establish any live provider or offer
 availability.
+
+## OpenCode catalog and account dependency
+
+`OpenCodeEntitlementCollector` fills the attestor's entitlement role in a
+separate owner process. It accepts a reviewed private bundle and authenticated
+owner scope with a closed, independently authorized account evidence input.
+Only native OpenCode Go recipes with the exact installed model, harness,
+capabilities, provider selector and explicit harness version are considered.
+The collector does not infer a provider model, a model family, release class,
+billing offer, price, remaining quota or execution qualification.
+
+The enrolled operator chooses exactly one catalog source:
+
+- `opencode-models` runs the explicitly reviewed, SHA-256-pinned, read-only
+  executable at its exact expected version. The collector accepts the measured
+  `opencode v<version>` protocol and runs only
+  `opencode --standalone --log-level none models`. The process has a new
+  temporary working directory and home, no inherited environment credentials,
+  no user or project configuration, and no injected provider or model
+  configuration. Both subprocess stages share a bounded timeout. Output is
+  bounded to a closed list of exact provider/model identifiers. Malformed
+  output, a version or executable mismatch, interruption or a failed process
+  refuses the collection. Unlisted selectors yield no entitlement fact.
+- `reviewed-catalog` accepts a separately enrolled catalog authority's signed
+  positive evidence for the exact selector, route, account and harness version.
+  This source is explicitly selected at installation. It is suitable when the
+  provider-owned catalog must be reviewed independently of the standalone
+  CLI inventory. This evidence is an owner assertion referencing the retained
+  catalog observation. The collector makes no claim to have contacted the
+  provider or executed its CLI in this mode.
+
+The model inventory is not an entitlement test. In particular, the native
+OpenCode Go adapter configures its selected model explicitly. Listing a
+self-declared model through that configuration cannot establish provider
+availability. The independent account issuer must positively establish both
+account entitlement and model availability under its enrolled account.
+The qualification and pricing issuers remain separate from this collector.
+
+### Closed source receipts
+
+A source issuer has an explicitly installed Ed25519 public key, unique issuer
+ID, role (`account` or `catalog`), principal, workspace, repository, grant IDs,
+`account_ref` (SHA-256 digest referring to the enrolled account), key-validity
+interval and bounded `max_ttl_seconds`. The collector's entitlement signing
+authority is a distinct installed `RouteFactIssuer` with role
+`entitlement`. Its private key, the account key and a reviewed catalog key
+must be distinct.
+
+Each source receipt has exactly `payload` and `signature`, signed over
+`sovite.db.canonical(payload)` using Ed25519 with a standard base64 signature.
+The payload fields are `schema` (`sovite.opencode-catalog-source/v1`),
+`installation_id`, `issuer_id`, `role`, `account_ref`, `scope_digest`,
+`generation`, `observed_at`, `expires_at`, `route` (the same exact route
+object used by the attestor's fact contract), and `fact`.
+
+| Source role | Exact fact fields |
+| --- | --- |
+| `account` | `account_entitled` (true), `model_available` (true), `selector`, `evidence_ref` |
+| `catalog` | `catalog_present` (true), `selector`, `harness_version`, `evidence_ref` |
+
+The `selector` is the exact native adapter selector
+`opencode-go/<provider_model>`. The `evidence_ref` is a SHA-256 reference to
+the issuer's retained account or independently reviewed catalog evidence.
+Signatures, account and owner scope, generation, expiry, exact route agreement
+and reviewed bundle authorization must all be current. Missing, negative,
+duplicated, conflicting or stale evidence produces no fact for that grant.
+No catalog source is an automatic fallback for another.
+
+### Collection interface
+
+```sh
+sovite-opencode-catalog \
+  --enrollment /owner/catalog-enrollment.json \
+  --private-key /owner/private/entitlement.pem \
+  --bundle /owner/reviewed-bundle.yaml \
+  --request /owner/catalog-request.json \
+  --output /owner/out/catalog-collection.json
+```
+
+The enrollment contains exactly `schema`
+(`sovite.opencode-catalog-enrollment/v1`), `installation_id`, `fact_issuer`,
+`account_issuer` and `catalog`. The issuer objects have the explicit
+`RouteFactIssuer` or `CatalogSourceEnrollment` fields, with PEM public key
+strings and grant ID arrays. The catalog object is strictly one of:
+
+- `{"kind":"opencode-models","installation":{...}}`, with
+  `executable` (absolute, read-only executable path), `executable_sha256`,
+  `version`, `timeout_seconds` and `max_age_seconds`.
+- `{"kind":"reviewed-catalog","issuer":{...}}`, with the complete second
+  `CatalogSourceEnrollment` for the same account.
+
+The request contains exactly `schema` (`sovite.opencode-catalog-request/v1`),
+`proof_kind`, `proof` (complete occurrence or run fields), `input_class`,
+`receipts` (the signed source envelopes), and `selected_grant_id` (null for
+an occurrence and exact admitted grant for a run). A reviewed-catalog
+enrollment requires both source receipts. A command enrollment requires the
+account receipt and refuses an unexpected reviewed-catalog receipt.
+
+The output is a new owner-only `sovite.opencode-catalog-collection/v1` JSON
+file identifying the selected mode and collection state, a list of compatible
+signed `sovite.route-fact/v1` entitlement facts, their retained evidence objects
+and the bounded model inventory observation for the command mode if it ran.
+Each fact's expiry is clipped to the current account, catalog and issuer
+lifetimes. Its `evidence_ref` hashes the corresponding evidence object in this
+output, which records the exact source receipt and observation digests.
+Retain the output and signed source inputs in the independent owner's
+evidence store. Pass only the signed `facts` alongside independently verified
+qualification and pricing facts to the existing route evidence attestor.
+The receiving owner still authenticates the live occurrence and enforces
+the ordinary route and budget admission.
+
+The Linux command adapter uses a private subprocess group and separate temporary
+configuration. Commission it with an independently installed immutable binary
+and a metadata-only owner environment with loopback access for its standalone
+server. Do not mount real agent workspaces, account credentials or other
+owner secrets into that subprocess. The input/output owner boundary and
+actual catalog/account issuer enrollment remain deployment requirements.
+The reviewed source may be used for newer catalog models once an independently
+authorized catalog issuer has gathered and signed the actual positive evidence.
+There is no Claude or Codex model API collector in this increment.

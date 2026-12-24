@@ -192,6 +192,7 @@ jobs:
           tests/test_castle_recipient.py tests/test_interactive_sessions.py
           tests/test_keep_owner.py tests/test_keep_s3.py tests/test_route_evidence_attestor.py
           tests/test_vuoro_budget_dispatch.py
+          tests/test_opencode_catalog.py
           tests/test_operator_peer_witness.py tests/test_operator_peer_scope.py tests/test_operator_peer_witness_owner.py
           tests/test_provider_effects.py
           tests/test_native_permit_owner.py tests/test_native_permit_outcomes.py
