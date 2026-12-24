@@ -170,3 +170,91 @@ Native internal provider calls do not each run the worker's outbound authorizati
 ### Upstream interface references
 
 The native routes follow [Codex CI/CD authentication](https://developers.openai.com/codex/auth/ci-cd-auth), [Codex configuration](https://developers.openai.com/codex/config-reference), [Claude Code authentication](https://code.claude.com/docs/en/authentication), [Claude CLI options](https://code.claude.com/docs/en/cli-reference), [OpenCode Go](https://opencode.ai/v2/docs/console/go/), and the [OpenCode v2 commands](https://opencode.ai/v2/docs/cli/commands/) and [configuration](https://opencode.ai/v2/docs/config/). Tests use synthetic credentials and responses, plus local subprocesses for cancellation/output bounds. They do not establish live subscription/account qualification.
+
+## Private operator recipes and trigger occurrences
+
+A private installation can opt into recipes in a PlatformBundle. A recipe
+binds a direct flow grant, explicit input class, configured instructions and
+a target enrollment reference. A reference records the declared target and
+its enrollment revision digest. Live resource identity and source evidence
+still require the appropriate existing resource owner. The first local smoke
+uses a synthetic fixture. It does not collect cluster state.
+
+Example addition to `config/platform.local.yaml` for a disposable installation:
+
+```yaml
+operator_recipes:
+  - id: update-review
+    name: Private update review (synthetic fixture)
+    grant_id: change-assessment
+    input_class: C2
+    target:
+      id: fixture
+      enrollment_revision: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    task: Review the synthetic update evidence and report unknown coverage.
+    schedule_utc: '09:00'
+    event_enabled: true
+```
+
+Activate the bundle through its normal configuration workflow. The new
+**Recipes** operator page shows the current generation, calculated recipe
+revision, declared target, grant and authorized route preview, current UTC
+slot and the latest 100 admitted occurrences. Select **Run now** to exercise
+normal admission, worker execution and the operator-only task result. The
+fixture's model remains synthetic. An `available` recipe means its configured
+admission currently passes the grant and qualification checks. Live provider,
+cluster and source availability require separate evidence.
+
+`GET /api/operator-recipes` returns the list, scheduler setting, and recent
+admitted occurrences. `POST /api/operator-recipes/{recipe_id}/occurrences`
+accepts the following closed JSON body:
+
+```json
+{
+  "expected_generation": "sha256:<exact activated bundle digest>",
+  "recipe_revision": "sha256:<exact listed recipe digest>",
+  "target_id": "fixture",
+  "target_enrollment_revision": "sha256:<exact listed enrollment digest>",
+  "trigger": "manual",
+  "trigger_id": "operator-chosen-stable-request-id",
+  "source_revision": "<exact Git SHA if supplied>"
+}
+```
+
+The `source_revision` field is optional. Releases and approvals of supplied
+facts belong to their existing owners. A configured source revision, if any,
+fixes the permitted revision. Events require `event_enabled: true`, an exact
+source revision, and a stable event identity. Submit the same identity and
+body on replay. The request returns a normal operator Job with
+`resolved.operator_occurrence` containing its recipe, generation, target,
+trigger and source provenance. Requests cannot supply instructions, arbitrary
+context, grants, providers or credentials. A changed input under an existing
+occurrence identity conflicts. Recipe revisions are immutable. Replays of
+previously admitted requests after activation or pause recover the original
+Job. New admissions require the exact active generation.
+
+A daily UTC schedule uses `trigger: schedule` and `trigger_id: YYYY-MM-DD` for
+the UTC day. The owner admits the slot only after its configured time on that
+day. It uses only a configured source revision if one exists. After a restart,
+the current day's eligible slot can admit once. Earlier missed days are
+skipped. A missing occurrence is an unknown admission result until the owner
+confirms it. Enable polling on a private control API with
+`SOVITE_OPERATOR_RECIPES_SCHEDULER_ENABLED=true`. All replicas may poll, with
+admission and deduplication serialized by existing task owner transactions.
+An external scheduler can also call the operator occurrence endpoint with
+the same slot identity. The built-in scheduler defaults to disabled. For Helm, its opt-in value is
+`control.operatorRecipesSchedulerEnabled`.
+
+`POST /api/operator-recipes/{recipe_id}/pause` and `/resume` accept the same
+four binding fields and a bounded `reason`. A durable pause survives restart
+and recipe edits under the same ID. It prevents new occurrences, including
+scheduled and manual work. Existing Jobs retain their grant and cancellation
+controls. These endpoints require operator authentication, including the
+existing origin checks for cookie-authenticated mutations. Hosted
+installations refuse the new recipe definitions until that profile is
+qualified. The workflow reuses Job and metadata storage, with no second
+execution queue or database migration.
+
+Focused local smoke: `python -m pytest -q tests/test_operator_recipes.py`.
+The same test suite covers independent SQLite connections and, with
+`SOVITE_TEST_POSTGRES_URL` set to a disposable database, PostgreSQL.

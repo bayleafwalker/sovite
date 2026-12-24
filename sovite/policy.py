@@ -207,6 +207,15 @@ SCHEMA = {
                     "procedure_ref": REVISION_REF_SCHEMA,
                 })},
             "default_profile": ID,
+            "operator_recipes": {"type": "array", "maxItems": 100, "items": named(
+                ["grant_id", "input_class", "target", "task"], {
+                    "grant_id": ID, "input_class": ID,
+                    "target": obj(["id", "enrollment_revision"], {"id": ID, "enrollment_revision": DIGEST}),
+                    "task": {**TEXT, "minLength": 1, "pattern": "\\S"},
+                    "source_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$(?!\n)"},
+                    "schedule_utc": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"},
+                    "event_enabled": {"type": "boolean"},
+                })},
             **{key: {"type": "array", "items": definition, "maxItems": 1000}
                for key, definition in DEFINITIONS.items()},
         }),
@@ -570,6 +579,18 @@ def validate_bundle(bundle: dict) -> dict:
         caller_class = grant.get("caller_clearance", receipt_class)
         if ranks[receipt_class] > ranks[caller_class]:
             _fail(f"{grant['id']}: caller cannot receive even the bounded receipt")
+    recipes = bundle.get("operator_recipes", [])
+    if len({recipe["id"] for recipe in recipes}) != len(recipes):
+        _fail("operator_recipes: duplicate identifiers")
+    for recipe in recipes:
+        ref("grants", recipe["grant_id"], recipe["id"])
+        ref("data_classes", recipe["input_class"], recipe["id"])
+        if idx["grants"][recipe["grant_id"]].get("workflow_only", False):
+            _fail(f"{recipe['id']}: operator recipes require a direct grant")
+        try:
+            check_role_input(bundle, recipe["grant_id"], recipe["input_class"])
+        except FlowError as exc:
+            _fail(f"{recipe['id']}: {exc}")
     if bundle.get("default_profile"):
         ref("profiles", bundle["default_profile"], "default_profile")
     try:

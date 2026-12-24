@@ -26,6 +26,7 @@ publicOrigin: https://sovite.example.internal
 secureCookies: true
 control:
   replicas: 1
+  operatorRecipesSchedulerEnabled: false
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 512Mi}
