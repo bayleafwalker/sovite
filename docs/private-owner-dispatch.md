@@ -467,6 +467,85 @@ A routed review preserves the existing packet grammar, recipe provenance, freshn
 
 The API factory is an explicit private composition seam. The ordinary startup path has no review proof issuer, route evidence or budget context. A Work owner enrollment must map the exact server-generated occurrence/task digest to a current authorized Work item, run, invocation, attempt, lease ID/generation and owner scope. Use the actual served `work.run.resolve-v2`, `work.run.invocation-receipt-get-v1` and `work.lease.read-v1` operations from the enrolled owner credential to verify those facts. The correlated run registration must be issued by its verified gateway identity. The direct caller cannot obtain correlation by supplying invocation/attempt JSON. Neither current Work owner reads nor the Sovite API creates this occurrence mapping automatically. The deployment must separately establish enrollment/claim authority, the exact scoped shared budget and attestor, the dedicated lease service/worker and the operator-peer host-root witness before opening a C3 collector. No production deployment is enabled by the composition seam.
 
+### Durable enrollment intent
+
+The installed private review owner records a `sovite.review-enrollment-intent/v1`
+only after checking the exact typed packet, active generation, enrolled target,
+current grant qualification, pause state, source provenance and due slot under
+the existing database authority lock. The logical occurrence is the hash of the
+recipe ID and revision, target ID and enrollment revision, trigger and trigger
+identity. The intent binds that identity to the complete canonical task and
+packet digests. A different packet, task or generation for the same occurrence
+is refused with `review_enrollment_conflict` even before any reservation or Job
+exists. Concurrent exact submissions record one immutable intent and one audit
+append. The ordinary collector endpoint continues to return the same receipt-only
+projection on successful admission and a 503 when current owner proof is absent.
+
+The local control owner can export bounded metadata for the independent issuer.
+
+```sh
+sovite review-enrollment-intents --limit 100
+sovite review-enrollment-intents --occurrence-id <64-hex-occurrence-id>
+```
+
+This command requires the installed private runtime configuration and local
+owner access. It observes the existing database without initializing or
+mutating it. There is no new HTTP route or collector-issued authority. Supply
+the result to the independent owner through a protected owner-to-owner channel;
+the issuer does not need the platform database credentials. The closed
+`sovite.review-enrollment-observation/v1` result contains `observed_at`, `items`
+and `next`. Each item contains `intent`, `intent_digest` and `state`. The intent
+contains the exact `ReviewOwnerRequest` fields plus grant/policy IDs, recipe and
+target enrollment revisions, trigger kind, UTC daily slot where applicable,
+source base/head, packet/occurrence digests, expiry, dispatch record key and Job
+idempotency key. A packet digest uses the `sha256:` prefix; the owner digest
+fields (`occurrence_id`, `task_digest`, `occurrence_digest`, `intent_digest`,
+`job_key`) are canonical unprefixed SHA-256 hex. No raw packet, task instructions,
+credential or Work proof is in this handoff. Continue scans with `--after <next>`
+until `next` is null; scans advance across at most the requested 1–256 rows and
+return only the installed scope.
+
+`pending` is an observation that current local admission conditions still hold
+and no local dispatch journal or Job has appeared. An external Work operation
+could already have committed, and the issuer must reconcile its own immutable
+operation journal before acting. `dispatch_held` indicates a local dispatch
+journal or an inconsistent Job binding, requiring existing dispatch recovery.
+`admitted` identifies an exact existing Job. `paused`, `expired`, `superseded`
+and `unavailable` withdraw new enrollment eligibility. Observations do not
+claim a lease or issue any authorization. The independently enrolled issuer
+must recheck the same intent and its current authority before its own actions.
+
+The issuer needs its own fixed workspace/repository and Work sprint/track
+configuration. Derive stable per-operation idempotency keys from the exact
+intent digest and persist the owner receipts. Create/adopt the item through
+`work.item.create-v1`, register through the gateway's correlated `register_run`
+path (`work.run.register-correlated-v1`), then claim with
+`work.lease.acquire-v1` using the returned item/run. The gateway issues the
+correlated invocation/attempt; the owner supplies the exact current lease ID
+and generation. Reject legacy-unbound, changed or uncertain receipt lineage;
+never create a new logical operation to resolve an ambiguous commit. The
+separate issuer maintains or retires the Work lease and reconciles completion
+with the actual Work owner. Establish the budget enrollment against those
+records and the independently issued exact AS resource/client/grant/principal
+binding. The Vuoro service's owner enrollment file and Cloud gateway's exact
+scope commissioning gate require owner-authorized updates. The independent
+qualification, entitlement and pricing issuers supply current signed facts to
+the route attestor. Only the resulting authorized occurrence, current scoped
+resource credential and signed route snapshot may enter the existing runtime
+projection. No source-only intent substitutes for any of these proofs.
+
+A fully reviewed static runtime document can start with `occurrences: []`.
+The same explicit owner can capture validated intents while the scoped worker
+has zero enrolled execution candidates. A projected new occurrence is read
+atomically using the existing runtime loader. The collector must retry its
+original journaled bytes within the original packet freshness and daily slot.
+An expired or changed intent needs owner review, and a confirmed historical
+Job receipt remains replayable. Each new schedule slot or PR event gets a new
+logical occurrence, with PR events bound to an independently reviewed frozen
+source package. The issuer, credential issuance, exact gateway scope updates,
+route fact production and bounded collector retry remain separate deployment
+dependencies.
+
 ### Work occurrence proof verification
 
 A reviewed `WorkProofEnrollment` binds one logical recipe occurrence to the

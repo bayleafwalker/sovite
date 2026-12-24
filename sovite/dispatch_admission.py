@@ -35,11 +35,15 @@ def _lineage(proof):
             "task_digest": proof.task_digest, "input_class": proof.input_class, "is_operator": proof.is_operator}
 
 
+def review_dispatch_key(caller, occurrence):
+    from .operator_recipes import occurrence_identity
+    return _PREFIX + digest({"schema": "sovite.dispatch-review-occurrence/v1",
+        "principal_id": caller, "occurrence": occurrence_identity(occurrence)})
+
+
 def _key(proof, review=None):
     if review is not None:
-        from .operator_recipes import occurrence_identity
-        return _PREFIX + digest({"schema": "sovite.dispatch-review-occurrence/v1",
-            "principal_id": proof.principal_id, "occurrence": occurrence_identity(review.occurrence)})
+        return review_dispatch_key(proof.principal_id, review.occurrence)
     return _PREFIX + digest({"schema": _SCHEMA, "occurrence_id": proof.occurrence_id,
         "work_item_id": proof.work_item_id, "principal_id": proof.principal_id,
         "workspace_id": proof.workspace_id, "repository_id": proof.repository_id})

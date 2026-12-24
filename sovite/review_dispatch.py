@@ -112,6 +112,7 @@ class ReviewDispatchOwner:
             if current is not self:
                 return current.admit(recipe, occurrence, task, caller)
         from .operator_recipes import check_admission
+        from .review_enrollment_intents import record_intent
         enrollment = self.enrollment
         if (recipe["id"] != enrollment.recipe_id or caller != enrollment.caller
                 or recipe.get("owner_dispatch_policy") != self.coordinator.policy_id):
@@ -126,6 +127,9 @@ class ReviewDispatchOwner:
             check_admission(self.platform, session, occurrence, grant_id=recipe["grant_id"], task=task,
                             input_class=recipe["input_class"], expected_generation=request.generation,
                             caller=caller, dispatch_policy_id=self.coordinator.policy_id)
+            self.platform.authorize(session, recipe["grant_id"], caller, request.input_class,
+                                    generation=request.generation, is_operator=False)
+            record_intent(self.platform, session, request, recipe, occurrence, task)
         try:
             proof = self.coordinator.owner_proof.resolve_review_occurrence(request)
         except Exception:

@@ -40,8 +40,8 @@ def write(path, value):
     path.chmod(0o600)
 
 
-@pytest.mark.parametrize("mode", ["success", "wrong-key", "withdrawn-snapshot", "withdrawn-enrollment", "withdrawn-live-snapshot"])
-def test_private_review_composition_real_tls_fixture(installed, tmp_path, mode):
+@pytest.mark.parametrize("mode", ["success", "wrong-key", "withdrawn-snapshot", "withdrawn-enrollment", "withdrawn-live-snapshot", "empty-projection"])
+def test_private_review_composition_real_tls_fixture(installed, tmp_path, mode, monkeypatch, capsys):
     platform, recipe, body, occurrence, task, issuer, _, coordinator, _ = fixture(installed)
     scope = replace(SCOPE, repo_id="repository-1", work_item_id="72")
     fence = work_fence(principal_id=scope.principal_id, workspace_id=scope.workspace_id, repository_id=scope.repo_id,
@@ -137,9 +137,30 @@ def test_private_review_composition_real_tls_fixture(installed, tmp_path, mode):
                     "ca_pem":cert.read_text(), "catalog_revision":"fixture-catalog"},
                 "record_key":key if mode != "wrong-key" else "dispatch_occ_" + "f"*64,"policy_route_id":"enrolled-review-grant",
                 "evidence_path":str(snapshot_file)}]}
-        write(runtime_file, config)
+        write(runtime_file, {**config, "occurrences": []} if mode == "empty-projection" else config)
         runtime = compose_review_runtime(platform.settings, platform)
         with TestClient(create_app(platform.settings, platform)) as client:
+            if mode == "empty-projection":
+                from sovite.review_enrollment_intents import read_intents
+                response = client.post(PATH, headers=headers(CALLER), json=body)
+                assert response.status_code == 503
+                observation = read_intents(runtime.owner)
+                assert [item["state"] for item in observation["items"]] == ["pending"]
+                from sovite import cli
+                from sovite.settings import Settings
+                audit_before = platform.db.verify_audit()
+                with monkeypatch.context() as context:
+                    context.setattr(Settings, "from_env", lambda *args, **kwargs: platform.settings)
+                    context.setattr(cli.sys, "argv", ["sovite", "review-enrollment-intents", "--occurrence-id", proof.occurrence_id])
+                    cli.main()
+                exported = json.loads(capsys.readouterr().out)
+                assert exported["items"] == observation["items"]
+                assert platform.db.verify_audit() == audit_before
+                assert not calls and phase == "absent"
+                replacement = runtime_file.with_suffix(".next")
+                write(replacement, config)
+                replacement.replace(runtime_file)
+                runtime = compose_review_runtime(platform.settings, platform)
             accepted = client.post(PATH, headers=headers(CALLER), json=body)
             if mode == "wrong-key":
                 assert accepted.status_code == 503 and phase == "absent"

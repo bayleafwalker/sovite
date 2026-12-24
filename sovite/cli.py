@@ -29,7 +29,7 @@ from .worker import Worker, healthy_worker_count
 _COMMAND_GROUPS = (
     ("Start here", ("init",)),
     ("Daily operations", ("serve", "worker", "worker-health", "workflow", "ops")),
-    ("Inspect", ("validate", "runtime-binding", "assess", "audit")),
+    ("Inspect", ("validate", "runtime-binding", "assess", "audit", "review-enrollment-intents")),
     ("Change", ("compile", "reload", "activate", "qualify", "recovery-lock")),
     ("Maintain", ("qualification-export", "qualification-import")),
     ("Plumbing", ("db", "keys", "helper", "gateway")),
@@ -251,6 +251,12 @@ def _build_parser():
     audit = commands.add_parser("audit", help="Verify the platform audit chain",
                                 description="Verify the stored platform audit chain.")
     audit.add_argument("action", choices=["verify"], metavar="{verify}", help="verify checks the audit chain")
+    intents = commands.add_parser("review-enrollment-intents", help="Read the private review owner's enrollment intents",
+                                  description="Observe digest-only validated occurrence metadata from the installed private owner. No Work or budget authority is issued.")
+    selection = intents.add_mutually_exclusive_group()
+    selection.add_argument("--after", metavar="CURSOR", help="Continue the previous bounded observation")
+    selection.add_argument("--occurrence-id", metavar="DIGEST", help="Read the exact previously observed occurrence")
+    intents.add_argument("--limit", type=int, default=100, metavar="COUNT", help="Bound the number of scanned records (1–256)")
     recovery = commands.add_parser("recovery-lock", help="Inhibit all grants after recovery",
                                    description="Inhibit every active grant and record the recovery lock in the audit chain.")
     recovery.add_argument("--reason", required=True, metavar="TEXT", help="Reason recorded with the recovery lock")
@@ -360,6 +366,14 @@ def main():
             import uvicorn
             from .api import create_app
             uvicorn.run(create_app(settings, platform), host=args.host, port=args.port, access_log=False)
+            return
+        if args.command == "review-enrollment-intents":
+            from .review_dispatch_runtime import ReviewRuntimeFile
+            from .review_enrollment_intents import read_intents
+            if not settings.review_dispatch_runtime_config or settings.hosting_envelope_path:
+                raise ValueError("An installed private review owner is required")
+            owner = ReviewRuntimeFile(settings, platform).current().owner
+            emit(read_intents(owner, occurrence_id=args.occurrence_id, after=args.after, limit=args.limit))
             return
         platform.initialize()
         if args.command == "init":
