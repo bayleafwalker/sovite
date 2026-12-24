@@ -50,6 +50,26 @@ An exact same-role idempotent replay recovers its existing receipt before re-adm
 
 The operator console **Routes** view edits a JSON draft in memory, orders installed grants, accepts optional observation and priority-window input, and previews against the current generation. It can load or download the policy JSON. Recipe occurrences continue to use the recipe's fixed grant. For an isolated synthetic browser smoke, run `node tests/browser/route_console_smoke.mjs` with Playwright and a Chromium runtime available; `PLAYWRIGHT_MODULE`, `SOVITE_CHROMIUM` and `SOVITE_PYTHON` select local installations.
 
+### Saved route preferences
+
+Named route preferences in private installations use the existing owner metadata and audit transaction. They carry the preference schema and ordered routes only. Live availability, entitlement, model-fitness, release and billing observations are supplied separately at evaluation. Existing platform bundle revisions, grant authority, execution leases and active task bindings stay independent of these preferences.
+
+| Endpoint | Contract |
+| --- | --- |
+| `GET /api/route-policies?limit=100&after=NAME` | Current revision summaries in policy-name order, with `next_after` for another page. |
+| `GET /api/route-policies/{policy_id}` | The current exact revision and preference document. |
+| `PUT /api/route-policies/{policy_id}` | `{expected_revision:null\|string,policy:{schema_version:"sovite.route-policy/v1",routes:[...]}}`. An explicit null creates a name; update uses a current base revision. Returns `policy_id`, `revision`, `policy_digest`, `parent_revision`, `revision_number`, policy document, actor/time, `current_revision` and `replayed`. |
+| `GET /api/route-policies/{policy_id}/revisions?limit=100&from_revision=REVISION` | Newest-first immutable revision summaries. `next_from_revision` names the first entry on an older page; `current_revision` identifies the head at read time. |
+| `GET /api/route-policies/{policy_id}/revisions/{revision}` | Exact historical preference document and `current_revision`. |
+| `POST /api/route-policies/{policy_id}/preview` | `{revision,observations:[...],input_class?,expected_generation?}` evaluates that exact saved revision through the existing current route-preview admission. `saved_policy` identifies the name, revision, revision number and policy digest, and labels `current_revision_at_read`. |
+
+The revision identifier hashes the policy name, parent revision and canonical preference content digest (sorted JSON keys, array order retained). It distinguishes new revisions even when a policy returns to earlier contents. The same request against the same base recovers its saved revision after a subsequent edit without moving the head. Changed content against a stale base refuses with 409 `route_policy_revision_conflict`. Creation and updates serialize with the current owner lock. Historical reads recompute both digests. Audit entries retain the revision identity, parent, content digest and revision number under the operator actor. Observation content and policy text are omitted from those audit entries.
+
+All endpoints require current operator access. Cookie-authenticated writes and preview require the configured Origin. Hosted installations refuse these saved-policy operations until their tenant owner contract is defined. Policy names and route fields are bounded, the serialized preference document is capped at 64 KiB, and the saved document excludes observations or arbitrary endpoint, grant or credential configuration. A saved revision is a preference, with no automatic dispatch, provider calls, subscription entitlement or budget enforcement. Historical revision preview still checks the current bundle and grant authority; a supplied `expected_generation` fences a changed bundle. Recipes retain fixed grant admission.
+
+The console provides named Save preferences, Load current, revision history, Preview saved revision and Download preferences. Load replaces routes and retains parsed, in-tab observations. Save stores parsed schema and routes only. Preview routes checks the raw JSON draft; Preview saved revision evaluates the matching saved preference revision with separate draft observations. The Download JSON action exports the entire temporary draft. Preview results identify saved revision and policy digest where applicable, alongside the current platform generation and the actual priority at evaluation.
+
+
 ## Data class and workflow admission
 
 An omitted job or workflow `input_class` selects the highest-ranked installed class. An explicit class must exist and fit the selected grant and every receiving destination. Inputs at or above v1alpha2's `restricted_class`, or the highest installed class in v1alpha1, require private-boundary inference. `destinations[].boundary` is private or public; omission derives private from local/private kinds and public from cloud. Native subscription providers and OpenCode Go must use a public cloud destination. Changing a model does not declassify its input.

@@ -95,7 +95,7 @@ const ROUTES = {
   audit: {label:"Audit trail", group:"Assure", description:"Operational history"},
 };
 const CATALOG_LABELS = {models:"Models",harnesses:"Harnesses",agents:"Agents",tools:"Tools",compute:"Compute",destinations:"Destinations",data_classes:"Data classes",profiles:"Profiles"};
-const ENDPOINTS = {recipes:"/api/operator-recipes",catalog:"/api/catalog",grants:"/api/grants",jobs:"/api/jobs?limit=100",receipts:"/api/receipts",audit:"/api/audit?limit=200",qualifications:"/api/qualifications",deployments:"/api/deployments"};
+const ENDPOINTS = {routePolicies:"/api/route-policies?limit=100",recipes:"/api/operator-recipes",catalog:"/api/catalog",grants:"/api/grants",jobs:"/api/jobs?limit=100",receipts:"/api/receipts",audit:"/api/audit?limit=200",qualifications:"/api/qualifications",deployments:"/api/deployments"};
 const TERMINAL = new Set(["completed","failed","cancelled","blocked"]);
 const state = {authenticated:false,loading:false,hasLoaded:false,overview:null,data:{},errors:{},route:"overview",search:{},filters:{jobs:"all",grants:"all",receipts:"all"},catalogTab:"models",dialog:null,dialogTrigger:null,menuOpen:false,lastSync:null,online:true,autoRefresh:true,routePolicy:freshRoutePolicyDraft()};
 let refreshPromise = null;
@@ -581,6 +581,9 @@ document.addEventListener("click",event=>{
     "close-menu":()=>{state.menuOpen=false;$(".shell")?.classList.remove("menu-open");},
     "route-up":()=>reorderRoute(Number(button.dataset.index),-1),"route-down":()=>reorderRoute(Number(button.dataset.index),1),
     "route-remove":()=>removeRoute(Number(button.dataset.index)),"route-clear-window":clearRouteWindow,"route-download":downloadRoutePolicy,
+    "route-load-current":()=>loadStoredPolicy(),"route-load-revision":()=>loadStoredPolicy($("#stored-route-revision")?.value),
+    "route-more-revisions":loadMoreRouteRevisions,"route-more-names":loadMoreRoutePolicyNames,
+    "route-download-preferences":downloadRoutePreferences,"route-preview-saved":()=>submitRoutePreview(null,true),
     "run-recipe":()=>runRecipe(id,button),"pause-recipe":()=>openDialog("recipe-pause",id),"resume-recipe":()=>openDialog("recipe-resume",id),
     "new-job":()=>openDialog("new-job"),"new-job-for-grant":()=>{openDialog("new-job");state.dialog.grantId=id;renderDialog();},
     "open-job":()=>openDialog("job",id),"refresh-job":()=>{if(state.dialog?.id)loadJob(state.dialog.id);},
@@ -596,11 +599,12 @@ document.addEventListener("click",event=>{
 });
 document.addEventListener("submit",event=>{
   const handlers={"login-form":submitLogin,"new-job-form":submitJob,"reason-form":submitReason,"recipe-reason-form":submitRecipeReason,"route-add-form":addRoute,"route-window-form":setRouteWindow,
-    "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview};
+    "route-observation-form":addRouteObservation,"route-preview-form":submitRoutePreview,"route-policy-save-form":saveStoredPolicy};
   const handler=handlers[event.target.id];if(handler){event.preventDefault();Promise.resolve().then(()=>handler(event.target)).catch(error=>notify(error.message,true));}
 });
 document.addEventListener("input",event=>{
   if(event.target.id==="route-policy-json"){replaceRouteDraft(event.target.value);return;}
+  if(event.target.id==="stored-route-id"){state.routePolicy.policyName=event.target.value;updateSavedRouteStatus();return;}
   const route=event.target.dataset.search;
   if(route){state.search[route]=event.target.value;renderPage(true);}
 });

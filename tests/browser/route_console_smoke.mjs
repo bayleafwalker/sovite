@@ -2,6 +2,7 @@
 // PLAYWRIGHT_MODULE, SOVITE_PYTHON and SOVITE_CHROMIUM. Fixture has no live provider.
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
+import {readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {fileURLToPath} from "node:url";
 import {dirname, resolve} from "node:path";
@@ -99,6 +100,54 @@ try{
   await page.getByRole("button",{name:"Refresh platform state"}).waitFor();
   assert.equal(await page.locator("#route-policy-json").inputValue(),saved);
   assert.equal(await page.locator("#route-input-class").inputValue(),"C2");
+  // Named preferences persist routes only. Exact saved preview carries a separately supplied observation.
+  await page.locator("#stored-route-id").fill("fixture-routing");
+  async function savePreferences(){
+    const pending=page.waitForResponse(r=>r.request().method()==="PUT"&&r.url().endsWith("/api/route-policies/fixture-routing"));
+    await page.getByRole("button",{name:"Save preferences",exact:true}).click();return pending;
+  }
+  let savedResponse=await savePreferences();assert.equal(savedResponse.status(),200);
+  const firstStored=await savedResponse.json();assert.equal(firstStored.revision_number,1);
+  assert.equal(firstStored.policy.observations,undefined);
+  await page.getByText("Saved fixture-routing revision 1.",{exact:true}).waitFor();
+  const [preferencesDownload]=await Promise.all([page.waitForEvent("download"),page.getByRole("button",{name:"Download preferences",exact:true}).click()]);
+  assert.equal(preferencesDownload.suggestedFilename(),"sovite-route-preferences.json");
+  assert.equal(JSON.parse(await readFile(await preferencesDownload.path(),"utf8")).observations,undefined);
+  let savedPreview=page.waitForResponse(r=>r.url().endsWith("/api/route-policies/fixture-routing/preview"));
+  await page.getByRole("button",{name:"Preview saved revision",exact:true}).click();
+  response=await savedPreview;assert.equal(response.status(),200);result=await response.json();
+  assert.equal(result.saved_policy.revision,firstStored.revision);
+  assert.equal(result.candidates[0].observation.model_fitness.state,"qualified");
+  await page.locator("#route-preview-result").getByText(/Saved fixture-routing/).waitFor();
+  if(process.env.SOVITE_ROUTE_SCREENSHOT){await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:process.env.SOVITE_ROUTE_SCREENSHOT,fullPage:true});}
+  await page.getByRole("button",{name:"Move route 2 up"}).click();
+  savedResponse=await savePreferences();assert.equal(savedResponse.status(),200);
+  const secondStored=await savedResponse.json();assert.equal(secondStored.parent_revision,firstStored.revision);
+  await page.getByText("Saved fixture-routing revision 2.",{exact:true}).waitFor();
+  await page.selectOption("#stored-route-revision",firstStored.revision);
+  const historyResponse=page.waitForResponse(r=>decodeURIComponent(r.url()).endsWith(`/api/route-policies/fixture-routing/revisions/${firstStored.revision}`));
+  await page.getByRole("button",{name:"Load revision",exact:true}).click();assert.equal((await historyResponse).status(),200);
+  await page.getByText("Historical revision",{exact:true}).waitFor();
+  assert.deepEqual((await draft()).routes,firstStored.policy.routes);
+  assert.equal((await draft()).observations.length,1);
+  savedPreview=page.waitForResponse(r=>r.url().endsWith("/api/route-policies/fixture-routing/preview"));
+  await page.getByRole("button",{name:"Preview saved revision",exact:true}).click();
+  result=await (await savedPreview).json();assert.equal(result.saved_policy.revision,firstStored.revision);
+  const staleDraft=await draft();staleDraft.routes.push({id:"stale-edit",grant_ids:["incident-forensics"],selection:"specific"});
+  await page.locator("#route-policy-json").fill(JSON.stringify(staleDraft));
+  savedResponse=await savePreferences();assert.equal(savedResponse.status(),409);
+  await page.locator("#stored-route-policies").getByRole("alert").waitFor();
+  // Page reload clears the transient observations, but the current saved policy remains loadable.
+  await page.reload();await page.getByRole("heading",{name:"Routes",exact:true}).waitFor();
+  await page.locator("#stored-route-id").fill("fixture-routing");
+  const currentResponse=page.waitForResponse(r=>r.request().method()==="GET"&&r.url().endsWith("/api/route-policies/fixture-routing"));
+  await page.getByRole("button",{name:"Load current",exact:true}).click();
+  assert.equal((await (await currentResponse).json()).revision,secondStored.revision);
+  await page.getByText("Loaded fixture-routing revision 2.",{exact:true}).waitFor();
+  assert.deepEqual((await draft()).routes,secondStored.policy.routes);assert.deepEqual((await draft()).observations,[]);
+  await page.selectOption("#route-input-class","C2");
+  await page.locator("#route-policy-json").fill(saved);
+  assert.equal((await (await context.request.get(origin+"/api/jobs")).json()).items.length,0);
   const unavailable=JSON.parse(saved);unavailable.observations[0].availability="unavailable";
   await page.locator("#route-policy-json").fill(JSON.stringify(unavailable));
   response=await preview();assert.equal(response.status(),200);
@@ -108,7 +157,7 @@ try{
   await page.locator("#route-policy-json").fill('{"schema_version":"sovite.route-policy/v1","routes":[],"routes":[{"id":"dup","grant_ids":["incident-forensics"],"selection":"specific"}],"observations":[]}');
   response=await preview();assert.equal(response.status(),422);
   await page.locator("#route-preview-result").getByRole("alert").waitFor();
-  const absent={schema_version:"sovite.route-policy/v1",routes:[{id:"missing",grant_ids:["missing-fixture"],selection:"specific"}],observations:[]};
+  const absent={schema_version:"sovite.route-policy/v1",routes:[{id:"missing",grant_ids:["missing-fixture"],selection:"specific"}]};
   await page.locator("#route-policy-file").setInputFiles({name:"route.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(absent))});
   await page.waitForFunction(()=>JSON.parse(document.querySelector("#route-policy-json").value).routes[0].id==="missing");
   response=await preview();assert.equal(response.status(),200);

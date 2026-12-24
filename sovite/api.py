@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -66,6 +66,18 @@ class Reason(StrictBody):
 
 class RoutePolicyPreview(StrictBody):
     policy: dict
+    input_class: str | None = Field(default=None, min_length=1, max_length=96)
+    expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class RoutePolicySave(StrictBody):
+    expected_revision: str | None = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    policy: dict
+
+
+class SavedRoutePolicyPreview(StrictBody):
+    revision: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    observations: list[dict] = Field(max_length=512)
     input_class: str | None = Field(default=None, min_length=1, max_length=96)
     expected_generation: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
@@ -227,6 +239,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             request._body = bytes(data)
             if (request.url.path.startswith("/api/workflows/")
                 or request.url.path in {"/api/output-releases", "/api/route-policy/preview"}
+                or request.url.path.startswith("/api/route-policies/")
                 or request.url.path.startswith("/internal/execution/")):
                 from .hosting import bounded_json
                 try:
@@ -657,6 +670,43 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         try:
             return preview(platform, body.policy, input_class=body.input_class,
                            expected_generation=body.expected_generation)
+        except RoutePolicyError as exc:
+            raise PlatformError("invalid_route_policy", str(exc), 422) from exc
+
+    @app.get("/api/route-policies")
+    async def route_policy_list(limit: int = Query(default=100, ge=1, le=100), after: str | None = None,
+                                auth=Depends(operator)):
+        from .route_policy_store import list_policies
+        return list_policies(platform, limit=limit, after=after)
+
+    @app.get("/api/route-policies/{policy_id}")
+    async def route_policy_read(policy_id: str, auth=Depends(operator)):
+        from .route_policy_store import read_policy
+        return read_policy(platform, policy_id)
+
+    @app.put("/api/route-policies/{policy_id}")
+    async def route_policy_save(policy_id: str, body: RoutePolicySave, auth=Depends(operator)):
+        from .route_policy_store import save_policy
+        return save_policy(platform, policy_id, body.expected_revision, body.policy, actor=auth[0])
+
+    @app.get("/api/route-policies/{policy_id}/revisions")
+    async def route_policy_revisions(policy_id: str, limit: int = Query(default=100, ge=1, le=100),
+                                     from_revision: str | None = None, auth=Depends(operator)):
+        from .route_policy_store import list_revisions
+        return list_revisions(platform, policy_id, limit=limit, from_revision=from_revision)
+
+    @app.get("/api/route-policies/{policy_id}/revisions/{revision}")
+    async def route_policy_read_revision(policy_id: str, revision: str, auth=Depends(operator)):
+        from .route_policy_store import read_policy
+        return read_policy(platform, policy_id, revision)
+
+    @app.post("/api/route-policies/{policy_id}/preview")
+    async def route_policy_preview_revision(policy_id: str, body: SavedRoutePolicyPreview, auth=Depends(operator)):
+        from .route_policy import RoutePolicyError
+        from .route_policy_store import preview_saved_policy
+        try:
+            return preview_saved_policy(platform, policy_id, body.revision, body.observations,
+                                        input_class=body.input_class, expected_generation=body.expected_generation)
         except RoutePolicyError as exc:
             raise PlatformError("invalid_route_policy", str(exc), 422) from exc
 
