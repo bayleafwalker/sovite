@@ -28,7 +28,7 @@ from .worker import Worker, healthy_worker_count
 
 _COMMAND_GROUPS = (
     ("Start here", ("init",)),
-    ("Daily operations", ("serve", "worker", "worker-health", "workflow")),
+    ("Daily operations", ("serve", "worker", "worker-health", "workflow", "ops")),
     ("Inspect", ("validate", "runtime-binding", "assess", "audit")),
     ("Change", ("compile", "reload", "activate", "qualify", "recovery-lock")),
     ("Maintain", ("qualification-export", "qualification-import")),
@@ -177,6 +177,8 @@ def _build_parser():
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}",
                         help="Show the installed version and exit")
     commands = parser.add_subparsers(dest="command", required=True, metavar="{command}", title="Commands")
+    from .operations_cli import add_parser as add_operations_parser
+    add_operations_parser(commands)
     database = commands.add_parser("db", help="Check compatibility or migrate the database",
                                    description="Check database compatibility or apply explicit schema migrations.")
     database.add_argument("action", choices=["migrate", "check"], metavar="{migrate,check}",
@@ -262,6 +264,10 @@ def main():
         return
     args = parser.parse_args()
     try:
+        if args.command == "ops":
+            from .operations_cli import execute
+            emit(execute(args))
+            return
         if args.command == "workflow":
             from .workflows import compile_workflow, load_workflow
             definition, revision = load_workflow(args.path)

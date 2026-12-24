@@ -49,7 +49,7 @@ def target_from_env(env=None) -> ControlTarget:
     env = os.environ if env is None else env
     raw = env.get("SOVITE_CONTROL_URL") or ""
     if not raw:
-        raise ControlError("SOVITE_CONTROL_URL is required for hosted compile and activate")
+        raise ControlError("SOVITE_CONTROL_URL is required for control requests")
     if _UNSAFE_URL.search(raw):
         raise ControlError("SOVITE_CONTROL_URL must be a plain HTTPS origin without whitespace or control characters")
     # Check the raw text: an empty query or fragment delimiter still parses to an
