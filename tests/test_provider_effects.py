@@ -104,6 +104,8 @@ EFFECT_MODULES = {
     "resource_target_executors.py", "vuoro_adapter.py", "vuoro_commitment_budget.py",
     "vuoro_budget_dispatch.py",
     "vuoro_work_proof.py",  # Current Work owner read-only proof resolution; no provider.
+    # Separately approved Work create/register/claim/heartbeat calls; no model request or provider credential.
+    "review_issuer_actuator.py",
     "opencode_catalog.py",
     # Witness traffic observes scoped owner, engine and model identity only.
     "model_peer_host.py", "model_peer_witness.py", "model_peer_scope.py",
