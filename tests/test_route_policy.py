@@ -242,6 +242,56 @@ def test_priority_override_interval_and_grant_ties_are_stable(installed):
         assert [c["order"] for c in result["candidates"]] == [0, 1]
 
 
+def test_trial_preview_is_conditional_and_offer_is_displayable_observation(installed):
+    platform, _ = installed
+    grant = "implementer-grant"
+    now = 100
+    offer = {"kind": "unit_cost_reduction", "reduction_percent": 50,
+             "provenance": "public offer page, captured by operator",
+             "billing_basis": "eligible API unit cost", "observed_at": 90, "expires_at": 110}
+    route = {"id": "trial", "grant_ids": [grant], "selection": "specific",
+             "trial": {"id": "model-trial-a", "starts_at": 100, "ends_at": 200, "basis_points": 10000}}
+    observation = obs(platform, grant, offer=offer, observed_at=90, expires_at=110)
+    result = preview(platform, document([grant], routes=[route], observations=[observation]), now=now)
+    candidate = result["candidates"][0]
+    assert candidate["trial_eligibility"] == "conditional_occurrence_required"
+    assert candidate["observation"]["offer"] == offer
+    route["trial"]["starts_at"] = 101
+    assert preview(platform, document([grant], routes=[route]), now=now)["exclusions"][0]["reason"] == "trial_outside_window"
+
+
+def test_offer_claim_does_not_qualify_unknown_or_unqualified_model(installed):
+    platform, _ = installed
+    grant = "implementer-grant"
+    route = {"id": "latest", "grant_ids": [grant], "selection": "latest_qualified"}
+    offer = {"kind": "unit_cost_reduction", "reduction_percent": 50,
+             "provenance": "public offer page", "billing_basis": "eligible API unit cost",
+             "observed_at": time.time() - 2, "expires_at": time.time() + 100}
+    observation = obs(platform, grant, offer=offer)
+    result = preview(platform, document([grant], routes=[route], observations=[observation]))
+    assert result["exclusions"][0]["reason"] == "model_fitness_unknown"
+    observation["model_fitness"] = {"state": "unqualified", "provenance": "operator review"}
+    result = preview(platform, document([grant], routes=[route], observations=[observation]))
+    assert result["exclusions"][0]["reason"] == "model_fitness_unqualified"
+
+
+def test_offer_requires_explicit_billing_basis(installed):
+    platform, _ = installed
+    grant = "implementer-grant"
+    offer = {"kind": "unit_cost_reduction", "reduction_percent": 50,
+             "provenance": "public offer page", "billing_basis": "unknown",
+             "observed_at": time.time() - 2, "expires_at": time.time() + 100}
+    assert api_preview(platform, document([grant], observations=[obs(platform, grant, offer=offer)])).status_code == 422
+
+
+@pytest.mark.parametrize("basis_points", [-1, 10001, True])
+def test_trial_basis_points_are_strict_integer_range(installed, basis_points):
+    platform, _ = installed
+    route = {"id": "trial", "grant_ids": ["implementer-grant"], "selection": "specific",
+             "trial": {"id": "trial-a", "starts_at": 1, "ends_at": 2, "basis_points": basis_points}}
+    assert api_preview(platform, document(["implementer-grant"], routes=[route])).status_code == 422
+
+
 @pytest.mark.parametrize("field,value", [
     ("id", []), ("selection", {}), ("grant_ids", ["implementer-grant"] * 2),
     ("grant_ids", [f"grant{i}" for i in range(513)]),

@@ -14,6 +14,7 @@ from .dispatch_coordinator import (
     _matches, _priority, _release_key, evidence_identity, exact_evidence, check_live_job_fence,
 )
 from .route_policy_store import read_policy
+from .route_policy import trial_exclusion
 from .service import PlatformError
 
 _SCHEMA = "sovite.dispatch-occurrence/v1"
@@ -96,6 +97,11 @@ def _select(coordinator, proof, policy):
     now = coordinator.clock()
     groups = []
     for index, route in enumerate(policy["policy"]["routes"]):
+        # A trial's cohort is fixed by the authenticated logical occurrence.
+        # Check before resolving any grant evidence so a nonmember cannot
+        # accidentally enter the trial route or cause it to act as fallback.
+        if trial_exclusion(route, now, proof) is not None:
+            continue
         candidates = []
         for grant_id in grants:
             if grant_id not in route.get("grant_ids", [grant_id]):
@@ -146,7 +152,7 @@ def _validate(record, key, proof, policy_id):
 
 
 def _transition(platform, key, expected, state, **changes):
-    allowed = {"ready": {"reserve_pending"}, "reserve_pending": {"reserve_uncertain", "held", "ready", "refused"},
+    allowed = {"ready": {"reserve_pending", "ready", "refused"}, "reserve_pending": {"reserve_uncertain", "held", "ready", "refused"},
                "reserve_uncertain": {"held", "ready", "refused"}, "held": set()}
     if state not in allowed.get(expected["state"], set()):
         raise DispatchUncertain("Non-monotonic occurrence transition rejected")
@@ -237,11 +243,20 @@ def admit(coordinator, proof, task):
                 if job is None or not _job_matches(job, record):
                     raise DispatchUncertain("Admitted occurrence Job is unavailable or changed")
                 return job
+        if record["state"] == "ready" and trial_exclusion(_candidate(record)["route"], coordinator.clock(), proof) is not None:
+            _require_proof(coordinator, proof)
+            record = _advance_refused(platform, key, record)
+            continue
         evidence = _current_evidence(coordinator, proof, record)
         reserve_key, _ = _effect_keys(record)
         if record["state"] == "ready":
             record = _transition(platform, key, record, "reserve_pending")
             _require_proof(coordinator, proof)
+            # This invocation owns the pending transition and has made no
+            # external reserve call. Expiry is a confirmed pre-effect skip.
+            if trial_exclusion(_candidate(record)["route"], coordinator.clock(), proof) is not None:
+                record = _advance_refused(platform, key, record)
+                continue
             try:
                 reservation = coordinator.budget.reserve(proof=proof, key=reserve_key, evidence=evidence)
             except DispatchRefused:
@@ -270,7 +285,7 @@ def admit(coordinator, proof, task):
         return platform.submit(_candidate(record)["grant_id"], task, proof.principal_id, key,
             proof.input_class, proof.is_operator, expected_generation=proof.generation,
             dispatch_occurrence=_metadata(record))
-    raise PlatformError("dispatch_pre_dispatch_refused", "Every qualified route was positively refused", 503)
+    raise PlatformError("dispatch_pre_dispatch_refused", "Every captured route expired or was positively refused before dispatch", 503)
 
 
 def _job_matches(job, record):
