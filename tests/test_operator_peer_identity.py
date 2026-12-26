@@ -61,6 +61,8 @@ class PeerState:
         self.tool_first = False
         self.drift_second = False
         self.prompt_count = 0
+        self.chat_payloads = []
+        self.user_agents = []
 
 
 @pytest.fixture
@@ -95,6 +97,7 @@ def peer(tmp_path, monkeypatch):
                 self.send_error(403)
                 return
             state.calls.append("catalog")
+            state.user_agents.append(self.headers.get("User-Agent"))
             self.reply(state.catalog)
 
         def do_POST(self):
@@ -104,6 +107,8 @@ def peer(tmp_path, monkeypatch):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert payload["model"] == "worker-fast" and payload["stream"] is False
             state.calls.append("chat")
+            state.chat_payloads.append(payload)
+            state.user_agents.append(self.headers.get("User-Agent"))
             state.prompt_count += 1
             message = {"role": "assistant", "content": "synthetic verified answer"}
             if state.tool_first and state.prompt_count == 1:
@@ -276,6 +281,29 @@ def test_post_response_runtime_drift_or_expiry_refuses_release(peer, mutation):
     with pytest.raises(RuntimeFailure, match="model_identity_mismatch"):
         invoke(peer, enforced=True, resolver=witness)
     assert peer.calls == ["catalog", "chat"] and len(witness.calls) == 2
+
+
+@pytest.mark.parametrize("peer_protocol", [True, False])
+def test_tool_turn_keeps_stable_prefix_and_caller_label(peer, peer_protocol):
+    peer.tool_first = True
+
+    class ToolRunner(AdapterRunner):
+        async def execute_tool(self, tool, call, invocation_id):
+            return {"fixture": True}
+
+    current = recipe(peer, tool=True)
+    if not peer_protocol:
+        # Exercise only the generic chat adapter on this synthetic TLS fixture.
+        current["model"].pop("identity_protocol")
+    result = asyncio.run(ToolRunner().tool_agent(current, "synthetic prompt", "synthetic-job"))
+    assert result["steps"] == 2
+    assert peer.calls == (["catalog", "chat"] * 2 if peer_protocol else ["chat"] * 2)
+    first, second = peer.chat_payloads
+    assert second["messages"][:len(first["messages"])] == first["messages"]
+    assert second["messages"][-2]["role"] == "assistant"
+    assert second["messages"][-1]["role"] == "tool"
+    assert second["tools"] == first["tools"]
+    assert peer.user_agents == ["sovite-platform/tool-agent"] * len(peer.calls)
 
 
 def test_every_tool_turn_is_checked_before_protected_tool_use_and_release(peer):

@@ -59,6 +59,7 @@ class EnginePeer:
     def __init__(self, stall=False):
         self.stall = stall
         self.calls = []
+        self.user_agents = []
         self.stopped, self.started = asyncio.Event(), asyncio.Event()
         self.handlers = set()
 
@@ -69,6 +70,8 @@ class EnginePeer:
             size = int(next(line.split(b':', 1)[1] for line in head.split(b'\r\n') if line.lower().startswith(b'content-length:')))
             body = await reader.readexactly(size)
             self.calls.append((head.split(b'\r\n')[0], body))
+            self.user_agents.append(next((line.split(b':', 1)[1].strip() for line in head.split(b'\r\n')
+                                          if line.lower().startswith(b'user-agent:')), None))
             writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n')
             await writer.drain()
             self.started.set()
@@ -190,6 +193,7 @@ def test_helper_tls_mtls_EXACT_BINDING_stream_boundaries_and_no_payload_logging(
             assert chunks == EVENTS
         from sovite.connector.helper import PATHS
         assert engine.calls == [(f'POST {PATHS[operation]} HTTP/1.1'.encode(), body)]
+        assert engine.user_agents == [b'sovite-platform/model-connector']
     async def run():
         async with pilot(tmp_path, scenario, operation=operation):
             pass
