@@ -60,7 +60,8 @@ class DirectResponses(ModelGatewayInference):
         token_headers(model)  # Existing explicit credential contract, protected side only.
 
     def _responses_destination(self, request_deadline):
-        headers = {**token_headers(self.direct_model),'Content-Type':'application/json','Accept':'text/event-stream'}
+        headers = {**token_headers(self.direct_model),'Content-Type':'application/json','Accept':'text/event-stream',
+                   'User-Agent':'sovite-platform/native-responses'}
         if self.direct_model['adapter']=='opencode-go':
             headers.update({'x-opencode-session':self.job_id,'User-Agent':'sovite-platform/opencode-go'})
         return self.origin+'/responses',headers

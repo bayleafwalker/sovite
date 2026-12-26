@@ -524,7 +524,7 @@ class AdapterRunner:
                 binding = witness_binding(recipe, destination, job_id, fence, pin)
             except PeerIdentityError as exc:
                 raise RuntimeFailure(exc.code) from None
-        headers = token_headers(model)
+        headers = {**token_headers(model), "User-Agent": "sovite-platform/tool-agent"}
         if enforced:
             # The signed HTTP witness transport has its own credential. A
             # generic trusted resolver may use a different auth mechanism.
@@ -585,7 +585,7 @@ class AdapterRunner:
                 if self._gateway_inference is not None and "reasoning_effort" in parameters:
                     raise RuntimeFailure("unsupported_model_adapter")
                 payload.update({k: v for k, v in parameters.items() if k in {"temperature", "max_tokens", "top_p", "seed", "reasoning_effort"}})
-                headers = token_headers(model)
+                headers = {**token_headers(model), "User-Agent": "sovite-platform/tool-agent"}
                 if model["adapter"] == "opencode-go":
                     await self.verify_model_identity(model, recipe.get("mode") == "enforced")
                     headers.update({"x-opencode-session": job_id, "User-Agent": "sovite-platform/opencode-go"})
