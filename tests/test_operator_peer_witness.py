@@ -1,6 +1,7 @@
 """Independent signed witness transport, real owner scope and filesystem checks."""
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 import asyncio
 import hashlib
@@ -139,6 +140,77 @@ def host(peer, tmp_path):
     return profile, probe, HostModelObserver(profile, probe), binding, model, doc
 
 
+@pytest.fixture
+def split_host(host):
+    profile, previous, _, binding, model, _ = host
+    primary = model.with_name("fixture-00001-of-00002.gguf")
+    model.rename(primary)
+    companion = primary.with_name("fixture-00002-of-00002.gguf")
+    companion.write_bytes(b"synthetic companion identity only")
+    companion_pin = {"filename": companion.name, "size": companion.stat().st_size,
+                     "sha256": hashlib.sha256(companion.read_bytes()).hexdigest()}
+    config = Path(profile.router_config)
+    config.write_text(config.read_text().replace(model.name, primary.name))
+    cmd = previous.routes["running"][0]["cmd"].replace(model.name, primary.name)
+    profile = replace(profile, model_filename=primary.name, router_config_sha256=digest(config.read_bytes()),
+                      companion_artifacts=[companion_pin])
+    probe = Probe(profile, cmd)
+    return profile, probe, binding, primary, companion, companion_pin
+
+
+def test_split_witness_checks_all_files_and_commits_roster(split_host):
+    profile, probe, binding, primary, companion, companion_pin = split_host
+    mappings = []
+    def mapped(pid, identity):
+        mappings.append(identity[:2])
+        return True
+    probe.mapped_model = mapped
+    result = HostModelObserver(profile, probe).observe(binding)
+    expected = [(path.stat().st_dev, path.stat().st_ino) for path in (primary, companion)]
+    assert mappings == expected * 2
+    assert result["artifact_sha256"] == profile.artifact_sha256
+    companion.write_bytes(b"new separately qualified companion bytes")
+    new_pin = {**companion_pin, "size": companion.stat().st_size, "sha256": hashlib.sha256(companion.read_bytes()).hexdigest()}
+    changed_profile = replace(profile, companion_artifacts=[new_pin])
+    changed = HostModelObserver(changed_profile, probe).observe(binding)
+    assert changed["runtime_config_digest"] != result["runtime_config_digest"]
+    assert changed["runtime_epoch"] != result["runtime_epoch"]
+
+
+@pytest.mark.parametrize("mutation", ["missing", "incorrect-hash", "unmapped", "replaced-during-observation", "hardlink"])
+def test_split_witness_refuses_incomplete_or_unstable_companion(split_host, mutation):
+    profile, probe, binding, primary, companion, _ = split_host
+    if mutation == "missing":
+        companion.unlink()
+    elif mutation == "incorrect-hash":
+        companion.write_bytes(b"x" * companion.stat().st_size)
+    elif mutation == "unmapped":
+        probe.mapped_model = lambda pid, identity: identity[:2] == (primary.stat().st_dev, primary.stat().st_ino)
+    elif mutation == "replaced-during-observation":
+        def swap():
+            replacement = companion.with_suffix(".replacement")
+            replacement.write_bytes(companion.read_bytes())
+            replacement.replace(companion)
+        probe.change = swap
+    else:
+        os.link(companion, companion.with_suffix(".link"))
+    with pytest.raises(WitnessUnavailable):
+        HostModelObserver(profile, probe).observe(binding)
+
+
+def test_split_profile_requires_exact_complete_roster(split_host):
+    profile, _, _, _, _, pin = split_host
+    invalid = [None, [], [pin, pin], [{**pin, "filename": "other-00002-of-00002.gguf"}],
+               [{**pin, "sha256": "x" * 64}], [{**pin, "size": 0}]]
+    for companions in invalid:
+        with pytest.raises(WitnessUnavailable):
+            replace(profile, companion_artifacts=companions)
+    with pytest.raises(WitnessUnavailable):
+        replace(profile, model_filename="fixture-00002-of-00002.gguf")
+    with pytest.raises(WitnessUnavailable):
+        replace(profile, model_filename="fixture.gguf")
+
+
 def test_host_observer_actual_file_hash_with_closed_runtime_fixture(host):
     profile, probe, observer, binding, _, _ = host
     result = observer.observe(binding)
@@ -262,6 +334,24 @@ def test_real_tls_signed_nonce_and_enrollment_with_fresh_observation(host, tmp_p
         with pytest.raises(WitnessUnavailable):
             asyncio.run(client.resolve(binding | {"input_class": "C0"}))
     assert WITNESS_TOKEN not in str(witness)
+
+
+def test_signed_split_witness_preserves_v1_wire_and_refuses_changed_companion(split_host, tmp_path):
+    profile, probe, binding, _, companion, _ = split_host
+    observer = HostModelObserver(profile, probe)
+    observed = observer.observe(binding)
+    key = Ed25519PrivateKey.generate()
+    owner = WitnessOwner(owner_id=SIGNER_ID, signing_key=key, enrollments=(enrollment(binding),),
+                         authorizer=FixtureAuthorization(), observer=observer)
+    with tls_server(create_witness_app(owner), tmp_path) as (origin, cert):
+        client = resolver(origin, cert, key)
+        witness = asyncio.run(client.resolve(binding))
+        assert witness["artifact_sha256"] == profile.artifact_sha256
+        assert witness["runtime_config_digest"] == observed["runtime_config_digest"]
+        assert witness["runtime_epoch"] == observed["runtime_epoch"]
+        companion.write_bytes(b"x" * companion.stat().st_size)
+        with pytest.raises(WitnessUnavailable):
+            asyncio.run(client.resolve(binding))
 
 
 def test_signed_old_nonce_and_tampered_witness_refused(host, tmp_path):

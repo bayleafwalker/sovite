@@ -5,6 +5,7 @@ Docker access or process-inspection permissions in the model relay or worker.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import ipaddress
@@ -30,6 +31,9 @@ MAX_PROC = 4 * 1024 * 1024
 SHA = re.compile(r"sha256:[a-f0-9]{64}")
 HEX = re.compile(r"[a-f0-9]{64}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
+SPLIT = re.compile(r"(.+)-([0-9]{5})-of-([0-9]{5})\.gguf")
+MAX_ARTIFACT_BYTES = 100 * 1024**3
+MAX_SPLITS = 16
 
 
 def _absolute(value):
@@ -165,10 +169,11 @@ class HostProfile:
     relay_certificate: str
     max_observation_seconds: int = 100
     relay_kernel_executable: str | None = None
+    companion_artifacts: list[dict] | None = None
 
     def __post_init__(self):
         require(all(type(value) is str and NAME.fullmatch(value) for value in (self.alias, self.container_name, self.model_filename)))
-        require(self.model_filename.endswith(".gguf") and type(self.artifact_size) is int and 0 < self.artifact_size <= 100 * 1024**3)
+        require(self.model_filename.endswith(".gguf") and type(self.artifact_size) is int and 0 < self.artifact_size <= MAX_ARTIFACT_BYTES)
         require(type(self.artifact_sha256) is str and HEX.fullmatch(self.artifact_sha256))
         require(all(type(value) is str and SHA.fullmatch(value) for value in (self.image_digest, self.peer_tls_anchor_sha256,
                     self.router_config_sha256, self.relay_script_sha256, self.engine_executable_sha256)))
@@ -185,6 +190,34 @@ class HostProfile:
                 and self.peer_endpoint == f"https://{parsed.hostname}:{parsed.port}/v1")
         require(self.relay_listen_host in {"0.0.0.0", parsed.hostname})
         require(type(self.max_observation_seconds) is int and 1 <= self.max_observation_seconds <= 110)
+        # A split primary's companion is implicitly opened by llama.cpp even
+        # though the launch command names only the primary. Do not let a legacy
+        # single-file profile qualify a partial split artifact.
+        companions = self.companion_artifacts
+        require(companions is None or type(companions) is list)
+        rows = [] if companions is None else companions
+        split = SPLIT.fullmatch(self.model_filename)
+        if split is None:
+            require(not rows)
+        else:
+            stem, first, total = split.groups()
+            count = int(total)
+            require(first == "00001" and 2 <= count <= MAX_SPLITS and len(rows) == count - 1)
+            for index, row in enumerate(rows, 2):
+                require(type(row) is dict and set(row) == {"filename", "size", "sha256"})
+                require(row["filename"] == f"{stem}-{index:05d}-of-{count:05d}.gguf"
+                        and NAME.fullmatch(row["filename"]) and type(row["size"]) is int
+                        and 0 < row["size"] <= MAX_ARTIFACT_BYTES and type(row["sha256"]) is str and HEX.fullmatch(row["sha256"]))
+        require(self.artifact_size + sum(row["size"] for row in rows) <= MAX_ARTIFACT_BYTES)
+        # Normalize the checked input into immutable values; subsequently
+        # mutating a caller's configuration list cannot change admission.
+        primary = (self.model_filename, self.artifact_size, self.artifact_sha256)
+        companion_roster = tuple((row["filename"], row["size"], row["sha256"]) for row in rows)
+        object.__setattr__(self, "_artifact_roster", (primary,) + companion_roster)
+
+    @property
+    def artifact_roster(self):
+        return self._artifact_roster
 
     @property
     def host_file(self):
@@ -372,7 +405,7 @@ class HostModelObserver:
         _model_arguments(engine_args, p.container_file, p.alias)
         return engine_args
 
-    def _snapshot(self, identity, deadline):
+    def _snapshot(self, identities, deadline):
         p, probe = self.profile, self.probe
         require(time.monotonic() < deadline)
         router = probe.service(p.router_unit)
@@ -422,15 +455,21 @@ class HostModelObserver:
         # vector must match the pinned image's entrypoint and exact engine args.
         require(process["argv"] == [p.engine_executable, *engine_args] and process["exe"].endswith(p.engine_executable))
         require(probe.executable_digest(state["Pid"]) == p.engine_executable_sha256)
-        require(probe.mapped_model(state["Pid"], identity) is True)
+        for identity in identities:
+            require(probe.mapped_model(state["Pid"], identity) is True)
         require(time.monotonic() < deadline)
         configuration = {"router_config": p.router_config_sha256, "relay_script": p.relay_script_sha256,
                          "tls_anchor": p.peer_tls_anchor_sha256, "image_ref": p.image_ref, "engine_executable_sha256": p.engine_executable_sha256,
                          "model_path": p.container_file,
                          "mount": model_mounts[0], "alias": p.alias, "engine_args": engine_args, "proxy": row["proxy"]}
+        if len(p.artifact_roster) > 1:
+            configuration["model_artifacts"] = [{"filename": name, "size": size, "sha256": sha}
+                                                    for name, size, sha in p.artifact_roster]
         epoch = {"boot_id": probe.boot_id(), "router": router, "relay": relay, "container_id": container_id,
                  "image": image_id, "started": state["StartedAt"], "process": process, "configuration": checksum(configuration),
-                 "file_identity": list(identity)}
+                 "file_identity": list(identities[0])}
+        if len(identities) > 1:
+            epoch["companion_file_identities"] = [list(identity) for identity in identities[1:]]
         return epoch
 
     def observe(self, binding):
@@ -440,30 +479,38 @@ class HostModelObserver:
             require(binding["model"] == p.alias and binding["endpoint"] == p.peer_endpoint
                     and binding["artifact_sha256"] == p.artifact_sha256 and binding["tls_anchor_sha256"] == p.peer_tls_anchor_sha256)
             deadline = time.monotonic() + p.max_observation_seconds
-            fd = open_regular(p.host_file)
-            with os.fdopen(fd, "rb") as source:
-                identity = file_identity(source.fileno())
-                require(identity[2] == p.artifact_size)
-                before = self._snapshot(identity, deadline)
-                sha = hashlib.sha256()
-                count = 0
-                while chunk := source.read(4 * 1024 * 1024):
-                    count += len(chunk)
-                    require(count <= p.artifact_size and time.monotonic() < deadline)
-                    sha.update(chunk)
-                require(count == p.artifact_size and sha.hexdigest() == p.artifact_sha256 and file_identity(source.fileno()) == identity)
-                after = self._snapshot(identity, deadline)
-                require(before == after and file_identity(source.fileno()) == identity)
-                final_fd = open_regular(p.host_file)
-                try:
-                    require(file_identity(final_fd) == identity and time.monotonic() < deadline)
-                finally:
-                    os.close(final_fd)
+            with ExitStack() as stack:
+                paths = [p.model_root + "/" + name for name, _, _ in p.artifact_roster]
+                sources = [stack.enter_context(os.fdopen(open_regular(path), "rb")) for path in paths]
+                identities = [file_identity(source.fileno()) for source in sources]
+                require(len({identity[:2] for identity in identities}) == len(identities))
+                require(all(identity[2] == artifact[1] for identity, artifact in zip(identities, p.artifact_roster)))
+                before = self._snapshot(identities, deadline)
+                for source, identity, (_, size, expected_sha) in zip(sources, identities, p.artifact_roster):
+                    sha = hashlib.sha256()
+                    count = 0
+                    while chunk := source.read(4 * 1024 * 1024):
+                        count += len(chunk)
+                        require(count <= size and time.monotonic() < deadline)
+                        sha.update(chunk)
+                    require(count == size and sha.hexdigest() == expected_sha and file_identity(source.fileno()) == identity)
+                after = self._snapshot(identities, deadline)
+                require(before == after)
+                for path, source, identity in zip(paths, sources, identities):
+                    require(file_identity(source.fileno()) == identity)
+                    final_fd = open_regular(path)
+                    try:
+                        require(file_identity(final_fd) == identity and time.monotonic() < deadline)
+                    finally:
+                        os.close(final_fd)
             now = time.time()
+            # The existing wire protocol keeps the primary artifact digest.
+            # The signed configuration and epoch digests now also commit to
+            # the full reviewed split roster and each observed file identity.
             return {"runtime_id": after["container_id"], "runtime_epoch": checksum(after),
                     "runtime_image_digest": after["image"], "runtime_config_digest": after["configuration"],
-                    "artifact_sha256": sha.hexdigest(), "read_only_model_mount": True, "observed_at": now,
-                    "evidence_sha256": checksum({"epoch": after, "artifact_sha256": sha.hexdigest(), "observed_at": now})}
+                    "artifact_sha256": p.artifact_sha256, "read_only_model_mount": True, "observed_at": now,
+                    "evidence_sha256": checksum({"epoch": after, "artifact_sha256": p.artifact_sha256, "observed_at": now})}
         except Exception:
             # Docker inspect, router commands and process state may contain
             # private host configuration. Return only a fixed denial.

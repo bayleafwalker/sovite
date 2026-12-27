@@ -801,3 +801,19 @@ can name the independently pinned kernel `/proc/PID/exe` path while the existing
 omitting the kernel field preserves the prior identical-path requirement.
 This supports a pinned distribution interpreter symlink without accepting
 symlink traversal in the model artifact or configuration reader.
+
+For a split GGUF whose primary filename is `<name>-00001-of-NNNNN.gguf`,
+`HostProfile.companion_artifacts` supplies the exact remaining filenames in
+split order, each with a byte `size` and lowercase SHA-256 `sha256`.
+The host helper refuses an incomplete roster, a companion on a single-file
+profile, more than 16 splits or more than 100 GiB total. It opens every file
+without following symlinks, requires read-only mappings of every pinned inode
+in the same engine process, hashes all bytes within one existing observation
+deadline, and rechecks the complete runtime epoch and file identities before
+signing. A single-file profile keeps its previous observation shape.
+The existing v1 public witness binding still names the primary digest; the
+signed runtime configuration digest commits to the complete installed split
+roster and the epoch digest commits to all mapped file identities. Review the
+root-owned complete profile as part of qualification. A separately versioned
+binding would be required for remote clients to select and verify a companion
+roster directly.
