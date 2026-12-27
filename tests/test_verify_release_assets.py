@@ -10,7 +10,10 @@ from zipfile import ZipFile
 
 import pytest
 
-from scripts.verify_release_assets import CI_JOBS, bind_assets, sha256, verify_ci, verify_source, verify_wheel
+from scripts.verify_release_assets import (
+    CI_JOBS, bind_assets, sha256, verify_ci, verify_published_release,
+    verify_remote_tag, verify_source, verify_wheel,
+)
 
 
 VERSION = "0.1.29"
@@ -122,3 +125,52 @@ def test_release_gate_matches_every_declared_canonical_ci_job():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yaml"
     declared = yaml.safe_load(workflow.read_text())["jobs"]
     assert CI_JOBS == {definition.get("name", key) for key, definition in declared.items()}
+
+
+MARKER = "Automated Sovite immutable release for " + COMMIT
+ASSETS = {SOURCE, WHEEL, "SHA256SUMS", "release-provenance.json"}
+TAG = "v" + VERSION
+
+
+def published_release():
+    return {"tagName": TAG, "isDraft": False, "isImmutable": True, "body": MARKER + "\nnotes",
+            "assets": [{"name": name} for name in sorted(ASSETS)]}
+
+
+def test_published_release_requires_immutable_exact_identity_and_inventory():
+    verify_published_release(published_release(), TAG, MARKER, ASSETS)
+    for value in (False, None, "true", 1):
+        release = published_release()
+        release["isImmutable"] = value
+        with pytest.raises(ValueError, match="immutability"):
+            verify_published_release(release, TAG, MARKER, ASSETS)
+    release = published_release()
+    del release["isImmutable"]
+    with pytest.raises(ValueError, match="immutability"):
+        verify_published_release(release, TAG, MARKER, ASSETS)
+
+
+@pytest.mark.parametrize("field,value", [("tagName", "v1.0.0"), ("isDraft", True), ("isDraft", None),
+                                        ("body", "other publisher"), ("assets", []),
+                                        ("assets", [{"name": SOURCE}] * 4)])
+def test_published_release_rejects_changed_fields(field, value):
+    release = published_release()
+    release[field] = value
+    with pytest.raises(ValueError, match="published release"):
+        verify_published_release(release, TAG, MARKER, ASSETS)
+
+
+def test_public_remote_tag_accepts_lightweight_and_annotated_tag():
+    ref = f"refs/tags/{TAG}"
+    verify_remote_tag(f"{COMMIT}\t{ref}\n", TAG, COMMIT)
+    verify_remote_tag(f"{TREE}\t{ref}\n{COMMIT}\t{ref}^{{}}\n", TAG, COMMIT)
+
+
+@pytest.mark.parametrize("output", ["", f"{TREE}\trefs/tags/{TAG}\n",
+                                     f"{COMMIT}\trefs/tags/{TAG}^{{}}\n",
+                                     f"{COMMIT}\trefs/tags/{TAG}\n{TREE}\trefs/tags/{TAG}^{{}}\n",
+                                     f"{COMMIT}\trefs/tags/{TAG}\n{COMMIT}\trefs/tags/{TAG}\n",
+                                     f"{COMMIT}\trefs/tags/v1.0.0\n"])
+def test_public_remote_tag_rejects_moved_missing_or_ambiguous_ref(output):
+    with pytest.raises(ValueError, match="remote"):
+        verify_remote_tag(output, TAG, COMMIT)

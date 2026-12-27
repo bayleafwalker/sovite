@@ -118,3 +118,19 @@ def test_contract_provenance_ignores_runtime_bytecode_but_rejects_sdk_source_edi
     source_file.write_bytes(source_file.read_bytes() + b"\n# provenance mutation\n")
     with pytest.raises(ValueError, match="Generated execution SDK tree differs"):
         package_release.validate_contract_provenance(copied)
+
+
+
+def test_default_release_path_tracks_package_version(tmp_path, monkeypatch):
+    import sys
+
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.35"\n')
+    monkeypatch.setattr(package_release, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["package_release.py"])
+    outputs = []
+    def package(output):
+        outputs.append(output)
+        return {}
+    monkeypatch.setattr(package_release, "package", package)
+    package_release.main()
+    assert outputs == [tmp_path / "dist" / "sovite-platform-0.1.35.zip"]

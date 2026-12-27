@@ -869,6 +869,23 @@ workflow attests the four release assets before publication. A retry of an
 incomplete draft verifies every existing asset and uploads only missing
 assets. A published release or mismatched draft requires operator review.
 
+Before creating a new version tag, the repository owner enables GitHub's
+immutable releases setting and confirms its status with an administrator
+credential. The settings endpoint requires Administration read access. The
+publication workflow retains its existing scoped token permissions.
+
+```sh
+gh api repos/bayleafwalker/sovite/immutable-releases --jq .enabled
+```
+
+Require `true` before tagging. The publisher checks the public remote tag
+against the release commit before publication. After publication it requires
+GitHub's `isImmutable` field to be true and checks the published tag, marker,
+exact asset inventory and remote tag commit again. A failed post-publication
+verification requires owner investigation. Preserve the existing release and
+tag. Use a new version for a corrected release. See the [GitHub immutable
+release documentation](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
+
 ### Candidate 0.1.30
 
 The optional private [direct C0 session owner](operations/direct-c0.md) supports

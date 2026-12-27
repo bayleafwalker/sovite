@@ -93,6 +93,35 @@ def verify_ci(ci: dict, commit: str) -> dict:
             "jobs": {job["name"]: job["conclusion"] for job in jobs}}
 
 
+def verify_remote_tag(output: str, tag: str, commit: str) -> None:
+    """The public remote tag must still resolve to the exact release commit."""
+    require(TAG.fullmatch(tag) is not None, "unsupported release tag")
+    ref = f"refs/tags/{tag}"
+    refs = {}
+    for line in output.splitlines():
+        parts = line.split("\t")
+        require(len(parts) == 2, "invalid remote tag response")
+        sha, name = parts
+        require(re.fullmatch(r"[0-9a-f]{40}", sha) is not None and name in (ref, ref + "^{}")
+                and name not in refs, "invalid remote tag response")
+        refs[name] = sha
+    require(ref in refs and refs.get(ref + "^{}", refs[ref]) == commit, "remote release tag changed")
+
+
+def verify_published_release(release: dict, tag: str, marker: str, assets: set[str]) -> None:
+    """Confirm GitHub actually made the exact published release immutable."""
+    require(release.get("isImmutable") is True, "published release immutability was not confirmed")
+    require(release.get("isDraft") is False and release.get("tagName") == tag,
+            "published release identity changed")
+    body = release.get("body")
+    require(isinstance(body, str) and body.splitlines()[:1] == [marker], "published release marker changed")
+    inventory = release.get("assets")
+    require(isinstance(inventory, list) and all(isinstance(asset, dict) and isinstance(asset.get("name"), str)
+                                                for asset in inventory), "invalid published release inventory")
+    names = [asset["name"] for asset in inventory]
+    require(len(names) == len(assets) and set(names) == assets, "published release inventory changed")
+
+
 def package_version(tag: str, root: Path) -> str:
     require(TAG.fullmatch(tag) is not None, "unsupported release tag")
     version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]

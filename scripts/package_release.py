@@ -156,7 +156,8 @@ def package(output: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "dist" / "sovite-platform-0.1.34.zip")
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / f"sovite-platform-{version}.zip")
     args = parser.parse_args()
     print(json.dumps(package(args.output), indent=2))
 

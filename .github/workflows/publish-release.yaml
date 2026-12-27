@@ -146,7 +146,7 @@ jobs:
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$release_dir/downloaded"
           for name in "${assets[@]}"; do cmp "$release_dir/first/$name" "$release_dir/downloaded/$name"; done
           (cd "$release_dir/downloaded"; sha256sum -c SHA256SUMS)
-          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,body,assets > "$release_dir/final.json"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isImmutable,body,assets > "$release_dir/final.json"
           python - "$release_dir/final.json" "$marker" "${assets[@]}" <<'PY'
           import json, sys
           with open(sys.argv[1]) as source:
@@ -155,4 +155,22 @@ jobs:
                   or {asset['name'] for asset in release['assets']} != set(sys.argv[3:])):
               raise SystemExit('Release draft identity or inventory changed before publication')
           PY
+          # The owner checks immutable-release enforcement before tagging. Its
+          # settings API requires Administration access, outside this token's scope.
+          git ls-remote --exit-code origin "refs/tags/$tag" "refs/tags/$tag^{}" > "$release_dir/tag-before.txt"
+          python - "$release_dir/tag-before.txt" "$tag" "$commit" <<'PY'
+          import sys
+          from pathlib import Path
+          from scripts.verify_release_assets import verify_remote_tag
+          verify_remote_tag(Path(sys.argv[1]).read_text(), sys.argv[2], sys.argv[3])
+          PY
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isImmutable,body,assets > "$release_dir/published.json"
+          git ls-remote --exit-code origin "refs/tags/$tag" "refs/tags/$tag^{}" > "$release_dir/tag-after.txt"
+          python - "$release_dir/published.json" "$release_dir/tag-after.txt" "$tag" "$commit" "$marker" "${assets[@]}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from scripts.verify_release_assets import verify_published_release, verify_remote_tag
+          verify_published_release(json.loads(Path(sys.argv[1]).read_text()), sys.argv[3], sys.argv[5], set(sys.argv[6:]))
+          verify_remote_tag(Path(sys.argv[2]).read_text(), sys.argv[3], sys.argv[4])
+          PY
