@@ -300,6 +300,57 @@ Model outages leave authorized jobs queued or retrying according to their grant.
 
 `installation.py down` removes Compose services and networks while keeping named volumes. Do not use volume deletion as routine shutdown. Helm-managed stateful claims and the explicitly retained model/native claims require an intentional retention decision when uninstalling. To remove an unneeded component later, update its package bindings and grants, drain/inhibit its jobs, export retained state and then remove its deployment. The platform contracts and private artifacts remain inspectable outside the UI.
 
+## Inference caller attribution and prefix observations
+
+The model-facing transports emit stable diagnostic `User-Agent` labels. Use
+these labels to aggregate requests at the serving boundary without retaining
+prompt, tool or response bodies.
+
+| Transport | User-Agent |
+| --- | --- |
+| Bounded tool agent, including operator-peer catalog and chat requests | `sovite-platform/tool-agent` |
+| Direct native Responses request | `sovite-platform/native-responses` |
+| Model connector helper to the installed engine | `sovite-platform/model-connector` |
+| OpenCode Go provider paths | `sovite-platform/opencode-go` |
+
+The emitting transport supplies its declared label. A separately managed relay
+may supply its own boundary label. Preserve unknown caller counts when logs
+cannot identify the original transport. Labels are self-declared telemetry.
+Admission continues to require the installed model destination, identity and
+current authority checks. Measure a bounded interval of normal
+workload traffic and keep commissioning, synthetic exercises and scheduled
+qualification traffic distinct from it. Record the observed deployed image and
+source revision alongside coverage. A successful synthetic request cannot
+establish deployed application coverage.
+
+The bounded tool-agent continuation appends assistant/tool messages to the
+existing conversation and reuses the tool declarations. Direct native
+Responses preserves the initial input prefix, instructions and tools supplied
+by its caller. These wire properties support prefix-cache reuse. Actual cache
+reuse and token accounting depend on the qualified serving arrangement and
+must be observed separately from transport acceptance.
+
+The following synthetic wire checks cover the transport labels, continuation
+prefix and connector forwarding boundaries. They use local fixtures and
+synthetic credentials.
+
+```sh
+python -m pytest -q \
+  tests/test_operator_peer_identity.py::test_tool_turn_keeps_stable_prefix_and_caller_label \
+  tests/test_native_responses.py::test_direct_responses_preserves_input_prefix_and_caller_label \
+  tests/test_connector_helper.py::test_helper_tls_mtls_EXACT_BINDING_stream_boundaries_and_no_payload_logging \
+  tests/test_opencode_go_responses.py::test_go_direct_transport_uses_only_fixed_service_and_stable_actual_job_header
+```
+
+A release containing the change must pass the canonical main push CI defined in
+`.github/workflows/ci.yaml`. The immutable version-tag publication workflow
+independently checks the exact main commit, all six CI jobs, reproducible source
+and wheel builds, locked installation and artifact integrity before attesting
+and publishing. A local fixture pass is development evidence. Use the reviewed
+release's immutable image/package identity and fresh owner runtime qualification
+when changing an installed deployment. Keep native supervisor and model-peer
+qualification in force.
+
 ## Observed distribution validation
 
 `DEPLOYMENT-VALIDATION.json` records the checks actually performed for this delivery. The local installation was bootstrapped, assessed, qualified and exercised through its real API and independent worker, including an MCP request, idempotency, private artifact access, a complete stop/restart, persistence, audit verification and clean shutdown. Helm was used to render and bind the complete reference release and reject invalid configurations. The official Compose CLI parsed and merged the synthetic, native and GPU profiles. Container builds, Docker networking, Helm reconciliation and live Kubernetes network isolation are distinct checks; the report does not claim those took place.
