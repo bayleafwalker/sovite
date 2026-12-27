@@ -5,6 +5,7 @@ import os
 import sqlite3
 from types import SimpleNamespace
 import uuid
+import weakref
 
 import pytest
 from sqlalchemy import (Boolean, Column, Float, Integer, JSON, MetaData, String, Table, Text,
@@ -1021,6 +1022,85 @@ def test_schema5_preservation_oracle_detects_historical_damage(database, damage)
         assert after["counts"] == before["counts"]
     with pytest.raises(AssertionError):
         assert after == before
+
+
+def test_audit_verification_streams_bounded_row_batches(database):
+    from sovite.db import AuditEvent
+
+    db = database
+    db.migrate()
+    count = 192
+    with db.sessions.begin() as session:
+        for number in range(count):
+            last = db.audit(session, "fixture", "event", "audit", {"number": number, "payload": "x" * 1024})
+        expected_head = last.hash
+
+    loaded = peak = 0
+    live_rows = weakref.WeakSet()
+    scans = []
+
+    def loaded_event(row, _context):
+        nonlocal loaded, peak
+        loaded += 1
+        live_rows.add(row)
+        peak = max(peak, len(live_rows))
+
+    def observe_cursor(connection, cursor, statement, params, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "audit_events" in statement:
+            scans.append((context.execution_options.get("yield_per"), bool(getattr(cursor, "name", None))))
+
+    event.listen(AuditEvent, "load", loaded_event)
+    event.listen(db.engine, "after_cursor_execute", observe_cursor)
+    try:
+        verified = db.verify_audit()
+    finally:
+        event.remove(db.engine, "after_cursor_execute", observe_cursor)
+        event.remove(AuditEvent, "load", loaded_event)
+
+    assert verified == {"valid": True, "events": count, "head": expected_head,
+                        "limitation": "Local chain integrity; external checkpoints are required to detect full-history replacement."}
+    assert loaded == count and peak <= 2 * 32 + 1
+    assert scans == [(32, db.engine.dialect.name == "postgresql")]
+
+
+@pytest.mark.parametrize("damage", ["detail", "gap"])
+def test_audit_verification_counts_failed_snapshot_during_append(database, damage):
+    from sovite.db import AuditEvent
+
+    db = database
+    db.migrate()
+    if db.engine.dialect.name == "sqlite":
+        with db.engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+    with db.sessions.begin() as session:
+        for number in range(5):
+            db.audit(session, "fixture", "event", "audit", {"number": number})
+    with db.sessions.begin() as session:
+        damaged = session.get(AuditEvent, 2)
+        if damage == "detail":
+            damaged.detail = {"tampered": True}
+            expected = {"valid": False, "events": 5, "failed_sequence": 2}
+        else:
+            session.delete(damaged)
+            expected = {"valid": False, "events": 4, "failed_sequence": 3}
+    assert db.verify_audit() == expected
+
+    appended = False
+
+    def append_after_event_scan(connection, cursor, statement, params, context, executemany):
+        nonlocal appended
+        if not appended and statement.lstrip().upper().startswith("SELECT") and "audit_events" in statement:
+            appended = True
+            with db.sessions.begin() as writer:
+                db.audit(writer, "fixture", "concurrent", "audit")
+
+    event.listen(db.engine, "after_cursor_execute", append_after_event_scan)
+    try:
+        assert db.verify_audit() == expected
+    finally:
+        event.remove(db.engine, "after_cursor_execute", append_after_event_scan)
+    assert appended
+    assert db.verify_audit() == {**expected, "events": expected["events"] + 1}
 
 
 def test_audit_verification_uses_one_committed_snapshot_during_append(database):

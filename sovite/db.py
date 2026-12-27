@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import re
@@ -7,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, create_engine, event, inspect, select, text
+from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, create_engine, event, func, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -717,14 +718,26 @@ class Database:
                 session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             else:
                 session.connection().exec_driver_sql("BEGIN")
-            rows = session.scalars(select(AuditEvent).order_by(AuditEvent.sequence)).all()
+            # Hash in bounded batches under the same read snapshot. Statement
+            # yield_per also uses a server-side cursor on PostgreSQL, avoiding
+            # a driver's full-result buffer before ORM row iteration begins.
+            statement = select(AuditEvent).order_by(AuditEvent.sequence).execution_options(yield_per=32)
+            failed_sequence = None
+            with closing(session.scalars(statement)) as rows:
+                for row in rows:
+                    body = {name: getattr(row, name) for name in ("sequence", "created_at", "actor", "action", "target", "detail", "previous_hash")}
+                    if row.sequence != expected_sequence or row.previous_hash != expected_hash or row.hash != digest(body):
+                        failed_sequence = row.sequence
+                        break
+                    expected_hash, expected_sequence = row.hash, expected_sequence + 1
             head = session.get(MetadataRow, "audit_head")
             head_value = head.value if head is not None else None
-        # Release the read transaction before hashing the chain.
-        for row in rows:
-            body = {name: getattr(row, name) for name in ("sequence", "created_at", "actor", "action", "target", "detail", "previous_hash")}
-            if row.sequence != expected_sequence or row.previous_hash != expected_hash or row.hash != digest(body):
-                return {"valid": False, "events": len(rows), "failed_sequence": row.sequence}
-            expected_hash, expected_sequence = row.hash, expected_sequence + 1
-        valid = head_value == {"sequence": len(rows), "hash": expected_hash}
-        return {"valid": valid, "events": len(rows), "head": expected_hash, "limitation": "Local chain integrity; external checkpoints are required to detect full-history replacement."}
+            if failed_sequence is not None:
+                # Preserve the total row count even when verification stops at
+                # the first invalid link. Count only within the still-open
+                # snapshot, after closing the streaming result.
+                events = session.scalar(select(func.count()).select_from(AuditEvent))
+                return {"valid": False, "events": events, "failed_sequence": failed_sequence}
+        events = expected_sequence - 1
+        valid = head_value == {"sequence": events, "hash": expected_hash}
+        return {"valid": valid, "events": events, "head": expected_hash, "limitation": "Local chain integrity; external checkpoints are required to detect full-history replacement."}
