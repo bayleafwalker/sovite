@@ -5,6 +5,9 @@ import pytest
 
 from test_workflow_admission import CALLER, installed, request
 
+from sovite import __version__
+from sovite.api import create_app
+
 
 def rpc(platform, payload):
     # Escape surrogate inputs so the request reaches server-side validation.
@@ -55,3 +58,12 @@ def test_protocol_negotiation_preserves_supported_and_default_behavior(installed
     assert response.status_code == 200
     body = response.json()
     assert body["id"] == 42 and body["result"]["protocolVersion"] == expected
+
+
+
+def test_api_and_mcp_report_runtime_release_version(installed):
+    platform, _ = installed
+    assert create_app(platform.settings, platform).version == __version__
+    response = rpc(platform, {"jsonrpc": "2.0", "id": 42, "method": "initialize", "params": {}})
+    assert response.status_code == 200
+    assert response.json()["result"]["serverInfo"]["version"] == __version__

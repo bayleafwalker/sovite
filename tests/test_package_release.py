@@ -3,9 +3,13 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import tomllib
 from zipfile import ZipFile
 
 import pytest
+import yaml
+
+from sovite import __version__
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,3 +138,24 @@ def test_default_release_path_tracks_package_version(tmp_path, monkeypatch):
     monkeypatch.setattr(package_release, "package", package)
     package_release.main()
     assert outputs == [tmp_path / "dist" / "sovite-platform-0.1.35.zip"]
+
+
+
+def test_runtime_and_distribution_versions_match_project_version():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    version = project["version"]
+    assert __version__ == version
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    locked = [package["version"] for package in lock["package"] if package["name"] == project["name"]]
+    assert locked == [version]
+
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    for service in ("control", "worker", "remote-worker"):
+        assert compose[service]["image"] == f"${{SOVITE_IMAGE:-sovite-platform:{version}}}"
+    native = yaml.safe_load((ROOT / "deploy/compose/native-codex.yaml").read_text())["services"]
+    assert native["native-harness"]["image"] == f"${{SOVITE_CODEX_IMAGE:-sovite-platform-codex:{version}}}"
+
+    chart = yaml.safe_load((ROOT / "deploy/helm/sovite/Chart.yaml").read_text())
+    assert chart["version"] == chart["appVersion"] == version
+    values = yaml.safe_load((ROOT / "deploy/helm/sovite/values.yaml").read_text())
+    assert values["image"]["tag"] == values["nativeHarness"]["image"]["tag"] == version

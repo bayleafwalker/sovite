@@ -186,9 +186,9 @@ No production credentials, private keys, runtime databases or model weights are 
 
 ## Vuoro private workflow integration
 
-The current release is 0.1.25. Its Compose and Helm defaults select the
-`0.1.25` images, which are built from the source release. The Vuoro integration
-points below were introduced earlier and are unchanged in 0.1.25:
+The source version is 0.1.36. Its development Compose and Helm defaults select
+the matching image tags. Enforced deployments use reviewed image digests.
+The Vuoro integration points below were introduced in earlier releases.
 
 - Since 0.1.16, an optional local-only task/receipt owner catalog is
   available (`sovite.task.request-v1`, `sovite.task.status-v1`). Model
