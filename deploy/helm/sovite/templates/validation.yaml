@@ -24,6 +24,21 @@
 {{- fail "enforced mode requires nativeHarness.image.digest" -}}
 {{- end -}}
 {{- end -}}
+{{- if .Values.nativePermit.enabled -}}
+{{- if not .Values.nativeHarness.enabled -}}{{ fail "nativePermit requires nativeHarness.enabled" }}{{- end -}}
+{{- if or (not .Values.networkPolicy.enabled) (not .Values.networkPolicy.ciliumDns) -}}{{ fail "nativePermit requires enforced NetworkPolicy and Cilium DNS" }}{{- end -}}
+{{- if ne .Values.networkPolicy.clusterDomain "cluster.local" -}}{{ fail "nativePermit requires the exact cluster.local recipient and owner DNS origins" }}{{- end -}}
+{{- if .Values.remoteWorker.enabled -}}{{ fail "nativePermit does not support the bundled remoteWorker lease recipe without recipient TLS trust" }}{{- end -}}
+{{- $secretNames := list .Values.runtimeSecret -}}
+{{- range $key := list "harnessTokenSecret" "permitTokenSecret" "harnessTlsSecret" "harnessTrustSecret" "ownerTlsSecret" "ownerTrustSecret" -}}
+{{- $secret := index $.Values.nativePermit $key -}}
+{{- if or (gt (len $secret) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $secret)) -}}{{ fail (printf "nativePermit.%s must name a pre-provisioned Secret" $key) }}{{- end -}}
+{{- if has $secret $secretNames -}}{{ fail "nativePermit requires six distinct Secrets, each separate from runtimeSecret" }}{{- end -}}
+{{- $secretNames = append $secretNames $secret -}}
+{{- end -}}
+{{- if ne .Values.mode "development" -}}{{ fail "nativePermit currently requires development-mode C0 qualification" }}{{- end -}}
+{{- if or .Values.nativeHarness.workspace.configMap .Values.nativeHarness.workspace.existingClaim -}}{{ fail "nativePermit qualification cannot mount a workspace" }}{{- end -}}
+{{- end -}}
 {{- if and (not .Values.garage.enabled) (not .Values.artifacts.endpoint) -}}
 {{- fail "artifacts.endpoint is required when bundled Garage is disabled" -}}
 {{- end -}}

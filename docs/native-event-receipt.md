@@ -1,0 +1,34 @@
+# Native Codex observed-event receipt
+
+The existing native Codex Responses adapter uses `codex exec --json` and a read-only sandbox. The optional native image pins Codex CLI 0.163.0. This adapter now checks the binary's reported protocol version before passing provider credentials to the subprocess and checks the bounded JSONL stream against that version's event contract. The binary version is a compatibility check, not proof of binary identity.
+
+The checked protocol is the upstream [event schema](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/exec/src/exec_events.rs) and [event processor](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs). Exactly one fresh thread and completed turn, complete matched command lifecycles, completed message/reasoning items, and matched to-do-list lifecycles form the supported receipt profile. A missing or extra terminal event, incomplete command lifecycle, malformed stream, unknown item, observed file change, MCP/collaboration/web action, warning or error, or mismatch between the final agent-message event and the result file fails the adapter instead of producing a successful receipt. The adapter retains the original result contract and grant checks. It makes no new tool or provider capabilities available. The existing subprocess bound is 4 MiB; the parser also bounds each line and the number of events. Cancellation and output-limit termination use the existing native subprocess group cleanup helper.
+
+For OpenAI-compatible Responses bindings, the adapter writes a private one-model
+catalog into its temporary Codex home and sets the supported 0.163.0
+`model_catalog_json` startup setting. `native_codex_catalog` is part of the
+installed, trusted model binding and its `slug` must exactly equal the selected
+provider model. The binding declares the model instruction template and the
+Codex capability fields used by this profile. `context_window` and
+`max_context_window` are optional; omitted values remain unknown and are not
+filled with a generic capacity. A missing or mismatched catalog or an effort
+not listed in `supported_reasoning_levels` stops before native CLI launch.
+Configured `reasoning_effort` continues to use `model_reasoning_effort`; the
+removed `model_supports_reasoning_summaries` key is not part of this pin's
+schema. Codex's pinned `ModelInfo` and `model_catalog_json` loader are defined
+in the [0.163.0 model schema](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/protocol/src/openai_models.rs)
+and [0.163.0 config loader](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/core/src/config/mod.rs).
+The bundled Ollama and Kubernetes Qwen bindings declare `qwen3:4b` with text
+input, `none` reasoning effort, and a 10,000-byte Codex truncation policy; they
+leave context capacity absent because this source contains no measured provider
+capacity. Recompile or update any other direct Responses binding with matching
+metadata before activation. Native subscription and repository-native Go
+bindings retain their existing configuration paths.
+
+On a valid result, the existing native service log transport receives a `native_event_receipt` JSON object containing version, reported CLI version, count of observed events, per-category counts, final-answer-match and turn-complete flags, and a digest of the configuration generation. No raw events, commands, subprocess output, task/thread/item IDs, prompts, answer hashes, credentials or private text are included. The CLI event payload is processed only in bounded transient subprocess/adapter memory. The public response and ledger schemas are unchanged. The log must be captured at INFO by an authorized observer; the absence of this receipt is not a successful assessment.
+
+## Limits and commissioning
+
+This is observation and validation of the **reported CLI stream**, not a complete action trace or action authorization. It does not distinguish a benign command from another command, certify a command's actual effect, or prove absence of unreported actions. The upstream processor suppresses some underlying notifications (including hook and some collaboration events). A command count of zero is therefore not independently sufficient proof of no execution. A successful command item also does not establish the actual command's target or data access. An unsuccessful post-launch capture, protocol check, missing result or cancellation may follow real effects; the adapter reports existing explicit uncertainty, the fixed native ledger records `uncertain`/`execution_uncertain`, and the control adapter conservatively maps any post-dispatch HTTP/transport/capture error or repeat refusal to non-retryable uncertainty, regardless of a generic idempotent flag. The local Worker tracks possible dispatch only for the fixed external native Codex Responses profile (resolved model adapter `openai-compatible`, wire API `responses`, native Codex service capability, not a repository run), in the corresponding task context, after local authorization and before transport. Cancellation, revocation, shutdown or deadline after this point never settles effects. Its original fence still governs completion; after expiry, normal owner recovery treats a started native lease as possibly dispatched (even if cancellation was requested), since no durable non-dispatch proof survives a worker crash. A reservation that has not started is unaffected. The fixed external Responses adapter also requires the exact existing native result envelope, bound agent/model/generation, separate harness isolation, and nonempty bounded answer; a successful HTTP status alone does not prove completion. Subscription and repository-native profiles retain their independent contracts. This is not evidence of absence of effects; do not automatically replay the work. A reported CLI version mismatch is pre-launch failure. A failed command with no exit code is valid upstream (for example an approval request failing before process exit); neither this enum nor a declined status establishes absence of effects.
+
+The C0 commissioning observer must separately bind the receipt to the exact isolated runtime and configuration, the public synthetic fixture and intended test, and trusted independent observations sufficient to establish the expected harmless fixture action (or no action), outcome, and unchanged workspace. Do not accept a caller-provided classification or derive authorization from arbitrary task text. This change is not qualification, does not settle legacy tasks, and does not grant authority to resume a production lane. Other native adapters, subscription providers, and the repository-native VM runtime have separate contracts and are unchanged; their success does not imply this adapter passes.

@@ -22,6 +22,7 @@ from .lease_service import (
     _WORKLOAD_RE,
     _canonical_bytes,
     _digest,
+    fenced_native,
     operation_request_digest,
     _validate_principal,
     replay_safe,
@@ -139,7 +140,8 @@ class RemoteExecution:
         job = session.execute(
             select(Job).where(Job.id == context.job_id).with_for_update()
         ).scalar_one_or_none()
-        if job is None:
+        from .direct_c0 import is_direct
+        if job is None or is_direct(session, job):
             raise PlatformError("execution_scope_denied", "Execution owner scope is not permitted", 403)
         lease = session.get(WorkerExecutionLease, context.job_id, with_for_update=True)
         if lease is None:
@@ -264,7 +266,8 @@ class RemoteExecution:
                 select(Job).where(Job.id == context.job_id).with_for_update()
             ).scalar_one_or_none()
             lease = session.get(WorkerExecutionLease, context.job_id, with_for_update=True)
-            if job is None or lease is None:
+            from .direct_c0 import is_direct
+            if job is None or lease is None or is_direct(session, job):
                 raise PlatformError("execution_scope_denied", "Execution owner scope is not permitted", 403)
             self.leases._check_lease_finite(job, lease)
             if lease.workload_id != principal.workload_id or lease.instance_id != context.instance_id:
@@ -339,7 +342,7 @@ class RemoteExecution:
             job, lease = self._job_lease(session, principal, context, owner)
             now = time.time()
             self._require_started(job, lease, now, allow_cancelled=True)
-            if job.cancel_requested:
+            if job.cancel_requested and not fenced_native(job.resolved):
                 job.status, job.error_code = "cancelled", "cancelled"
                 state = "cancelled"
             elif not replay_safe(job.resolved):
@@ -443,7 +446,10 @@ class RemoteExecution:
                     raise PlatformError("execution_fenced", "Execution context is no longer current", 409) from None
                 if not execution_authority_current(self.platform, session, job, lease, principal.workload_id, now):
                     raise PlatformError("execution_fenced", "Execution context is no longer current", 409)
-            if denied:
+            if fenced_native(job.resolved) and (
+                    denied or job.cancel_requested or outcome != "completed" or artifact is None):
+                job.status, job.error_code = "blocked", "execution_uncertain"
+            elif denied:
                 job.status, job.error_code = "blocked", denied
             elif outcome == "cancelled" or job.cancel_requested:
                 job.status, job.error_code = "cancelled", "cancelled"
@@ -500,6 +506,12 @@ class RemoteExecution:
             ))
             if row is None:
                 raise PlatformError("not_found", "Execution operation was not found", 404)
+            if row.job_id is not None:
+                from .direct_c0 import is_direct, job_index
+                from .db import MetadataRow
+                job = session.get(Job, row.job_id)
+                if session.get(MetadataRow, job_index(row.job_id)) is not None or (job is not None and is_direct(session, job)):
+                    raise PlatformError("execution_scope_denied", "Execution owner scope is not permitted", 403)
             if row.operation_kind not in _OPERATION_KINDS or not isinstance(row.result, dict):
                 raise PlatformError("owner_unavailable", "Execution owner state is unavailable", 503)
             if row.operation_kind == "pull":

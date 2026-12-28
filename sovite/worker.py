@@ -10,10 +10,13 @@ import uuid
 
 from sqlalchemy import select
 
-from .adapters import AdapterRunner, RuntimeFailure
+from .adapters import AdapterRunner, NativeDispatchWitness, RuntimeFailure, native_dispatch_scope
 from .db import Job, WorkerHeartbeat
 from .lease_service import CLAIM_LOCK, FinishRefused, LeaseService, replay_safe
 from .service import Platform
+from .policy import native_codex_responses_external
+from .native_permit import fenced_harness
+from .model_peer import PROTOCOL as OPERATOR_PEER
 
 log = logging.getLogger("sovite.worker")
 
@@ -36,15 +39,28 @@ def healthy_worker_count(platform: Platform, hostname: str | None = None) -> int
 
 class Worker:
     def __init__(self, platform: Platform, runner: AdapterRunner | None = None,
-                 repository_run_executor=None):
-        self.platform, self.runner = platform, runner or AdapterRunner()
+                 repository_run_executor=None, *, dispatch_occurrence_key=None):
+        if runner is None:
+            config = os.environ.get("SOVITE_OPERATOR_PEER_WITNESS_CONFIG")
+            resolver = None
+            if config:
+                from .model_peer_witness import SignedWitnessResolver
+                if platform.settings.hosting_envelope_path:
+                    raise ValueError("Operator-peer witness configuration requires a private installation")
+                resolver = SignedWitnessResolver.from_file(config)
+            runner = AdapterRunner(operator_peer_witness_resolver=resolver)
+        self.platform, self.runner = platform, runner
         self.repository_run_executor = repository_run_executor
+        if dispatch_occurrence_key is not None and (platform.settings.hosting_envelope_path
+                or repository_run_executor is not None or platform.settings.repository_worker_only):
+            raise ValueError("An owner dispatch worker requires an isolated private scope")
         self.id = f"{worker_scope(platform)}{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self.stop = asyncio.Event()
         self.execution_fences = {}
         self.leases = LeaseService(platform, self.id, self.execution_fences,
                                    repository_run_profile=repository_run_executor is not None,
-                                   repository_worker_only=platform.settings.repository_worker_only)
+                                   repository_worker_only=platform.settings.repository_worker_only,
+                                   dispatch_occurrence_key=dispatch_occurrence_key)
 
     def heartbeat(self, job_id: str | None = None):
         return self.leases.heartbeat(job_id)
@@ -74,7 +90,14 @@ class Worker:
             return False
         return True
 
-    async def execute(self, job: Job):
+    async def execute(self, job: Job, *, owner_authorization_check=None):
+        owner_routed = self.leases.dispatch_occurrence_key is not None
+        occurrence = job.resolved.get("dispatch_occurrence")
+        job_scope = occurrence.get("key") if type(occurrence) is dict else None
+        if (owner_routed != callable(owner_authorization_check)
+                or (occurrence is not None and not owner_routed)
+                or (owner_routed and job_scope != self.leases.dispatch_occurrence_key)):
+            raise ValueError("Scoped owner execution requires its current authorization boundary")
         # The running task owns this immutable start fence for its entire life.
         # A later same-instance reclaim must not be borrowed from the mutable map.
         captured_fence = getattr(job, "execution_fence", None)
@@ -84,8 +107,30 @@ class Worker:
                 raise RuntimeFailure("authorization_revoked")
             if repository_run is not None:
                 self.repository_run_executor.check_authorization(job)
+            if owner_routed:
+                try:
+                    if owner_authorization_check() is not True:
+                        raise ValueError("Owner authorization declined")
+                except Exception:
+                    raise RuntimeFailure("external_execution_uncertain") from None
             return True
         repository_run = job.resolved.get("repository_run")
+        guarded = fenced_harness(job.resolved.get("harness"))
+        fixed_native_external = native_codex_responses_external(job.resolved) or guarded
+        dispatch = NativeDispatchWitness(job.id) if fixed_native_external else None
+        def native_dispatch_possible():
+            return dispatch is not None and dispatch.dispatched
+        def preserve_uncertainty():
+            return self._finish_from_execute(job.id,
+                error=RuntimeFailure("external_execution_uncertain"), fence=captured_fence)
+        if owner_routed:
+            try:
+                if self.stop.is_set():
+                    raise RuntimeFailure("external_execution_uncertain")
+                check_authorization()
+            except RuntimeFailure:
+                preserve_uncertainty()
+                return
         if repository_run is not None:
             if self.repository_run_executor is None:
                 self._finish_from_execute(job.id, error=RuntimeFailure("repository_profile_unavailable"), fence=captured_fence)
@@ -94,7 +139,15 @@ class Worker:
                 job, fence=captured_fence, authorization_check=check_authorization))
         else:
             self.runner.authorization_check = check_authorization
-            operation = asyncio.create_task(self.runner.run(job.resolved, job.task, job.id))
+            # create_task copies this context. The witness is scoped only to
+            # this invocation; no runner-global state can be reset by a peer.
+            token = native_dispatch_scope.set(dispatch)
+            try:
+                peer = job.resolved.get("model", {}).get("identity_protocol") == OPERATOR_PEER
+                kwargs = {"fence": captured_fence} if guarded or peer else {}
+                operation = asyncio.create_task(self.runner.run(job.resolved, job.task, job.id, **kwargs))
+            finally:
+                native_dispatch_scope.reset(token)
         timeout = min(int(job.resolved["grant"].get("timeout_seconds", self.platform.settings.job_timeout_seconds)), self.platform.settings.job_timeout_seconds)
         fixed_deadline = getattr(job, "execution_deadline", None)
         if isinstance(fixed_deadline, (int, float)) and not isinstance(fixed_deadline, bool):
@@ -110,7 +163,9 @@ class Worker:
                     # Shutdown (rollout, drain, eviction) is not a cancellation: hand the job back.
                     operation.cancel()
                     await asyncio.gather(operation, return_exceptions=True)
-                    if repository_run is not None and self.repository_run_executor.activation_not_started(job.id,captured_fence):
+                    if owner_routed or native_dispatch_possible():
+                        preserve_uncertainty()
+                    elif repository_run is not None and self.repository_run_executor.activation_not_started(job.id,captured_fence):
                         self._finish_from_execute(job.id,error=RuntimeFailure("native_vm_activation_cancelled"),fence=captured_fence)
                     else:
                         self.hand_back(job.id, fence=captured_fence)
@@ -121,7 +176,9 @@ class Worker:
                 except RuntimeFailure as exc:
                     operation.cancel()
                     await asyncio.gather(operation, return_exceptions=True)
-                    if repository_run is not None and self.repository_run_executor.effect_started(job.id):
+                    if owner_routed or native_dispatch_possible():
+                        preserve_uncertainty()
+                    elif repository_run is not None and self.repository_run_executor.effect_started(job.id):
                         self._finish_from_execute(job.id, error=RuntimeFailure("external_execution_uncertain"), fence=captured_fence)
                     elif repository_run is not None and exc.code != "authorization_revoked":
                         self._finish_from_execute(job.id, error=exc, fence=captured_fence)
@@ -131,25 +188,37 @@ class Worker:
                 if time.monotonic() >= deadline:
                     operation.cancel()
                     await asyncio.gather(operation, return_exceptions=True)
-                    if repository_run is not None and self.repository_run_executor.effect_started(job.id):
+                    if owner_routed or native_dispatch_possible():
+                        preserve_uncertainty()
+                    elif repository_run is not None and self.repository_run_executor.effect_started(job.id):
                         self._finish_from_execute(job.id, error=RuntimeFailure("external_execution_uncertain"), fence=captured_fence)
                     else:
                         self._finish_from_execute(job.id, error=RuntimeFailure("execution_timeout", False), fence=captured_fence)
                     return
             result = await operation
+            if owner_routed:
+                check_authorization()
             # Artifact commit can be retried safely, while re-executing external effects
             # after an uncertain failure is a separate decision.
             try:
                 artifact = await asyncio.to_thread(self.platform.store.put, job.id, result)
             except RuntimeFailure as exc:
-                self._finish_from_execute(job.id, error=exc, fence=captured_fence,
-                                          execution_completed=True)
+                if owner_routed:
+                    preserve_uncertainty()
+                else:
+                    self._finish_from_execute(job.id, error=exc, fence=captured_fence,
+                                              execution_completed=True)
                 return
             except Exception:
                 log.error("Task %s failed while storing a completed result", job.id)
-                self._finish_from_execute(job.id, error=RuntimeFailure("internal_execution_error"),
-                                          fence=captured_fence, execution_completed=True)
+                if owner_routed:
+                    preserve_uncertainty()
+                else:
+                    self._finish_from_execute(job.id, error=RuntimeFailure("internal_execution_error"),
+                                              fence=captured_fence, execution_completed=True)
                 return
+            if owner_routed:
+                check_authorization()
             self._finish_from_execute(job.id, artifact=artifact, fence=captured_fence)
         except FinishRefused:
             # Non-finish producers may raise this typed refusal too. Keep it
@@ -157,22 +226,34 @@ class Worker:
             log.warning("Task %s owner operation was refused; no completion was recorded", job.id)
             return
         except RuntimeFailure as exc:
-            self._finish_from_execute(job.id, error=exc, fence=captured_fence)
+            if owner_routed:
+                preserve_uncertainty()
+            else:
+                self._finish_from_execute(job.id, error=exc, fence=captured_fence)
         except asyncio.CancelledError:
             operation.cancel()
             await asyncio.gather(operation, return_exceptions=True)
-            # Keep the lease for recovery; shutdown is not a user cancellation.
+            # Preserve observed dispatch uncertainty under the current fence;
+            # if the fence/deadline has expired, recovery owns the transition.
+            if owner_routed or native_dispatch_possible():
+                preserve_uncertainty()
+            # Otherwise keep the lease for recovery; shutdown is not cancellation.
             raise
         except Exception:
             # Exception messages may contain URLs, response bodies, or sensitive data.
             log.error("Task %s failed with an internal adapter/storage error", job.id)
-            self._finish_from_execute(job.id, error=RuntimeFailure("internal_execution_error"), fence=captured_fence)
+            if owner_routed:
+                preserve_uncertainty()
+            else:
+                self._finish_from_execute(job.id, error=RuntimeFailure("internal_execution_error"), fence=captured_fence)
         finally:
             stopping.cancel()
             self.runner.authorization_check = None
             self.heartbeat()
 
     async def run_once(self) -> bool:
+        if self.leases.dispatch_occurrence_key is not None:
+            raise ValueError("Scoped dispatch must enter through the owner coordinator")
         self.heartbeat()
         job = self.claim()
         if not job:
@@ -224,6 +305,7 @@ class RemoteWorker:
         self.lease_seconds = max(1.0, float(lease_seconds))
         self.stop = asyncio.Event()
         self._startup_reconciled = False
+        self._replay_pull_id = None
 
     def _journal_write(self, phase, operation_id, operation_kind, *, job=None,
                        expected=(), lease_until=None, deadline=None):
@@ -312,6 +394,16 @@ class RemoteWorker:
             self._startup_reconciled = True
             return False
         except ExecutionLookupNotFound:
+            if (record is not None and record["operation_kind"] == "pull"
+                    and all(record[name] is None for name in ("job_id", "generation", "fence"))):
+                # The owner has no result for this pull and no job was captured.
+                # Send the same key again: the owner either runs it once or
+                # returns the result it recorded meanwhile. Never use a new key.
+                self._replay_pull_id = record["operation_id"]
+                self._diagnostic_ids(self.instance_id, record["operation_id"],
+                                     record["operation_kind"], "replaying_same_operation")
+                self._startup_reconciled = True
+                return True
             if record is not None:
                 if (record["job_id"] is not None and record["generation"] is not None
                         and record["fence"] is not None):
@@ -426,7 +518,8 @@ class RemoteWorker:
                 self.stop.set()
                 raise
 
-        pull_id = self._operation_id()
+        pull_id = self._replay_pull_id or self._operation_id()
+        self._replay_pull_id = None
         pull_results = {"idle", "reserved"} if self.pull_protocol == 1 else {
             "idle", "reserved", "scan_advanced", "profile_unavailable", "busy",
         }
@@ -542,7 +635,16 @@ class RemoteWorker:
                 self.stop.set()
                 return False
 
-        self.runner.authorization_check = renew_exact_fence
+        def check_authorization():
+            # The poll loop consumes a boolean. Adapters need an exception
+            # before entering a transport, including after a blocking renewal.
+            if (self.stop.is_set() or not renew_exact_fence() or self.stop.is_set()
+                    or time.time() >= min(lease_until, deadline)):
+                self.stop.set()
+                raise RuntimeFailure("authorization_revoked")
+            return True
+
+        self.runner.authorization_check = check_authorization
         public_recipe = job["recipe"]
         runtime_recipe = {
             "generation": job["generation"],
@@ -641,7 +743,15 @@ class RemoteWorker:
             outcome = "retryable_failure" if exc.retryable else "failed"
             complete_or_fail(complete, outcome=outcome, error_code=exc.code)
         finally:
-            self.runner.authorization_check = None
+            # Lookup of an ambiguous renewal may itself fail. Never detach
+            # the adapter or drop its authorization check while it can run.
+            try:
+                if not operation.done():
+                    self.stop.set()
+                    operation.cancel()
+                    await asyncio.gather(operation, return_exceptions=True)
+            finally:
+                self.runner.authorization_check = None
         return True
 
     async def run(self):

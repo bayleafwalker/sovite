@@ -92,3 +92,10 @@ paths = ['''^sovite/execution_contract/vuoro_contract_61440b32de59136facdd786826
 regexes = ['''^\{"files":\{"openapi/contract\.openapi\.json":"d7bb43375155d58340f0ded16f88f4c89abfbe755528de6915d7b5cffce9f2be","operation\-manifest\.json":"cc9904be05eb6b336bb9f0d5c89201da8dbe271d50fa00f17dd6aceb05e6d780","schema/contract\.schema\.json":"3b218ba4dc7de73cee7a22abf981ea704e75cf4c7a3c869cca273b637699229f"\},"schemaVersion":"vuoro\-contract\-integrity/v1"\}$''']
 regexTarget = "line"
 condition = "AND"
+
+[[allowlists]]
+description = "Retained contract releases: a line that holds only file names with their SHA-256 values"
+paths = ['''^contracts/support/repository-repair-v1/[0-9.]+/(clients/python/vuoro_contract_[a-f0-9]{64}_client/data/)?integrity\.json$''']
+regexes = ['''^\{"files":\{("[A-Za-z0-9_./-]+":"[a-f0-9]{64}",?)+\},"schemaVersion":"vuoro-contract-integrity/v1"\}$''']
+regexTarget = "line"
+condition = "AND"

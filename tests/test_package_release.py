@@ -3,9 +3,13 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import tomllib
 from zipfile import ZipFile
 
 import pytest
+import yaml
+
+from sovite import __version__
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +56,21 @@ def test_release_archive_contains_locked_tsp_sources_and_verified_sdk_inventory(
         assert hashlib.sha256(archive.read(v2_data + "integrity.json")).hexdigest() == v2["generatedSdk"]["dataIntegritySha256"]
         for path, expected in v2_inventory["files"].items():
             assert hashlib.sha256(archive.read(v2_data + path)).hexdigest() == expected
+
+
+def test_source_release_is_reproducible_at_fixed_epoch_and_includes_console_verification(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1793471092")
+    first = tmp_path / "first.zip"
+    second = tmp_path / "second.zip"
+    package_release.package(first)
+    package_release.package(second)
+    assert first.read_bytes() == second.read_bytes()
+    with ZipFile(first) as archive:
+        assert {
+            "sovite/tests/browser/route_console_smoke.mjs",
+            "sovite/tests/browser/session_console_smoke.mjs",
+            "sovite/verification/interactive-sessions/README.md",
+        } <= set(archive.namelist())
 
 
 def test_source_release_includes_native_luna_catalog_license_with_exact_manifest(tmp_path):
@@ -103,3 +122,40 @@ def test_contract_provenance_ignores_runtime_bytecode_but_rejects_sdk_source_edi
     source_file.write_bytes(source_file.read_bytes() + b"\n# provenance mutation\n")
     with pytest.raises(ValueError, match="Generated execution SDK tree differs"):
         package_release.validate_contract_provenance(copied)
+
+
+
+def test_default_release_path_tracks_package_version(tmp_path, monkeypatch):
+    import sys
+
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.35"\n')
+    monkeypatch.setattr(package_release, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["package_release.py"])
+    outputs = []
+    def package(output):
+        outputs.append(output)
+        return {}
+    monkeypatch.setattr(package_release, "package", package)
+    package_release.main()
+    assert outputs == [tmp_path / "dist" / "sovite-platform-0.1.35.zip"]
+
+
+
+def test_runtime_and_distribution_versions_match_project_version():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    version = project["version"]
+    assert __version__ == version
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    locked = [package["version"] for package in lock["package"] if package["name"] == project["name"]]
+    assert locked == [version]
+
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    for service in ("control", "worker", "remote-worker"):
+        assert compose[service]["image"] == f"${{SOVITE_IMAGE:-sovite-platform:{version}}}"
+    native = yaml.safe_load((ROOT / "deploy/compose/native-codex.yaml").read_text())["services"]
+    assert native["native-harness"]["image"] == f"${{SOVITE_CODEX_IMAGE:-sovite-platform-codex:{version}}}"
+
+    chart = yaml.safe_load((ROOT / "deploy/helm/sovite/Chart.yaml").read_text())
+    assert chart["version"] == chart["appVersion"] == version
+    values = yaml.safe_load((ROOT / "deploy/helm/sovite/values.yaml").read_text())
+    assert values["image"]["tag"] == values["nativeHarness"]["image"]["tag"] == version

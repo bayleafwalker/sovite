@@ -302,7 +302,7 @@ class FixedEngine:
         self.client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=settings.engine_socket or None,
                                                                         verify=verify, trust_env=False),
                                         trust_env=False, follow_redirects=False, timeout=None)
-        self.headers = {}
+        self.headers = {"User-Agent": "sovite-platform/model-connector"}
         if settings.engine_token_file:
             self.headers["Authorization"] = "Bearer " + Path(settings.engine_token_file).read_text().strip()
 

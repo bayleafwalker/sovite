@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlsplit
 
 from .adapters import RuntimeFailure
+from .repository_native_execution import require_execution
 
 _PROFILE=Path('/run/current-system/sw/share/sovite/native-supervisor.json')
 _CHILD=Path(__file__).with_name('repository_native_isolation_child.py')
@@ -98,18 +99,17 @@ def endpoint(origin,scheme):
 
 
 class Namespace:
-    def __init__(self,home,model_origin,deadline,authorization_check):
+    def __init__(self,home,model_origin,execution):
+        self.execution=require_execution(execution)
         self.profile=load_profile()
         self.home=Path(home)
-        self.deadline=deadline
-        self.authorization_check=authorization_check
         self.model_port=endpoint(model_origin,'http')
         self.executor_port=None
         self.root=None;self.servers=[];self.tasks=set();self.failed=False
 
     def check(self):
-        self.authorization_check()
-        need(time.time()<self.deadline and not self.failed)
+        self.execution.authorize()
+        need(time.time()<self.execution.deadline and not self.failed)
         need(load_profile()==self.profile)
 
     def bind_executor(self,relay):
@@ -132,16 +132,16 @@ class Namespace:
             port=self.model_port if name=='model' else self.executor_port
             need(port is not None)
             remote,remote_writer=await asyncio.wait_for(asyncio.open_connection('127.0.0.1',port),
-                max(.001,self.deadline-time.time()))
+                self.execution.remaining())
             self.check()
             async def copy(source,target):
                 while True:
                     self.check()
-                    block=await asyncio.wait_for(source.read(65536),max(.001,self.deadline-time.time()))
+                    block=await asyncio.wait_for(source.read(65536),self.execution.remaining())
                     self.check()
                     if not block:return
                     target.write(block)
-                    await asyncio.wait_for(target.drain(),max(.001,self.deadline-time.time()))
+                    await asyncio.wait_for(target.drain(),self.execution.remaining())
             copies=[asyncio.create_task(copy(reader,remote_writer)),asyncio.create_task(copy(remote,writer))]
             try:
                 done,_=await asyncio.wait(copies,return_when=asyncio.FIRST_COMPLETED)
@@ -175,7 +175,7 @@ class Namespace:
                 '--dir','/run/current-system/sw','--ro-bind',profile.tools+'/bin','/run/current-system/sw/bin',
                 '--bind',str(self.home),str(self.home),'--chdir',str(self.home),
                 '--ro-bind',profile.child,'/run/sovite-native/relay.py','--remount-ro','/',
-                profile.python,'-I','-B','/run/sovite-native/relay.py','--deadline',str(self.deadline),'--',*command]
+                profile.python,'-I','-B','/run/sovite-native/relay.py','--deadline',str(self.execution.deadline),'--',*command]
             return await asyncio.create_subprocess_exec(*argv,cwd=self.home,env=env,
                 stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,limit=4*1024*1024+1)

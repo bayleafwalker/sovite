@@ -56,6 +56,9 @@ class Settings:
     repository_runtime_config: str | None = None
     collection_owner_enabled: bool = False
     collection_credentials: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
+    operator_recipes_scheduler_enabled: bool = False
+    operator_peer_scope_config_path: str | None = None
+    review_dispatch_runtime_config: str | None = None
 
     def __post_init__(self):
         if type(self.collection_owner_enabled) is not bool or not isinstance(self.collection_credentials, dict):
@@ -98,6 +101,14 @@ class Settings:
             for token in credentials
         ):
             raise ValueError("execution credentials must be unique and separate from other roles")
+        if type(self.operator_recipes_scheduler_enabled) is not bool:
+            raise ValueError("operator recipe scheduler setting must be boolean")
+        if self.operator_recipes_scheduler_enabled and self.hosting_envelope_path:
+            raise ValueError("Operator recipe scheduling requires a private installation")
+        if self.operator_peer_scope_config_path and self.hosting_envelope_path:
+            raise ValueError("Operator peer Job scope owner requires a private installation")
+        if self.review_dispatch_runtime_config and (self.hosting_envelope_path or self.embedded_worker or self.repository_worker_only):
+            raise ValueError("Review dispatch requires a dedicated private owner and worker")
         if self.setup_api_enabled and self.hosting_envelope_path:
             raise ValueError("The bounded setup API is local-only; hosted delegation is not qualified")
         if self.setup_api_enabled and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,159}", self.setup_installation_id):
@@ -167,6 +178,9 @@ class Settings:
             qualification_revoked_keys=json.loads(env.get("SOVITE_QUALIFICATION_REVOKED_KEYS", "[]")),
             display_name=env.get("SOVITE_DISPLAY_NAME", defaults.display_name),
             embedded_worker=truth("EMBEDDED_WORKER", False),
+            operator_recipes_scheduler_enabled=truth("OPERATOR_RECIPES_SCHEDULER_ENABLED", False),
+            operator_peer_scope_config_path=(env.get("SOVITE_OPERATOR_PEER_SCOPE_CONFIG") or None) if auth_role is None else None,
+            review_dispatch_runtime_config=env.get("SOVITE_REVIEW_DISPATCH_RUNTIME_CONFIG") or None,
             repository_worker_only=truth("REPOSITORY_WORKER_ONLY", False),
             max_request_bytes=int(env.get("SOVITE_MAX_REQUEST_BYTES", "65536")),
             compute_id=env.get("SOVITE_COMPUTE_ID", "local"),

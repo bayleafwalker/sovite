@@ -90,6 +90,7 @@
     "control": {
       "type": "object",
       "properties": {
+        "operatorRecipesSchedulerEnabled": {"type": "boolean"},
         "replicas": {
           "type": "integer",
           "minimum": 1,
@@ -113,13 +114,31 @@
     },
     "remoteWorker": {
       "type": "object",
-      "required": ["enabled", "controlUrl", "instanceId", "credentials"],
+      "required": [
+        "enabled",
+        "controlUrl",
+        "instanceId",
+        "credentials"
+      ],
       "properties": {
-        "enabled": {"type": "boolean"},
-        "controlUrl": {"type": "string", "pattern": "^$|^https://[^/?#@]+$"},
-        "instanceId": {"type": "string", "pattern": "^$|^[A-Za-z0-9_-]{1,64}$"},
-        "journalStorage": {"type": "string", "minLength": 1},
-        "journalStorageClass": {"type": "string"},
+        "enabled": {
+          "type": "boolean"
+        },
+        "controlUrl": {
+          "type": "string",
+          "pattern": "^$|^https://[^/?#@]+$"
+        },
+        "instanceId": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9_-]{1,64}$"
+        },
+        "journalStorage": {
+          "type": "string",
+          "minLength": 1
+        },
+        "journalStorageClass": {
+          "type": "string"
+        },
         "persistenceLabels": {
           "type": "object",
           "maxProperties": 32,
@@ -133,18 +152,37 @@
             "pattern": "^$|^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
           }
         },
-        "pollSeconds": {"type": "number", "minimum": 0.1, "maximum": 60},
-        "leaseSeconds": {"type": "number", "minimum": 1, "maximum": 3600},
-        "resources": {"$ref": "#/definitions/resources"},
+        "pollSeconds": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 60
+        },
+        "leaseSeconds": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "resources": {
+          "$ref": "#/definitions/resources"
+        },
         "credentials": {
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["env", "key"],
+            "required": [
+              "env",
+              "key"
+            ],
             "additionalProperties": false,
             "properties": {
-              "env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
-              "key": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,253}$"}
+              "env": {
+                "type": "string",
+                "pattern": "^[A-Z][A-Z0-9_]*$"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,253}$"
+              }
             }
           }
         }
@@ -304,8 +342,12 @@
           "type": "array",
           "items": {
             "oneOf": [
-              {"$ref": "#/definitions/networkPeer"},
-              {"$ref": "#/definitions/externalHostPeer"}
+              {
+                "$ref": "#/definitions/networkPeer"
+              },
+              {
+                "$ref": "#/definitions/externalHostPeer"
+              }
             ]
           }
         }
@@ -394,6 +436,42 @@
           ]
         }
       }
+    },
+    "nativePermit": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "harnessTokenSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "permitTokenSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "harnessTlsSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "harnessTrustSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ownerTlsSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ownerTrustSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verifierImage": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     }
   },
   "definitions": {
@@ -430,8 +508,12 @@
     "resources": {
       "type": "object",
       "properties": {
-        "requests": {"type": "object"},
-        "limits": {"type": "object"}
+        "requests": {
+          "type": "object"
+        },
+        "limits": {
+          "type": "object"
+        }
       }
     },
     "upstream": {

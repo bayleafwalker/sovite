@@ -47,7 +47,12 @@ class ExecutionOutcomeUnknown(ExecutionClientError):
 
 
 class ExecutionLookupNotFound(ExecutionClientError):
-    """No journal row is visible yet; this does not settle a prior mutation."""
+    """No journal row is visible yet; this does not settle a prior mutation.
+
+    One exception to not replaying: a restarted worker sends a pull that
+    captured no job again under its original key, which the owner serializes
+    and deduplicates.
+    """
 
     def __init__(self, instance_id: str, operation_id: str):
         self.instance_id = instance_id

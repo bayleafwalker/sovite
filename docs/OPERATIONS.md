@@ -65,6 +65,46 @@ For an existing installation, add the workspace overlay to the saved overlay lis
 
 The console port is bound to loopback by default. Put a private TLS gateway in front of it for remote access, set the exact public origin and enable secure cookies. The Compose network arrangement is useful isolation between services; it is not advertised as the same evidence as a qualified cluster's Cilium/DNS policy.
 
+### Optional native Claude and OpenCode tool images
+
+The Dockerfile also supports the explicit `native-claude` and `native-opencode`
+worker image targets. They consume one independently reviewed Nix tool-only
+OCI supply image pinned by its complete repository digest. The tool supply
+must include the Nix store closure, `/bin/sovite-native-tool`, and
+`/share/sovite/native-tool-supply.json` using `sovite.native-tool-supply/v1`.
+The manifest binds the exact harness kind, version, Nix package root, executable
+and raw ELF payload paths and SHA-256 digests, and the closure registration
+SHA-256 reference. The build independently hashes the installed executable and
+payload, validates the source link and package layout, and retains the manifest.
+The OCI digest binds the complete input image. Review the Nix closure and its
+registration evidence with the supply artifact before choosing that digest.
+
+For example, set `NATIVE_TOOL_IMAGE` to the independently reviewed digest-pinned
+supply and `NATIVE_TOOL_VERSION` to its exact version. Preflight the reference
+before starting Docker's image resolver, then build the matching target.
+
+```bash
+python3 deploy/native_tool_supply.py validate-image "$NATIVE_TOOL_IMAGE" &&
+  docker build --target native-claude \
+  --build-arg NATIVE_TOOL_IMAGE="$NATIVE_TOOL_IMAGE" \
+  --build-arg NATIVE_TOOL_VERSION="$NATIVE_TOOL_VERSION" \
+  --tag sovite-native-claude:reviewed .
+```
+
+Use `--target native-opencode` with the separately reviewed OpenCode supply.
+Each build installs only its own command (`claude` or `opencode`) and verifies
+its exact version with a fresh temporary home, an explicit environment, no
+account credential, and build-time network disabled. The resulting image runs
+as the existing platform UID and carries the supply image/version labels and
+manifest at `/usr/local/share/sovite/native-tool-supply.json`.
+Deploy it through the existing fixed `sovite.harness_api:create_app` recipient
+configuration for the corresponding harness kind. Its readiness endpoint
+checks the binary and fixed configuration. Account enrollment, provider
+requests, workspace access, native permit revocation and guest/supervisor
+isolation all require independent deployment qualification before production
+use. The default runtime and native Codex stages do not depend on these
+optional supply stages.
+
 ## Provision Kubernetes
 
 Use `config/platform.kubernetes.yaml` with `deploy/examples/reference-values.yaml` for the complete reference profile. The reference enables the isolated native service and namespaced Kubernetes diagnostics. The site's values must supply the actual API server CIDRs, published control/native image references, private HTTPS origin, gateway selectors and storage classes where necessary. The empty API CIDR list intentionally fails rendering until the target is bound; the installer never guesses a production API address or grants cluster-admin.
@@ -261,6 +301,57 @@ Model outages leave authorized jobs queued or retrying according to their grant.
 `health/live` checks the API process; `health/ready` checks database and artifact access. Neither endpoint certifies model quality, GPU placement or information-flow policy. `/metrics` is unauthenticated Prometheus text for in-cluster scraping. It reports numbers only: whether qualification is required, whether the active generation is qualified, the effective evidence/record/issuer deadline (`sovite_qualification_expiry_timestamp_seconds`, 0 when none or no absolute deadline), and whether that current record has an absolute deadline (`sovite_qualification_time_bounded`) and the healthy worker count. Alert on `sovite_qualified == 0` whenever qualification is required. Alert before expiry only when `sovite_qualification_time_bounded == 1`: expired evidence, records or issuer keys refuse new work and block queued tasks at dispatch. Allow scrapers with `networkPolicy.metricsScrapers` and keep `/metrics` off public routes. Use the console's worker, queue, inhibit, qualification and audit views to distinguish readiness from authorization.
 
 `installation.py down` removes Compose services and networks while keeping named volumes. Do not use volume deletion as routine shutdown. Helm-managed stateful claims and the explicitly retained model/native claims require an intentional retention decision when uninstalling. To remove an unneeded component later, update its package bindings and grants, drain/inhibit its jobs, export retained state and then remove its deployment. The platform contracts and private artifacts remain inspectable outside the UI.
+
+## Inference caller attribution and prefix observations
+
+The model-facing transports emit stable diagnostic `User-Agent` labels. Use
+these labels to aggregate requests at the serving boundary without retaining
+prompt, tool or response bodies.
+
+| Transport | User-Agent |
+| --- | --- |
+| Bounded tool agent, including operator-peer catalog and chat requests | `sovite-platform/tool-agent` |
+| Direct native Responses request | `sovite-platform/native-responses` |
+| Model connector helper to the installed engine | `sovite-platform/model-connector` |
+| OpenCode Go provider paths | `sovite-platform/opencode-go` |
+
+The emitting transport supplies its declared label. A separately managed relay
+may supply its own boundary label. Preserve unknown caller counts when logs
+cannot identify the original transport. Labels are self-declared telemetry.
+Admission continues to require the installed model destination, identity and
+current authority checks. Measure a bounded interval of normal
+workload traffic and keep commissioning, synthetic exercises and scheduled
+qualification traffic distinct from it. Record the observed deployed image and
+source revision alongside coverage. A successful synthetic request cannot
+establish deployed application coverage.
+
+The bounded tool-agent continuation appends assistant/tool messages to the
+existing conversation and reuses the tool declarations. Direct native
+Responses preserves the initial input prefix, instructions and tools supplied
+by its caller. These wire properties support prefix-cache reuse. Actual cache
+reuse and token accounting depend on the qualified serving arrangement and
+must be observed separately from transport acceptance.
+
+The following synthetic wire checks cover the transport labels, continuation
+prefix and connector forwarding boundaries. They use local fixtures and
+synthetic credentials.
+
+```sh
+python -m pytest -q \
+  tests/test_operator_peer_identity.py::test_tool_turn_keeps_stable_prefix_and_caller_label \
+  tests/test_native_responses.py::test_direct_responses_preserves_input_prefix_and_caller_label \
+  tests/test_connector_helper.py::test_helper_tls_mtls_EXACT_BINDING_stream_boundaries_and_no_payload_logging \
+  tests/test_opencode_go_responses.py::test_go_direct_transport_uses_only_fixed_service_and_stable_actual_job_header
+```
+
+A release containing the change must pass the canonical main push CI defined in
+`.github/workflows/ci.yaml`. The immutable version-tag publication workflow
+independently checks the exact main commit, all six CI jobs, reproducible source
+and wheel builds, locked installation and artifact integrity before attesting
+and publishing. A local fixture pass is development evidence. Use the reviewed
+release's immutable image/package identity and fresh owner runtime qualification
+when changing an installed deployment. Keep native supervisor and model-peer
+qualification in force.
 
 ## Observed distribution validation
 
@@ -657,6 +748,26 @@ The database remains at schema 7. Source tests and release packaging do not
 establish deployment, a separate native VM, model qualification, or production
 serving. Existing schema migration and rollback requirements still apply.
 
+### Candidate 0.1.26
+
+This candidate adds durable route preferences and exact structured release
+selection, operator recipe validation and idempotent trigger admission, scoped
+private review packets, private owner dispatch coordination, and private
+interactive session lifecycle intent and projection. An uncomposed authority
+refuses new effects or attachment. See the [private owner dispatch design](private-owner-dispatch.md)
+and [interactive session verification](../verification/interactive-sessions/README.md).
+
+The database requires explicit schema 10 migration. The
+[synthetic schema 6 to 10 restore exercise](qualification/sovite-v6-to-v10-synthetic-fixture.md)
+retained prior Jobs, artifact digests and audit history. Before an installed
+migration, qualify a coherent backup and restore of that installation's real
+state. The older runtime refuses the newer schema; rollback uses its coherent
+restored state pair. The [native recipient chart profile](../deploy/helm/sovite/NATIVE_PERMIT.md)
+is limited to disposable development C0 qualification until independently
+separated command execution and credential boundaries are commissioned. Route
+preferences, provider observations and the source release do not activate any
+new dispatch authority.
+
 ### Repository execution host composition
 
 The optional [installed repository runtime](repository-runtime.md) connects a
@@ -717,3 +828,135 @@ evidence for that exact binding or keep admission held. Signing/importing
 records never clears recovery inhibits or resolves uncertain worker effects.
 Application rollout, issuer/key management and any real signing remain
 separately authorized operational work.
+
+
+### Candidate 0.1.27
+
+The integrated candidate includes timed route cohorts, signed scoped provider
+observations, the opt-in Vuoro budget transport, standalone independent model
+witness launchers and the bounded private Castle recipient protocol. Each
+external authority must be explicitly installed and independently qualified.
+The ordinary private control and worker startup remains independent of these
+optional authority components. Release archives carry source and chart version
+0.1.27; site commissioning requires immutable image pins and the reviewed
+installation-specific configuration.
+
+### Candidate 0.1.28
+
+The optional Keep owner supports durable material receipts and the separately
+enrolled Garage S3 backend with immutable, serialized owner write intents.
+The standalone route evidence attestor verifies separately signed qualification,
+entitlement and pricing facts before issuing complete scoped snapshots. The
+optional budget-dispatch transport binds each request to the exact independently
+enrolled scope and authenticates the dedicated Cloud adjunct. See
+`docs/operations/keep-owner.md` and `docs/private-owner-dispatch.md` for the
+configuration and operational qualification requirements.
+
+### Candidate 0.1.29
+
+The standalone OpenCode catalog collector can combine an actual bounded
+credential-free inventory or separately signed reviewed catalog evidence
+with an independent positive account entitlement assertion. It supplies
+signed route attestor facts for an explicit enrollment and expiry. See
+`docs/private-owner-dispatch.md` for the operational qualification.
+
+### Attested source releases
+
+Future version tags use the repository's `publish-release.yaml` workflow.
+The workflow requires the exact tagged commit on canonical main and all six
+CI jobs to pass. Two independent tracked-source builds must produce the same
+source archive and wheel, and an isolated locked installation must pass.
+The source manifest and wheel RECORD are independently verified, and the
+workflow attests the four release assets before publication. A retry of an
+incomplete draft verifies every existing asset and uploads only missing
+assets. A published release or mismatched draft requires operator review.
+
+Before creating a new version tag, the repository owner enables GitHub's
+immutable releases setting and confirms its status with an administrator
+credential. The settings endpoint requires Administration read access. The
+publication workflow retains its existing scoped token permissions.
+
+```sh
+gh api repos/bayleafwalker/sovite/immutable-releases --jq .enabled
+```
+
+Require `true` before tagging. The publisher checks the public remote tag
+against the release commit before publication. After publication it requires
+GitHub's `isImmutable` field to be true and checks the published tag, marker,
+exact asset inventory and remote tag commit again. A failed post-publication
+verification requires owner investigation. Preserve the existing release and
+tag. Use a new version for a corrected release. See the [GitHub immutable
+release documentation](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
+
+### Candidate 0.1.30
+
+The optional private [direct C0 session owner](operations/direct-c0.md) supports
+fixed synthetic session admission, scoped leases and restart-safe occurrence
+replay, with protected input receipt issuance and an independently checked close.
+Use the enrolled installation profile and a separate protected owner store.
+Optional native Claude and OpenCode build targets consume the reviewed
+digest-pinned Nix tool supplies. Tool supply checks establish executable
+identity and readiness; provider access and separate guest credentials require
+site qualification.
+
+### Candidate 0.1.31
+
+Use the [remote operations console CLI](operations/remote-console.md) with
+the same private HTTPS owner and exact revision-bound requests as the browser.
+The optional separate-container native recipient profile holds the TLS key
+and check-only owner permit token outside the recipient container. The
+[guest boundary design](native-recipient-guest-boundary.md) identifies the
+remaining separate guest, ledger and provider-account isolation qualification.
+
+### Candidate 0.1.32
+
+The optional fixed C0 Castle SIG guest route uses the reviewed Sandbox
+controller and exact template, pool, claim, runtime and Pod identity. See
+[Castle recipient operations](operations/castle-recipient.md) for qualification
+and the independent absence and expiry boundaries. The Routes editor now
+supports a provider preference with stable harness kinds and model destination
+boundary plus latest-qualified family/class selection. Typed review packet
+admission can compose a dedicated [private owner dispatcher](private-owner-dispatch.md)
+with exact independently enrolled Work proof, budget and route evidence. The
+new proof client is source-compatible with the separately qualified scoped
+owner endpoint; installed owner enrollment and actual worker/provider
+qualification determine live availability.
+
+### Candidate 0.1.33: scheduled private review owner runtime
+
+A private installation can explicitly set `SOVITE_REVIEW_DISPATCH_RUNTIME_CONFIG` for `sovite serve` and a dedicated `sovite worker`. The control process admits the typed review packet and returns the ordinary immutable recipe receipt. The trusted owner-side worker polls only exact enrolled occurrences, claims the occurrence-specific lease, durably marks the original budget reservation, and checks current Work, route and local lease authority before provider boundaries and result release. An uncertain started attempt is held for reconciliation; neither the ordinary worker nor a restarted scoped worker may replay it. Expired routed leases retire through the dedicated recovery scope, including a removed enrollment's historical Job.
+
+The owner file must be a regular, owner-readable-only file with an absolute path, and must be replaced atomically by the trusted owner when adding or withdrawing enrollments. On each proof and resource credential read the runtime revalidates the exact current entry. The control process and worker reload added entries without restarting. The existing active generation, recipe identity, Work receipt, budget scope and route evidence remain independently authoritative. This file must be materialized as an owner-owned file (for example by the private site's credential staging procedure); directly mounted symlinks are refused.
+
+A static private runtime with an empty occurrence array can capture validated
+enrollment intents before the independent issuer publishes actual Work proof.
+The local owner observation command `sovite review-enrollment-intents` provides
+a bounded digest-only handoff. See [durable enrollment intent](private-owner-dispatch.md#durable-enrollment-intent)
+for the exact observation schema and issuer lifecycle.
+
+The closed `sovite.private-review-runtime/v1` document contains `schema`, `policy_id`, `enrollment`, `route_evidence` and `occurrences` (0–256, with a 512 KiB file bound). The enrollment contains exactly `recipe_id`, `caller`, `workspace_id`, `repository_id`. The route evidence enrollment contains `issuer_id`, `public_key_pem`, `grant_ids`, `max_ttl_seconds`. Every occurrence has the following members.
+
+- `occurrence`: the authenticated `OwnerOccurrenceProof` fields for the exact canonical recipe packet/task. It includes the owner-issued `budget_dispatch_scope_digest`.
+- `work`: the remote principal, OAuth client and grant, principal epoch, lease generation and exact run invocation receipt digest (`remote_principal_id`, `remote_client_id`, `remote_grant_id`, `principal_epoch`, `lease_generation`, `run_receipt_digest`).
+- `budget_scope`: the independently enrolled `BudgetDispatchScope` document, including the exact Work principal, lease, invocation and budget identity.
+- `budget`: exact installed `grant_id`, billing `provider` and `route`, HTTPS resource, environment and OAuth issuer, access-token verification key (`access_token_key_pem`, `access_token_key_id`), absolute `access_token_path`, `ca_pem`, and `catalog_revision`. The access token is read from the separate owner file only after checking current enrollment and its signed JWT claims.
+- `record_key`: the exact `dispatch_occ_` key derived by the typed occurrence admission contract, and `policy_route_id` for the reviewed candidate. The context resolver confirms the persisted lineage, selected candidate and original reserve/mark operation key before sending any effect request.
+- `evidence_path`: absolute owner-only path to the independently signed complete route evidence envelope (`sovite.owner-route-evidence/v1`). Revocation or replacement is verified by the existing monotonic evidence store before claim and before each live provider boundary.
+
+The trusted owner-side process has owner-database and scoped resource access. Its reviewed production execution profile permits only a single no-tools enforced operator-peer call into the separately isolated private inference service. Development demo fixtures are synthetic. Broader native or tool execution requires its own Castle recipient boundary.
+
+The runtime requires the independently deployed scoped Work proof endpoint and actual owner enrollment, a current matching signed attestor snapshot, and current budget owner resource token. The C3 operator-peer model additionally requires the separately enrolled host-root witness before inference. Ordinary, collector and preview credentials cannot mint these owner facts. The coordinator's route preference rules remain the adjustable operator controls. Automatic creation of fresh correlated Work enrollments from new event/daily packets is a separate owner integration; this runtime consumes already reviewed, current enrollments and their independently issued resource credentials.
+
+### Candidate 0.1.34: independent Work issuer
+
+The optional independent review Work issuer consumes an exact pending
+occurrence intent plus an owner-reviewed, time-bounded call approval. It
+journals each narrowly scoped task creation, run registration and Work lease
+claim before the owner call, verifies the exact item revision and release
+basis, and reconciles uncertain responses through the same operation key.
+Heartbeats retain the original lease identity. See
+[private owner dispatch](private-owner-dispatch.md) for the separate issuer
+configuration and enrollment requirements. Provider and model authority remains
+with the qualified dispatcher and budget owner. The program census implementation
+is available for offline reconciliation fixtures; the production gate remains
+disabled until the real custody and reconciliation prerequisites pass.

@@ -1,0 +1,179 @@
+"""Remote operations console client using the same authenticated owner API as the UI."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from .control_client import ControlError, _client, role_token, target_from_env
+from .hosting import bounded_json
+
+MAX_BODY = 256 * 1024
+MAX_RESPONSE = 2 * 1024 * 1024
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}")
+OWNER_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+@dataclass(frozen=True)
+class Operation:
+    method: str
+    path: str
+    description: str
+    request: bool = False
+    limit: int | None = None
+    status: int = 200
+
+
+OPERATIONS = {
+    "overview": Operation("GET", "/api/overview", "Read installation generation, health and counts"),
+    "catalog": Operation("GET", "/api/catalog", "Read the installed model, harness and target catalog"),
+    "grants": Operation("GET", "/api/grants", "Read installed grants and their current inhibits"),
+    "deployments": Operation("GET", "/api/deployments", "Read configuration deployment history"),
+    "receipts": Operation("GET", "/api/receipts", "List receipt state and related jobs", limit=500),
+    "audit": Operation("GET", "/api/audit", "Read owner audit history and verification", limit=1000),
+    "jobs": Operation("GET", "/api/jobs", "List recent jobs", limit=500),
+    "job": Operation("GET", "/api/jobs/{id}", "Read one job and its attempt history"),
+    "job-cancel": Operation("POST", "/api/jobs/{id}/cancel", "Request cancellation of an exact job"),
+    "recipes": Operation("GET", "/api/operator-recipes", "List installed recipes and their occurrences"),
+    "recipe-preview": Operation("POST", "/api/operator-recipes/validate", "Preview a recipe definition", request=True),
+    "recipe-run": Operation("POST", "/api/operator-recipes/{id}/occurrences", "Admit an exact recipe occurrence", request=True, status=201),
+    "recipe-pause": Operation("POST", "/api/operator-recipes/{id}/pause", "Pause the exact recipe revision", request=True),
+    "recipe-resume": Operation("POST", "/api/operator-recipes/{id}/resume", "Resume the exact recipe revision", request=True),
+    "route-policies": Operation("GET", "/api/route-policies", "List saved route policies", limit=100),
+    "route-policy": Operation("GET", "/api/route-policies/{id}", "Read a saved route policy"),
+    "route-policy-revision": Operation("GET", "/api/route-policies/{id}/revisions/{revision}", "Read one exact historical route policy revision"),
+    "route-policy-history": Operation("GET", "/api/route-policies/{id}/revisions", "List route policy revisions", limit=100),
+    "route-policy-save": Operation("PUT", "/api/route-policies/{id}", "Compare and save a route policy revision", request=True),
+    "route-preview": Operation("POST", "/api/route-policy/preview", "Preview an unsaved route policy", request=True),
+    "route-policy-preview": Operation("POST", "/api/route-policies/{id}/preview", "Preview a saved route policy revision", request=True),
+    "sessions": Operation("GET", "/api/interactive-sessions", "List managed sessions", limit=100),
+    "session-capability": Operation("GET", "/api/interactive-sessions/capability", "Inspect available session capabilities and direct occurrence"),
+    "session": Operation("GET", "/api/interactive-sessions/{id}", "Read exact managed session state"),
+    "session-open": Operation("POST", "/api/interactive-sessions", "Open on an existing authorized job", request=True),
+    "session-start": Operation("POST", "/api/interactive-sessions/direct-c0", "Start a fixed synthetic direct C0 session", request=True),
+    "session-resume-start": Operation("POST", "/api/interactive-sessions/direct-c0/resume", "Resume an existing direct C0 admission", request=True),
+    "session-input": Operation("POST", "/api/interactive-sessions/{id}/fixture-input", "Issue an owner-controlled synthetic input receipt", request=True),
+    "session-transition": Operation("POST", "/api/interactive-sessions/{id}/transition", "Perform a revision-bound session operation", request=True),
+    "session-reconcile": Operation("POST", "/api/interactive-sessions/{id}/reconcile", "Reconcile one previously admitted operation", request=True),
+}
+
+
+def add_parser(commands):
+    command = commands.add_parser("ops", help="Operate a remote HTTPS owner console",
+                                  description="Read or change the same authorized owner state as the web console.")
+    actions = command.add_subparsers(dest="ops_action", required=True, metavar="ACTION")
+    for name, operation in OPERATIONS.items():
+        action = actions.add_parser(name, help=operation.description, description=operation.description)
+        if "{id}" in operation.path:
+            action.add_argument("identity", metavar="ID")
+        if "{revision}" in operation.path:
+            action.add_argument("revision", metavar="SHA256")
+        if operation.request:
+            action.add_argument("--request", required=True, type=Path, metavar="JSON",
+                                help="Exact owner API request document, including revision and idempotency fields")
+        if operation.limit is not None:
+            action.add_argument("--limit", type=int, default=min(100, operation.limit), metavar="N")
+        if name == "route-policies":
+            action.add_argument("--after", metavar="ID")
+        if name == "route-policy-history":
+            action.add_argument("--from-revision", metavar="SHA256")
+
+
+def identifier(value):
+    if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+        raise ControlError("Operation requires a valid owner identifier")
+    return value
+
+
+def request_body(path):
+    try:
+        with path.open("rb") as stream:
+            value = bounded_json(stream.read(MAX_BODY + 1), MAX_BODY)
+        if not isinstance(value, dict):
+            raise ValueError("request shape")
+        body = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        if len(body) > MAX_BODY:
+            raise ValueError("request size")
+        return body
+    except (OSError, ValueError, RecursionError, UnicodeError):
+        raise ControlError("Request must be a readable, bounded JSON object with unique keys") from None
+
+
+def read_response(response):
+    encoding = (response.headers.get("content-encoding") or "").strip().lower()
+    if encoding not in {"", "identity"}:
+        raise ControlError("Owner response uses an unsupported content encoding")
+    declared = response.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_RESPONSE:
+        raise ControlError("Owner response exceeds the 2 MiB limit")
+    data = bytearray()
+    for chunk in response.iter_bytes():
+        data.extend(chunk)
+        if len(data) > MAX_RESPONSE:
+            raise ControlError("Owner response exceeds the 2 MiB limit")
+    try:
+        value = bounded_json(bytes(data), MAX_RESPONSE)
+        if (not isinstance(value, dict)
+                or (response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json")):
+            raise ValueError("response shape")
+        # Reject numeric overflow as well as named JSON constants.
+        json.dumps(value, allow_nan=False)
+        return value
+    except (ValueError, RecursionError, UnicodeError):
+        raise ControlError("Owner returned an invalid JSON object") from None
+
+
+def execute(args, env=None, transport=None):
+    env = os.environ if env is None else env
+    operation = OPERATIONS[args.ops_action]
+    path = operation.path
+    if "{id}" in path:
+        path = path.replace("{id}", identifier(args.identity))
+    if "{revision}" in path:
+        from .control_client import validated_generation
+        path = path.replace("{revision}", validated_generation(args.revision))
+    params = {}
+    if operation.limit is not None:
+        if not 1 <= args.limit <= operation.limit:
+            raise ControlError(f"Limit must be between 1 and {operation.limit}")
+        params["limit"] = args.limit
+    if getattr(args, "after", None):
+        params["after"] = identifier(args.after)
+    if getattr(args, "from_revision", None):
+        from .control_client import validated_generation
+        params["from_revision"] = validated_generation(args.from_revision)
+    body = request_body(args.request) if operation.request else None
+    target = target_from_env(env)
+    token = role_token(env, "SOVITE_OPERATOR_TOKEN")
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "identity"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        with _client(verify=target.verify, transport=transport) as client:
+            with client.stream(operation.method, target.origin + path, params=params, headers=headers, content=body) as response:
+                if response.status_code != operation.status:
+                    code = None
+                    try:
+                        detail = read_response(response).get("detail")
+                        value = detail.get("code") if isinstance(detail, dict) else None
+                        if isinstance(value, str) and OWNER_CODE.fullmatch(value) and value != token:
+                            code = value
+                    except ControlError:
+                        pass
+                    suffix = f" ({code})" if code else ""
+                    raise ControlError(f"Owner returned HTTP {response.status_code}{suffix}")
+                try:
+                    return read_response(response)
+                except ControlError:
+                    if operation.method != "GET":
+                        raise ControlError("Operation response could not be verified. Inspect owner state before repeating the same request.") from None
+                    raise
+    except (httpx.HTTPError, OSError):
+        if operation.method != "GET":
+            raise ControlError("Operation outcome is unconfirmed. Inspect owner state before repeating the same request.") from None
+        raise ControlError("Owner read did not complete") from None

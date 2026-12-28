@@ -70,6 +70,12 @@ spec:
     matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: control}
   policyTypes: [Ingress]
   ingress:
+    {{- if .Values.nativePermit.enabled }}
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: native-harness}
+      ports: [{protocol: TCP, port: 8443}]
+    {{- end }}
     - from:
         - namespaceSelector: {{ toYaml .Values.networkPolicy.controlIngress.namespaceSelector | nindent 12 }}
           podSelector: {{ toYaml .Values.networkPolicy.controlIngress.podSelector | nindent 12 }}
@@ -138,7 +144,11 @@ spec:
     - to:
         - podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: native-harness}
+      {{- if .Values.nativePermit.enabled }}
+      ports: [{protocol: TCP, port: 8443}]
+      {{- else }}
       ports: [{protocol: TCP, port: 8090}]
+      {{- end }}
     {{- if .Values.kubernetesTools.enabled }}
     - to:
         {{- range .Values.kubernetesTools.apiServerCIDRs }}
@@ -173,16 +183,26 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: worker}
-        {{- if .Values.remoteWorker.enabled }}
+        {{- if and .Values.remoteWorker.enabled (not .Values.nativePermit.enabled) }}
         - podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: remote-worker}
         {{- end }}
+      {{- if .Values.nativePermit.enabled }}
+      ports: [{protocol: TCP, port: 8443}]
+      {{- else }}
       ports: [{protocol: TCP, port: 8090}]
+      {{- end }}
   egress:
     - to:
         - podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: ollama}
       ports: [{protocol: TCP, port: 11434}]
+    {{- if .Values.nativePermit.enabled }}
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, sovite.component: control}
+      ports: [{protocol: TCP, port: 8443}]
+    {{- end }}
 {{- if .Values.networkPolicy.toolPeers }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -261,6 +281,9 @@ spec:
             dns:
               {{- range $service := list "postgres" "garage" "ollama" "native-harness" }}
               - matchName: {{ printf "%s-%s.%s.svc.%s" $name $service $.Release.Namespace $.Values.networkPolicy.clusterDomain | quote }}
+              {{- end }}
+              {{- if .Values.nativePermit.enabled }}
+              - matchName: {{ printf "%s-control.%s.svc.%s" $name $.Release.Namespace $.Values.networkPolicy.clusterDomain | quote }}
               {{- end }}
               {{- range .Values.networkPolicy.extraDnsNames }}
               - matchName: {{ . | quote }}

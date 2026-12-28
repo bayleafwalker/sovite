@@ -17,3 +17,35 @@ body.dialog-open{overflow:hidden}.connection-brand{color:var(--ink);padding:0 0 
 .two-columns>.panel+.panel{margin-top:0}.topbar .mobile-toggle{display:none}.sidebar .brand-sub{font-size:8px;letter-spacing:1.4px}.identity-sub{line-height:1.45}
 @media(max-width:740px){.topbar .mobile-toggle{display:inline-flex}}
 .table-wrap{position:relative}
+
+/* Route preview follows the operator console's existing tokens and form controls. */
+.route-editor-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:20px;align-items:start}
+.route-editor-grid>.panel+.panel{margin-top:0}
+.route-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.route-inline select{min-width:0;flex:1 1 175px;width:auto}
+.route-order{list-style:none;padding:0;margin:16px 0 0;max-height:430px;overflow:auto;scrollbar-width:thin}
+.route-order li{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:11px;align-items:start;padding:13px 0;border-top:1px solid var(--line)}
+.route-number{font-variant-numeric:tabular-nums;font-weight:600;color:var(--accent);width:24px;text-align:center;padding-top:1px}
+.route-order-text{font-size:12px;min-width:0}.route-order-actions{display:flex;gap:2px;align-items:center}
+.route-order-actions .icon-button{padding:5px}.route-window{font-size:10px;color:var(--muted);margin-top:6px;line-height:1.55}
+.route-options>summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--ink)}.route-option-form{margin-top:16px}
+.route-option-form .form-field{margin-bottom:13px}.route-option-form .form-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.route-option-form .form-row .form-field{min-width:0}.route-option-form input[type="datetime-local"]{min-width:0;padding:8px;font-size:11px}
+.route-help{font-size:11px;color:var(--muted);margin-bottom:12px}.route-json.mono{font-family:var(--mono);font-size:11px;min-height:320px;line-height:1.65;tab-size:2}
+.route-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}.route-file{margin-top:20px}.route-file input[type="file"]{padding:7px 10px;font-size:11px}
+.route-generation{font-size:11px;line-height:1.6;overflow-wrap:anywhere}.route-snapshot{display:flex;gap:15px;align-items:flex-start;justify-content:space-between;font-size:11px;margin-bottom:12px;overflow-wrap:anywhere}
+.route-results-table td{vertical-align:top}.route-results-table td:nth-child(2){min-width:175px}.route-results-table td:nth-child(4){min-width:230px}
+.route-observation-states{display:flex;flex-direction:column;align-items:flex-start;gap:4px;font-size:11px;margin:6px 0}.route-observation-states>span{display:flex;align-items:center;gap:6px}
+@media(max-width:1100px){.route-editor-grid{grid-template-columns:1fr}.route-order{max-height:360px}.route-json.mono{min-height:280px}}
+@media(max-width:440px){.route-order li{grid-template-columns:auto minmax(0,1fr)}.route-order-actions{grid-column:2}.route-option-form .form-row{grid-template-columns:1fr}.route-snapshot{flex-direction:column;gap:6px}}
+
+.route-policy-storage .route-inline input,.route-policy-storage .route-inline select{min-width:0;flex:1 1 190px;width:auto}
+.route-policy-storage .form-field{margin-bottom:13px}.route-saved-status{border-top:1px solid var(--line);padding:12px 0 0;font-size:12px;line-height:1.55}.route-history{margin-top:14px}.route-saved-status+.button{margin-top:10px}
+
+.route-saved-status .row-subtitle{max-width:none}.route-generation+.boundary-note{margin-top:8px}
+
+.route-recipe-checkbox{display:flex;align-items:center;gap:8px;font-size:12px;padding:8px 0}.route-recipe-checkbox input{margin:0;accent-color:var(--accent)}
+
+/* Private session lifecycle actions use the existing control and state styles. */
+.session-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.session-operation-note span{min-width:0;overflow-wrap:anywhere}

@@ -15,7 +15,9 @@ from decimal import Decimal
 from sqlalchemy import or_, select
 
 from .db import Job
-from .repository_runs import _timestamp, expected_preview_id, validate_run_packet
+from .adapters import RuntimeFailure
+from .provider_effects import committed
+from .repository_runs import _timestamp, expected_preview_id, ledger_projections, validate_run_packet
 from .service import PlatformError
 from . import output_contracts as outputs
 from .flow import class_ranks
@@ -24,6 +26,13 @@ from .flow import class_ranks
 def _need(condition, code="repository_repair_unavailable"):
     if not condition:
         raise PlatformError(code, "The repository repair does not match current owner authority", 409)
+
+
+def _ledger_calls(session, job):
+    try:
+        return ledger_projections(session, job)
+    except RuntimeFailure:
+        _need(False, "repository_repair_usage_unknown")
 
 
 def _digest(value):
@@ -133,12 +142,14 @@ def admit(platform, session, run, caller, recipe, task):
     usage = Decimal(0)
     for row in chain:
         current = row.resolved["repository_run"]
-        _need(not current.get("active_slots") and all(r.get("state") == "settled"
+        calls = _ledger_calls(session, row)
+        _need(all(item.reservation_state == "settled" for item in calls)
+              and not current.get("active_slots") and all(r.get("state") == "settled"
                                                      for r in current.get("budget_reservations", [])),
               "repository_repair_usage_unknown")
         cost = current.get("usage_usd")
         _need(type(cost) in {int, float} and math.isfinite(cost) and cost >= 0)
-        usage += Decimal(str(cost))
+        usage += Decimal(str(cost)) + Decimal(sum(committed(item, "usd") for item in calls)) / 1_000_000
     _need(usage + Decimal(str(run["max_cost_usd"])) <= Decimal(str(root_run["max_cost_usd"])),
           "repository_repair_budget_exceeded")
     platform.authorize_existing_job(session, parent, purpose="observe")

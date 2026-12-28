@@ -130,9 +130,118 @@ jobs:
           tests/test_resource_gateway_service.py tests/test_migrations.py
           tests/test_schema_verification.py tests/test_collection_schema.py
           tests/test_program_ledger_migration.py tests/test_program_ledger_v8_oracle.py
-          tests/test_program_ledger_transactions.py tests/test_program_ledger_unavailable.py
+          tests/test_program_ledger_transactions.py tests/test_program_work_ledger.py tests/test_provider_effects.py tests/test_provider_gate_gateway.py tests/test_run_spend.py tests/test_program_ledger_unavailable.py
           tests/test_census_report.py
+          tests/test_program_census_core.py
           tests/test_collection_identity.py tests/test_collection_transaction.py
           tests/test_collection_owner_cancel.py tests/test_collection_owner_lifecycle.py
           tests/test_collection_owner_api.py tests/test_collection_owner_postgresql.py
           -q -o faulthandler_timeout=60
+
+  execution-owner-postgresql:
+    # The unit job has no database service, so it skips every PostgreSQL case.
+    # These are the lease, recovery and schema oracle suites that need one.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16.14
+        env:
+          POSTGRES_PASSWORD: execution-fixture-only
+        # test_expired_owner_locking accepts only this port; the ledger oracles
+        # accept only a Unix socket under /tmp.
+        ports: ['55439:5432']
+        volumes: ['/tmp/sovite-execution-pg:/var/run/postgresql']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    env:
+      SOVITE_TEST_POSTGRES_URL: postgresql+psycopg://sovite_resource_test:execution-fixture-only@/sovite_resource_test?host=/tmp/sovite-execution-pg
+      SOVITE_EXPIRED_OWNER_TEST_POSTGRES_URL: postgresql+psycopg://sovite:sovite-test-only@127.0.0.1:55439/sovite_test
+      SOVITE_EXECUTION_REQUIRE_PG: '1'
+      SOVITE_LEDGER_SCHEMA_REQUIRE_PG: '1'
+      SOVITE_RESOURCE_REQUIRE_PG: '1'
+      SOVITE_TEST_KEEP_GARAGE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.lock && pip install -e '.[test]'
+      - name: Pull exact disposable Keep storage fixture
+        run: docker pull dxflrs/garage:v2.5.0@sha256:677e5b758e4425a325b811c425c026bf35a4bf42f7ddbaa773de3f4fd779a5a5
+      - name: Create unprivileged disposable owners
+        run: |
+          python - <<'PYSETUP'
+          import psycopg
+          with psycopg.connect('host=127.0.0.1 port=55439 dbname=postgres user=postgres password=execution-fixture-only',autocommit=True) as connection:
+              for role,password,database in (('sovite_resource_test','execution-fixture-only','sovite_resource_test'),
+                                             ('sovite','sovite-test-only','sovite_test')):
+                  connection.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+                  connection.execute(f"CREATE DATABASE {database} OWNER {role}")
+                  connection.execute(f"COMMENT ON DATABASE {database} IS 'sovite:disposable-execution-owner-test'")
+          PYSETUP
+      - run: >-
+          python -m pytest
+          tests/test_execution_leases.py tests/test_execution_lease_regressions.py
+          tests/test_execution_lease_final_lock.py tests/test_execution_lease_current_main.py
+          tests/test_worker_remote_boundary.py tests/test_remote_execution_races.py tests/test_remote_execution_guards.py
+          tests/test_expired_owner_locking.py tests/test_expired_owner_recovery.py
+          tests/test_recovery_cursor_sweep.py tests/test_recovery_recipe_generation.py
+          tests/test_recovery_retry_viability.py tests/test_dispatch_fairness.py
+          tests/test_dispatch_coordinator.py tests/test_owner_route_evidence.py tests/test_vuoro_commitment_budget.py
+          tests/test_provider_gate_owner_boundaries.py
+          tests/test_castle_recipient.py tests/test_interactive_sessions.py
+          tests/test_castle_sig.py tests/test_review_dispatch.py tests/test_vuoro_work_proof.py tests/test_scoped_review_worker.py tests/test_review_dispatch_runtime.py
+          tests/test_direct_c0.py
+          tests/test_keep_owner.py tests/test_keep_s3.py tests/test_route_evidence_attestor.py
+          tests/test_vuoro_budget_dispatch.py
+          tests/test_opencode_catalog.py
+          tests/test_operator_peer_witness.py tests/test_operator_peer_scope.py tests/test_operator_peer_witness_owner.py
+          tests/test_provider_effects.py
+          tests/test_native_permit_owner.py tests/test_native_permit_outcomes.py
+          tests/test_native_permit_relay.py tests/test_operations_cli.py
+          tests/test_helper_admin_api.py tests/test_helper_readiness.py
+          tests/test_setup_api.py tests/test_resource_gateway_integration.py
+          tests/test_resource_owner_low_clearance.py tests/test_resource_owner_poll_progress.py
+          tests/test_program_ledger_v9_oracle.py tests/test_program_relational_v10_migration.py
+          -rs -o faulthandler_timeout=120
+
+  contract-support:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Vuoro's contract toolchain. The retained releases were generated with it.
+      VUORO_SHA: b4fab4b50cb17e88814631372910d645d5b43871
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the pinned contract toolchain
+        run: |
+          git init -q "$RUNNER_TEMP/vuoro"
+          git -C "$RUNNER_TEMP/vuoro" fetch -q --depth 1 https://github.com/bayleafwalker/vuoro.git "$VUORO_SHA"
+          git -C "$RUNNER_TEMP/vuoro" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/vuoro" rev-parse HEAD)" = "$VUORO_SHA"
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          version: '0.13.1'
+      - uses: cachix/install-nix-action@3c6342b75005b9cc7c7d4069c3e9179247c89012 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Restore the locked generator tools
+        working-directory: ${{ runner.temp }}/vuoro
+        run: |
+          set -euo pipefail
+          # The generator accepts only this Python archive (toolchain/source-pins.json).
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/python.tar.gz" \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20261001/cpython-3.13.16%2B20261001-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz'
+          echo "ffcb50e716789d1a6e1db5e745d4d194ac8ed9b015ccf5eabcaccb179a25e4a8  $RUNNER_TEMP/python.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/python-root"
+          tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$RUNNER_TEMP/python-root"
+          python="$RUNNER_TEMP/python-root/python/bin/python3.13"
+          nix develop ./tools/contracts/toolchain --command \
+            npm ci --prefix tools/contracts --ignore-scripts --no-audit --no-fund
+          uv sync --project tools/contracts --python "$python" --locked --no-install-project
+          uv sync --python "$python" --all-packages --all-extras --locked
+          echo "VUORO_CONTRACT_NODE=$(nix develop ./tools/contracts/toolchain --command bash -c 'command -v node')" >> "$GITHUB_ENV"
+      - run: python3 scripts/check_contract_support.py --vuoro "$RUNNER_TEMP/vuoro"

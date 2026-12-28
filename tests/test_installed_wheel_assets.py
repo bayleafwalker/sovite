@@ -9,7 +9,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = ("index.html", "app.js", "styles.css", "mark.svg")
+ASSETS = ("index.html", "app.js", "routes.js", "styles.css", "mark.svg")
 
 
 def test_installed_wheel_contains_and_mounts_console_assets(tmp_path):

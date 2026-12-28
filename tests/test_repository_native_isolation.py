@@ -8,6 +8,7 @@ import pytest
 from sovite.adapters import RuntimeFailure
 import sovite.repository_native_isolation as isolation
 from sovite.repository_native_runtime import NativeAppServer
+from native_support import work
 
 
 def test_absent_or_writable_profile_never_starts_raw_native(tmp_path,monkeypatch):
@@ -18,7 +19,7 @@ def test_absent_or_writable_profile_never_starts_raw_native(tmp_path,monkeypatch
         home=tmp_path/('home-'+str(exists));home.mkdir(mode=0o700)
         async def scenario():
             app=NativeAppServer('/definitely-not-a-native-fallback',home,'gpt-6','http://127.0.0.1:9',
-                                'synthetic',time.time()+2,lambda:True)
+                                'synthetic',work(time.time()+2))
             try:
                 with pytest.raises(RuntimeFailure,match='native_supervisor_unavailable'):await app.start()
                 assert app.process is None
@@ -48,7 +49,7 @@ def test_fixed_proxy_denies_new_effect_or_post_revocation_disclosure(tmp_path,mo
         def authorize():
             if not current:raise RuntimeFailure('repository_currentness_revoked')
         proxy=isolation.Namespace(tmp_path,'http://127.0.0.1:'+str(server.sockets[0].getsockname()[1]),
-                                  time.time()+3,authorize)
+                                  work(time.time()+3,authorize))
         path=tmp_path/'model.sock'
         listener=await asyncio.start_unix_server(lambda r,w:proxy._accept(r,w,'model'),path=path)
         try:
@@ -81,7 +82,7 @@ def test_namespace_launch_failure_has_no_raw_fallback(tmp_path,monkeypatch):
             calls.append((args,kwargs))
             raise PermissionError('Synthetic container namespace refusal')
         monkeypatch.setattr(asyncio,'create_subprocess_exec',denied)
-        namespace=isolation.Namespace(tmp_path,'http://127.0.0.1:9',time.time()+2,lambda:True)
+        namespace=isolation.Namespace(tmp_path,'http://127.0.0.1:9',work(time.time()+2))
         with pytest.raises(RuntimeFailure,match='native_supervisor_unavailable'):
             await namespace.start(['/fixed/native','app-server'],{'HOME':str(tmp_path)})
         assert len(calls)==1 and calls[0][0][0]=='/fixed/bwrap'

@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from websockets.asyncio.server import serve
 
 from .adapters import RuntimeFailure
+from .repository_native_execution import EXEC, require_execution
 
 VERSION = 'codex-cli 0.166.0'
 FRAME_LIMIT = 4 * 1024 * 1024
@@ -169,10 +170,9 @@ class ExecutorRelay:
     can use a local exec-server process; that is not a VM isolation claim.
     Reconnection is refused after any connection, including uncertain loss.
     """
-    def __init__(self, process_factory, deadline, authorization_check):
+    def __init__(self, process_factory, execution):
         self.process_factory = process_factory
-        self.deadline = deadline
-        self.authorization_check = authorization_check
+        self.execution = require_execution(execution)
         self.token = secrets.token_urlsafe(32)
         self.connection = None
         self.process = None
@@ -183,10 +183,6 @@ class ExecutorRelay:
         self._closing = False
         self.failure = asyncio.Event()
         self._close_lock = asyncio.Lock()
-
-    def check(self):
-        self.authorization_check()
-        need(time.time() < self.deadline, 'execution_timeout')
 
     async def _authenticate(self, connection, request):
         raw = request.headers.get('authorization', '').encode('utf-8')
@@ -203,11 +199,11 @@ class ExecutorRelay:
         self._tasks.add(task)
         operations = []
         try:
-            self.check()
+            self.execution.check()
             self.process = await self.process_factory()
             async def incoming():
                 async for message in connection:
-                    self.check()
+                    self.execution.check()
                     raw = message.encode('utf-8') if isinstance(message, str) else message
                     need(raw and len(raw) <= FRAME_LIMIT and b'\n' not in raw,
                          'native_executor_protocol_error')
@@ -217,13 +213,13 @@ class ExecutorRelay:
                     await self.process.stdin.drain()
             async def outgoing():
                 while raw := await self.process.stdout.readline():
-                    self.check()
+                    self.execution.check()
                     need(raw.endswith(b'\n') and len(raw) <= FRAME_LIMIT,
                          'native_executor_protocol_error')
                     _protocol_object(raw)
                     await connection.send(raw[:-1].decode('utf-8'))
             operations = [asyncio.create_task(incoming()), asyncio.create_task(outgoing())]
-            async with asyncio.timeout(max(0.001, self.deadline-time.time())):
+            async with asyncio.timeout(self.execution.remaining()):
                 done, _ = await asyncio.wait(operations, return_when=asyncio.FIRST_COMPLETED)
                 for operation in done:
                     operation.result()
@@ -251,16 +247,14 @@ class ExecutorRelay:
 
     @asynccontextmanager
     async def listen(self):
-        self.check()
+        self.execution.check()
         async with serve(self._relay, '127.0.0.1', 0, process_request=self._authenticate,
                          max_size=FRAME_LIMIT, compression=None, ping_interval=None) as listener:
             port = listener.sockets[0].getsockname()[1]
             self.url = f'ws://127.0.0.1:{port}'
             async def watch():
                 try:
-                    while True:
-                        await asyncio.sleep(.25)
-                        self.check()
+                    await self.execution.watch(.25)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -297,8 +291,10 @@ class ExecutorRelay:
 
 class NativeAppServer:
     """One fresh protected native loop. No candidate path is a local cwd."""
-    def __init__(self, executable_path, home, model, bridge_origin, bridge_token,
-                 deadline, authorization_check):
+    def __init__(self, executable_path, home, model, bridge_origin, bridge_token, execution):
+        self.execution = require_execution(execution)
+        # A recovery may only stop the guest and export, never start a model loop.
+        need(EXEC in execution.verbs, 'native_execution_unavailable')
         self.executable = str(executable_path)
         self.home = Path(home)
         self.model = model
@@ -310,14 +306,12 @@ class NativeAppServer:
         self.parent_bridge_origin=bridge_origin.rstrip('/')
         self.bridge_origin,self.bridge_token=MODEL_ORIGIN,bridge_token
         self.namespace=None
-        self.deadline, self.authorization_check = deadline, authorization_check
         self.process = None
         self.request_id = 0
         self.terminals = {}
 
     def check(self):
-        self.authorization_check()
-        need(time.time() < self.deadline, 'execution_timeout')
+        self.execution.check()
         need(self.namespace is None or not self.namespace.failed,'native_supervisor_unavailable')
 
     def configuration(self):
@@ -350,7 +344,7 @@ class NativeAppServer:
                'CODEX_HOME':str(self.home),'LANG':'C.UTF-8','NO_PROXY':'127.0.0.1',
                'SOVITE_NATIVE_BRIDGE_TOKEN':self.bridge_token}
         from .repository_native_isolation import Namespace
-        self.namespace=Namespace(self.home,self.parent_bridge_origin,self.deadline,self.authorization_check)
+        self.namespace=Namespace(self.home,self.parent_bridge_origin,self.execution)
         self.process=await self.namespace.start(command,env)
         await self.request('initialize',{'clientInfo':{'name':'sovite-native-vm','version':'1'},
             'capabilities':{'experimentalApi':True,'explicitGatewayOauth':True}})
@@ -378,7 +372,7 @@ class NativeAppServer:
     async def receive(self):
         self.check()
         try:
-            raw = await asyncio.wait_for(self.process.stdout.readline(),max(0.001,self.deadline-time.time()))
+            raw = await asyncio.wait_for(self.process.stdout.readline(),self.execution.remaining())
         except (ValueError, asyncio.LimitOverrunError):
             raise RuntimeFailure('native_executor_protocol_error') from None
         need(raw,'native_supervisor_unavailable')

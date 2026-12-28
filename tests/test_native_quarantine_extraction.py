@@ -9,6 +9,7 @@ from sovite.adapters import RuntimeFailure
 from sovite.repository_native_git import NativeGit
 from sovite.repository_native_vm import _prepare_quarantine
 from sovite.repository_sessions import _git, RepositorySessionError
+from native_support import work
 from test_repository_native_vm import (callback, candidate_bundle, commit, repository,
                                        shared_workstation_uid_fixture)
 
@@ -18,7 +19,7 @@ def test_quarantine_prepares_only_and_preserves_worktree(repository, tmp_path):
     bound = callback(tmp_path, base)
     tip, bundle = candidate_bundle(tmp_path, worktree, base)
     calls = []
-    git = NativeGit(time.time() + 20, lambda: calls.append('check'), expected_tools=bound.driver.git_facts)
+    git = NativeGit(work(time.time() + 20, lambda: calls.append('check')), expected_tools=bound.driver.git_facts)
     async def trace(*args):
         calls.append(args)
         return await git(*args)
@@ -56,6 +57,22 @@ def test_quarantine_refuses_candidate_not_descended_from_seed(repository, tmp_pa
                                   {'tip_sha': tip}, bundle, ['src'], lambda: True))
     assert _git('-C', str(worktree), 'rev-parse', 'HEAD').decode().strip() == seed
     assert not (worktree / 'src/result.txt').exists()
+
+
+def test_import_refuses_a_worktree_that_moved_after_the_seed(repository, tmp_path):
+    worktree, base = repository
+    bound = callback(tmp_path, base)
+    tip, bundle = candidate_bundle(tmp_path, worktree, base)
+    moved = commit(worktree, 'src/moved.txt', 'moved')
+    with pytest.raises(RuntimeFailure, match='native_seed_changed'):
+        asyncio.run(bound._import(bound.driver.state_root, worktree, base, base,
+                                  {'tip_sha': tip}, bundle, ['src'], lambda: True))
+    # Nothing was fetched, staged or written in the worktree.
+    assert _git('-C', str(worktree), 'rev-parse', 'HEAD').decode().strip() == moved
+    assert _git('-C', str(worktree), 'status', '--porcelain') == b''
+    assert not (worktree / 'src/result.txt').exists()
+    with pytest.raises(RepositorySessionError):
+        _git('-C', str(worktree), 'cat-file', '-e', tip)
 
 
 def test_quarantine_refuses_existing_bundle_file(repository, tmp_path):
@@ -152,7 +169,7 @@ def test_driver_fingerprint_covers_extracted_helper(monkeypatch):
      'test_compressed_bundle_expansion_refuses_before_materializing'),
     ('repository_native_git.py', 'expected_tools is None or tool_facts() == expected_tools', 'True',
      'test_parser_refuses_a_different_qualified_tool_digest'),
-    ('repository_native_vm.py', 'quarantine, tip = candidate.quarantine, candidate.tip\n        authorization_check()',
+    ('repository_native_vm.py', 'quarantine, tip = candidate.quarantine, candidate.tip\n    execution.authorize()',
      'quarantine, tip = candidate.quarantine, candidate.tip',
      'test_authority_loss_after_quarantine_prevents_materialization'),
     ('repository_native_vm.py', "placement = ['--git-dir='+str(quarantine),'--work-tree='+str(worktree),'-c','core.bare=false']",
@@ -168,7 +185,7 @@ def test_quarantine_guard_mutations_are_detected(tmp_path, filename, old, new, t
     root = Path(__file__).resolve().parents[1]
     shutil.copytree(root / 'sovite', tmp_path / 'sovite', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     (tmp_path / 'tests').mkdir()
-    for name in ('test_native_quarantine_extraction.py', 'test_repository_native_vm.py'):
+    for name in ('test_native_quarantine_extraction.py', 'test_repository_native_vm.py', 'native_support.py'):
         shutil.copyfile(root / 'tests' / name, tmp_path / 'tests' / name)
     target = tmp_path / 'sovite' / filename
     source = target.read_text()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sovite-platform"
-version = "0.1.25"
+version = "0.1.38"
 description = "A provisioned platform for mixed agent estates with explicit flow contracts"
 requires-python = ">=3.11"
 dependencies = [
@@ -31,11 +31,17 @@ test = [
 ]
 
 [project.scripts]
+sovite-runtime-pilot = "sovite.runtime_pilot.__main__:main"
 sovite = "sovite.cli:main"
 sovite-resource-gateway = "sovite.resource_gateway_cli:main"
 sovite-resource-gateway-v2 = "sovite.resource_gateway_v2_cli:main"
 sovite-remote-worker = "sovite.remote_worker_cli:main"
 sovite-remote-worker-health = "sovite.remote_worker_health:main"
+sovite-operator-peer-host-helper = "sovite.model_peer_host_ipc:main"
+sovite-operator-peer-witness-owner = "sovite.model_peer_witness_owner:main"
+sovite-route-evidence-attestor = "sovite.route_evidence_attestor:main"
+sovite-opencode-catalog = "sovite.opencode_catalog:main"
+sovite-review-issuer = "sovite.review_issuer_actuator:main"
 
 [tool.setuptools.packages.find]
 include = ["sovite*"]

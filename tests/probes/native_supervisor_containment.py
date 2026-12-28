@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from native_vm_protocol import load_runtime
+from native_vm_protocol import load_runtime, work
 
 SENTINEL='public-synthetic-parent-db-s3-marker'
 
@@ -49,7 +49,7 @@ async def probe(args):
         server=await asyncio.start_server(endpoint,'127.0.0.1',0)
         port=server.sockets[0].getsockname()[1]
         app=runtime.NativeAppServer(args.codex,home,'gpt-6','http://127.0.0.1:9',
-            'public-synthetic-attempt-bridge-token',time.time()+20,lambda:True)
+            'public-synthetic-attempt-bridge-token',work(time.time()+20))
         try:
             await app.start()
             async def visible(path,needle):
@@ -85,7 +85,7 @@ async def probe(args):
             stopped=daemon.stat().st_size==stopped_size
             deadline_home=root/'deadline-native-home';deadline_home.mkdir(mode=0o700)
             deadline_app=runtime.NativeAppServer(args.codex,deadline_home,'gpt-6','http://127.0.0.1:9',
-                'public-synthetic-attempt-bridge-token',time.time()+3,lambda:True)
+                'public-synthetic-attempt-bridge-token',work(time.time()+3))
             deadline_marker=deadline_home/'deadline-daemon'
             try:
                 await deadline_app.start()
@@ -100,7 +100,7 @@ async def probe(args):
                     if deadline_marker.exists():break
                     await asyncio.sleep(.01)
                 assert deadline_marker.exists()
-                await asyncio.sleep(max(0,deadline_app.deadline-time.time())+.15)
+                await asyncio.sleep(max(0,deadline_app.execution.deadline-time.time())+.15)
                 size=deadline_marker.stat().st_size
                 await asyncio.sleep(.1)
                 deadline_stopped=deadline_marker.stat().st_size==size

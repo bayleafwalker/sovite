@@ -19,7 +19,11 @@ from sqlalchemy import JSON, Text, and_, case, cast, func, inspect, literal, or_
 from .adapters import RuntimeFailure
 from .authority import check_execution_binding, issue_execution, refresh_execution, revoke_execution, sweep_terminal_authority
 from .db import ExecutionAuthority, Job, MetadataRow, WorkerExecutionLease, WorkerExecutionOperation, WorkerHeartbeat
+from .native_permit import fenced_harness
+from .model_peer import PROTOCOL as OPERATOR_PEER
+from .provider_effects import route_allowed
 from .service import Platform, PlatformError, TERMINAL
+from .policy import native_codex_responses_external
 
 
 class _HandBackOwnerUnavailable(RuntimeError):
@@ -89,19 +93,27 @@ def _native_activation_preentry_matches(job, run, attempt, fence: str, execution
 CLAIM_LOCK = 0x50617669746531
 
 
+def fenced_native(resolved: dict) -> bool:
+    """Recognize the attempt-bound profile, including during stored-row recovery."""
+    return (type(resolved) is dict and resolved.get("repository_run") is None
+            and type(resolved.get("harness")) is dict and fenced_harness(resolved["harness"]))
+
+
 def replay_safe(resolved: dict) -> bool:
     # A repository edit may have reached an external provider or tool before a
     # worker disappeared. Preserve the workspace/evidence and require an
     # explicit owner reconciliation; never replay it as an ordinary task.
-    if resolved.get("repository_run") is not None:
+    if resolved.get("repository_run") is not None or "direct_c0" in resolved or "dispatch_occurrence" in resolved:
         return False
     harness = resolved["harness"]
+    if native_codex_responses_external(resolved) or fenced_native(resolved):
+        return False  # Native dispatch can have effects; generic idempotent is not evidence.
     return harness["kind"] in {"demo", "tool-agent"} and all(t.get("read_only", t["kind"] == "kubernetes-read") for t in resolved.get("tools", [])) or harness.get("idempotent", False)
 
 
 def _recovery_replay_safe(resolved: dict) -> bool:
     """Validate stored replay flags before they can authorize a retry."""
-    if resolved.get("repository_run") is not None:
+    if resolved.get("repository_run") is not None or "dispatch_occurrence" in resolved:
         return False
     harness = resolved.get("harness")
     tools = resolved.get("tools", [])
@@ -369,15 +381,31 @@ class LeaseService:
     """
 
     def __init__(self, platform: Platform, worker_id: str, execution_fences: dict,
-                 *, repository_run_profile: bool = False, repository_worker_only: bool = False):
+                 *, repository_run_profile: bool = False, repository_worker_only: bool = False,
+                 dispatch_occurrence_key: str | None = None, direct_job_id: str | None = None):
         # execution_fences is the Worker's own dict, shared by reference so the
         # execution loop and lease transitions see the same fence state.
         self.platform, self.id, self.execution_fences = platform, worker_id, execution_fences
         self.repository_run_profile = repository_run_profile is True
         self.repository_worker_only = repository_worker_only is True
+        # Only the injected private owner adapter uses this bound lease scope.
+        self.dispatch_occurrence_key = dispatch_occurrence_key
+        if direct_job_id is not None and (dispatch_occurrence_key is not None or repository_run_profile or repository_worker_only):
+            raise ValueError("Direct C0 requires its dedicated lease scope")
+        self.direct_job_id = direct_job_id
         self._trusted_worker_binding: tuple[ExecutionPrincipal, str] | None = None
 
     def _eligible_job(self, job):
+        if self.direct_job_id is not None:
+            return job.id == self.direct_job_id and "direct_c0" in job.resolved
+        if "direct_c0" in job.resolved:
+            return False
+        occurrence = job.resolved.get("dispatch_occurrence")
+        if self.dispatch_occurrence_key is not None:
+            if type(occurrence) is not dict or occurrence.get("key") != self.dispatch_occurrence_key:
+                return False
+        elif occurrence is not None:
+            return False
         if not self.repository_worker_only:
             return True
         from .repository_runs import RUN_SCHEMA
@@ -407,9 +435,15 @@ class LeaseService:
             return self.id
         return execution_owner_key(workload_id=principal.workload_id, instance_id=instance_id)
 
-    def _authorize_current(self, session, job: Job, now: float) -> dict:
-        if not self._eligible_job(job):
+    def _authorize_current(self, session, job: Job, now: float, *, starting: bool = False) -> dict:
+        from .direct_c0 import is_direct, check_job
+        if not self._eligible_job(job) or (self.direct_job_id is None and is_direct(session, job)):
             _fail("execution_scope_denied", 403, "Execution owner scope is not permitted")
+        if self.direct_job_id is not None:
+            check_job(self.platform, session, job)
+        if self.dispatch_occurrence_key is not None:
+            from .dispatch_admission import _bound_record
+            _bound_record(session, job)
         if job.cancel_requested:
             _fail("cancelled", 409, "Execution was cancelled")
         repository_run = job.resolved.get("repository_run")
@@ -422,7 +456,20 @@ class LeaseService:
             if not math.isfinite(deadline) or deadline <= now:
                 _fail("repository_run_deadline", 409, "Repository-run deadline has expired")
         recipe = self.platform.authorize_existing_job(session, job)
+        if self.direct_job_id is not None:
+            from .direct_c0 import check_recipe, profile_for
+            check_recipe(profile_for(self.platform), recipe)
+            if any(job.resolved.get(key) != value for key, value in recipe.items()):
+                _fail("authorization_revoked", 403, "Direct C0 execution binding is no longer current")
+        # The new peer protocol must use the exact installed raw-model route
+        # and class snapshot. A damaged persisted recipe cannot downgrade the
+        # identity protocol or redirect its dedicated peer credential.
+        if OPERATOR_PEER in (recipe["model"].get("identity_protocol"), job.resolved.get("model", {}).get("identity_protocol")):
+            if any(job.resolved.get(key) != value for key, value in recipe.items()):
+                _fail("authorization_revoked", 403, "Operator-peer execution binding is no longer current")
         check_execution_binding(self.platform, session, job)
+        if not route_allowed(session, job.resolved, starting=starting):
+            _fail("authorization_revoked", 403, "Provider route is unavailable while the program ledger governs spending")
         return recipe
 
     def _journal(self, session, principal, instance_id, operation_id, *, kind, digest, now):
@@ -464,8 +511,12 @@ class LeaseService:
         return (lease.workload_id == principal.workload_id and lease.instance_id == instance_id
             and job.lease_owner == owner and lease.generation == job.generation)
 
-    def _agent_http_recipe(self, job: Job) -> dict:
-        """Project only the first admitted external recipe from owner state."""
+    def _agent_http_recipe(self, job: Job, *, local_permit: bool = False) -> dict:
+        """Project only the first admitted external recipe from owner state.
+
+        Local permit verification checks the shape without exporting a recipe.
+        The released remote recipe has no field for a pinned harness CA.
+        """
         resolved = job.resolved
         try:
             harness = resolved["harness"]
@@ -479,6 +530,7 @@ class LeaseService:
         except (AttributeError, KeyError, TypeError):
             _fail("owner_unavailable", 503, "Execution owner state is unavailable")
         if (harness.get("kind") != "agent-http" or connection.get("kind") == "model-gateway"
+            or (harness.get("tls_trust") is not None and not local_permit)
             or not isinstance(agent_id, str) or not 1 <= len(agent_id) <= 96
             or not isinstance(endpoint, str) or not 1 <= len(endpoint) <= 16000
             or (cancel_endpoint is not None and (not isinstance(cancel_endpoint, str) or not 1 <= len(cancel_endpoint) <= 16000))
@@ -500,9 +552,15 @@ class LeaseService:
             "fence": lease.fence, "lease_until": lease.lease_until, "task": job.task,
             "recipe": self._agent_http_recipe(job)}}
 
-    def _recovery_scope(self, session, query, compute_id):
+    def _recovery_scope(self, session, query, compute_id, *, dispatch_candidates=False):
         """Exclude only an explicitly foreign JSON string; unknown types stay in scope."""
+        from .direct_c0 import indexed
+        # Dedicated rows never enter ordinary fairness or recovery windows.
+        query = query.where(~indexed()) if self.direct_job_id is None else query.where(Job.id == self.direct_job_id, indexed())
         value = Job.resolved["compute"]["id"]
+        occurrence_key = Job.resolved["dispatch_occurrence"]["key"].as_string()
+        occurrence_scope = (occurrence_key.is_(None) if self.dispatch_occurrence_key is None
+                            else occurrence_key == self.dispatch_occurrence_key)
         dialect = session.get_bind().dialect.name
         if dialect == "sqlite":
             root_members = func.json_each(Job.resolved).table_valued("key", "value")
@@ -523,6 +581,8 @@ class LeaseService:
                 from .repository_runs import RUN_SCHEMA
                 in_scope = and_(Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA,
                                 in_scope)
+            if dispatch_candidates or self.dispatch_occurrence_key is None:
+                in_scope = and_(in_scope, occurrence_scope)
             # SQLite CASE is lazy; malformed JSON reaches candidate validation.
             return query.where(case((func.json_valid(Job.resolved) == 0, True), else_=in_scope))
         if dialect == "postgresql":
@@ -546,6 +606,8 @@ class LeaseService:
                 from .repository_runs import RUN_SCHEMA
                 in_scope = and_(Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA,
                                 in_scope)
+            if dispatch_candidates or self.dispatch_occurrence_key is None:
+                in_scope = and_(in_scope, occurrence_scope)
             # PostgreSQL json can store escapes which text JSON operators reject.
             # On PG16+, jsonb input validation distinguishes bad escapes from
             # valid pairs and literal backslashes without decoding the JSON.
@@ -561,6 +623,10 @@ class LeaseService:
         raise RuntimeError("unsupported recovery database")
 
     def _guard_fresh_reservation(self, session, compute_id, *, request_recovery=False):
+        if self.direct_job_id is not None or self.dispatch_occurrence_key is not None:
+            # Dedicated one-shot and owner-routed occurrences are already
+            # bound to an exact Job and use their own recovery boundary.
+            return
         from .recovery_cursor import peek_cursor
         try:
             cursor = peek_cursor(session, compute_id, self.repository_worker_only)
@@ -705,9 +771,9 @@ class LeaseService:
                 is_repository = and_(root_count == 1, schema_count == 1,
                     Job.resolved["repository_run"]["schema_version"].as_string() == RUN_SCHEMA)
                 candidate_query = candidate_query.where(case((unsafe, False), else_=is_repository))
-                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id)
+                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id, dispatch_candidates=True)
             else:
-                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id)
+                candidate_query = self._recovery_scope(session, candidate_query, principal.compute_id, dispatch_candidates=True)
             # Local worker classes share durable bounded scan progress. A retry
             # of an idle operation returns its journal before touching this cursor.
             # The external profile retains its existing denial/no-write contract.
@@ -723,7 +789,9 @@ class LeaseService:
                     return math.isfinite(value)
                 except OverflowError:
                     return False
-            if external_profile is None or pull_protocol == 2:
+            # An occurrence-scoped owner has one exact candidate. Keep its
+            # claims out of ordinary workers' shared fairness cursor.
+            if self.dispatch_occurrence_key is None and self.direct_job_id is None and (external_profile is None or pull_protocol == 2):
                 if pull_protocol == 2:
                     scope = {"workload_id": principal.workload_id,
                              "compute_id": principal.compute_id,
@@ -821,6 +889,8 @@ class LeaseService:
                     running[model_id] += 1
             incompatible_profile_job = False
             for job in candidates:
+                if not self._eligible_job(job):
+                    continue
                 if job.resolved.get("compute", {}).get("id") != principal.compute_id:
                     continue
                 repository_profile_incompatible = False
@@ -836,12 +906,18 @@ class LeaseService:
                     if repository_profile_incompatible and pull_protocol == 1:
                         continue
                 existing_lease = session.get(WorkerExecutionLease, job.id, with_for_update=True)
+                if self.direct_job_id is not None and (existing_lease is not None or job.attempts != 0 or job.status != "queued"):
+                    _fail("execution_fenced", 409, "Direct C0 occurrence already has an execution owner")
                 # This final row lock can block after candidate selection too.
                 now = time.time()
                 if job.next_attempt_at > now:
                     if pull_protocol == 2:
                         saw_profile_busy = True
                     continue
+                if not route_allowed(session, job.resolved, starting=True):
+                    if pull_protocol == 2:
+                        saw_profile_busy = True
+                    continue  # Leave it queued; jobs on other routes may still run.
                 try:
                     self._authorize_current(session, job, now)
                 except PlatformError as exc:
@@ -1024,7 +1100,7 @@ class LeaseService:
                 _fail("owner_unavailable", 503, "Execution owner state is unavailable")
             if job.cancel_requested:
                 _fail("cancelled", 409, "Execution was cancelled")
-            self._authorize_current(session, job, now)
+            self._authorize_current(session, job, now, starting=lease.phase == "reserved")
             if external_profile is not None:
                 self._agent_http_recipe(job)
             if job.status != "running" or job.lease_owner != owner or job.lease_until is None:
@@ -1056,7 +1132,8 @@ class LeaseService:
                         shape_ok = recorded.get("state") == "already_started" and set(recorded) == {"state", "job_id", "generation", "fence"}
                     if not shape_ok or any(recorded.get(key) != value for key, value in common.items()):
                         _fail("execution_fenced", 409, "Execution context is no longer current")
-                if job.resolved.get("model", {}).get("connection", {}).get("kind") == "model-gateway":
+                if (job.resolved.get("model", {}).get("connection", {}).get("kind") == "model-gateway"
+                        and job.resolved.get("dispatch_occurrence") is None):
                     from .authority import execution_authority_current
                     if not execution_authority_current(self.platform, session, job, lease, principal.workload_id, now):
                         _fail("execution_fenced", 409, "Execution context is no longer current")
@@ -1087,8 +1164,12 @@ class LeaseService:
             job.started_at = job.started_at or now
             job.updated_at = now
             lease.phase, lease.execution_deadline, lease.updated_at = "started", deadline, now
-            execution = issue_execution(self.platform, session, job, fence=lease.fence,
-                workload=principal.workload_id, now=now, deadline=deadline)
+            # The private routed owner issues its gateway capability only after
+            # the shared commitment mark and durable worker-entry claim.
+            execution = None
+            if job.resolved.get("dispatch_occurrence") is None:
+                execution = issue_execution(self.platform, session, job, fence=lease.fence,
+                    workload=principal.workload_id, now=now, deadline=deadline)
             response = {"state": "started", "job_id": job.id, "generation": job.generation,
                 "fence": lease.fence, "lease_until": job.lease_until, "deadline": deadline}
             if execution is not None:
@@ -1112,6 +1193,8 @@ class LeaseService:
 
     def recover_expired(self):
         """Recover expired owners; global failures prevent a subsequent claim."""
+        if self.direct_job_id is not None or self.dispatch_occurrence_key is not None:
+            raise ValueError("Use exact scoped recovery")
         try:
             return self._recover_expired_sweep()
         except _RecoverySweepIncomplete:
@@ -1122,6 +1205,36 @@ class LeaseService:
             except Exception:
                 pass
             raise PlatformError("owner_unavailable", "Execution owner state is unavailable", 503) from None
+
+    def recover_direct_expired(self):
+        """Recover only the enrolled one-shot Job without a shared scan cursor."""
+        if self.direct_job_id is None:
+            raise ValueError("Exact direct C0 scope required")
+        from .collection_transaction import owner_transaction
+        from .direct_c0 import check_job
+        with owner_transaction(self.platform.db) as session:
+            job = session.get(Job, self.direct_job_id)
+            if job is None:
+                return False
+            check_job(self.platform, session, job)
+            if job.status != "running" or job.lease_until is None or job.lease_until >= time.time():
+                return False
+            return self._close_owner(job.id, recovery_session=session)
+
+    def recover_dispatch_expired(self, job_id):
+        """Retire only an expired exact routed occurrence without a shared cursor."""
+        if self.dispatch_occurrence_key is None:
+            raise ValueError("Exact dispatch occurrence scope required")
+        from .collection_transaction import owner_transaction
+        from .dispatch_admission import _bound_record
+        with owner_transaction(self.platform.db) as session:
+            job = session.get(Job, job_id)
+            if job is None or not self._eligible_job(job):
+                return False
+            _bound_record(session, job)
+            if job.status != "running" or job.lease_until is None or job.lease_until >= time.time():
+                return False
+            return self._close_owner(job.id, recovery_session=session)
 
     def _recover_expired_sweep(self):
         """Recover bounded expired owner snapshots without borrowing a live fence."""
@@ -1791,7 +1904,12 @@ class LeaseService:
                         or row.lease_until != probe["lease_until"]
                         or row.cancel_requested != probe["cancel_requested"]):
                     raise _HandBackOwnerUnavailable()
-                if (not self._eligible_job(row) or row.status != "running"
+                from .direct_c0 import is_direct, check_job
+                if self.direct_job_id is not None:
+                    check_job(self.platform, session, row)
+                    if row.lease_owner != self.id:
+                        raise _HandBackOwnerUnavailable()
+                if (not self._eligible_job(row) or (self.direct_job_id is None and is_direct(session, row)) or row.status != "running"
                         or (recovery_session is None and row.lease_owner != self.id)):
                     if finish_outcome is not None:
                         raise _HandBackOwnerUnavailable()
@@ -2089,7 +2207,23 @@ class LeaseService:
                                                              probe["generation"], probe["grant_id"],
                                                              getattr(self.platform.settings, "hosting_envelope_path", None))
 
-                    if unresolved_work or explicit_uncertainty:
+                    # A started native lease has no durable proof of non-dispatch
+                    # after loss of its worker; caller cancellation cannot settle it.
+                    native_maybe_dispatched = (
+                        not unresolved_work and not explicit_uncertainty
+                        and (legacy_no_lease or lease.phase == "started")
+                        and (native_codex_responses_external(row.resolved) or fenced_native(row.resolved)))
+                    if native_maybe_dispatched:
+                        # The extra native classification must not turn an
+                        # invalid stored recipe into a retired owner. Validate
+                        # the exact recorded recipe/generation before making
+                        # the conservative terminal decision. Reserved rows
+                        # keep their existing pre-start path below.
+                        validate_retry()
+                    routed_started = (self.dispatch_occurrence_key is not None
+                                      and (legacy_no_lease or lease.phase == "started"))
+                    if (self.direct_job_id is not None or unresolved_work or explicit_uncertainty
+                            or native_maybe_dispatched or routed_started):
                         row.status, row.error_code = "blocked", "execution_uncertain"
                     elif row.cancel_requested:
                         row.status, row.error_code = "cancelled", "cancelled"
@@ -2202,7 +2336,7 @@ class LeaseService:
                             if payload is not None:
                                 next_projections[(projection.scope_id, projection.call_id)] = payload
 
-                    if row.cancel_requested:
+                    if row.cancel_requested and not fenced_native(row.resolved):
                         row.status, row.error_code = "cancelled", "cancelled"
                     elif unresolved_work or not replay_safe(row.resolved):
                         row.status, row.error_code = "blocked", "execution_uncertain"
@@ -2257,6 +2391,12 @@ class LeaseService:
                     if (not self._eligible_job(row) or row.status != "running"
                             or row.lease_owner != self.id):
                         raise _HandBackOwnerUnavailable()
+                    if self.direct_job_id is not None:
+                        if artifact is not None:
+                            from .direct_c0 import check_close
+                            check_close(self.platform, session, row, lease, artifact)
+                        elif not (cancelled and row.cancel_requested):
+                            raise _HandBackOwnerUnavailable()
                     awaiting_activation_persist_failure = False
                     if run is not None and not preappend_finish:
                         if current_attempt_row is None or current_attempt is None:
@@ -2375,7 +2515,13 @@ class LeaseService:
                                 lease, lease.workload_id, now):
                             raise _HandBackOwnerUnavailable()
 
-                    if artifact is not None:
+                    # The owner has no durable negative dispatch receipt. A lost
+                    # permit, cancellation or failed delivery cannot prove that
+                    # a started attempt had no external effects.
+                    if fenced_native(row.resolved) and (
+                            artifact is None or cancelled or row.cancel_requested or denied):
+                        explicit_uncertainty = True
+                    elif artifact is not None:
                         row.artifact_key, row.artifact_sha256 = artifact
                     if next_projections:
                         run_locked = locked_root.get("repository_run")

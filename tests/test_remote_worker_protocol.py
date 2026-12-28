@@ -160,3 +160,79 @@ def test_v2_restart_keeps_recovered_reservation_for_manual_reconciliation(tmp_pa
     assert restarted.stop.is_set()
     assert journal.load()["phase"] == "manual"
     journal.close()
+
+
+class UnseenClient(Client):
+    """The owner has no row for the interrupted operation."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pulled = []
+
+    def lookup(self, instance_id, operation_id):
+        from sovite.execution_client import ExecutionLookupNotFound
+
+        self.lookup_calls += 1
+        raise ExecutionLookupNotFound(instance_id, operation_id)
+
+    def pull(self, instance_id, operation_id):
+        self.pulled.append(operation_id)
+        return super().pull(instance_id, operation_id)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("phase", ["pending_pull", "manual"])
+def test_restart_replays_an_unseen_pull_once_with_its_original_key(tmp_path, version, phase):
+    path = tmp_path / "execution.json"
+    journal = ExecutionJournal(path)
+    writer = RemoteWorker(Client(version, journal), "remote-worker-1", journal=journal, pull_protocol=version)
+    writer._journal_write(phase, "pending-unseen", "pull", expected={"idle", "reserved"})
+    journal.close()
+
+    journal = ExecutionJournal(path)
+    client = UnseenClient(version, journal, pulls=[{"state": "idle"}, {"state": "idle"}])
+    restarted = RemoteWorker(client, "remote-worker-1", journal=journal, pull_protocol=version)
+    assert asyncio.run(restarted.run_once()) is False
+    assert client.pulled == ["pending-unseen"]
+    assert journal.load() is None and not restarted.stop.is_set()
+    assert asyncio.run(restarted.run_once()) is False
+    assert client.lookup_calls == 1
+    assert len(client.pulled) == 2 and client.pulled[1] != "pending-unseen"
+    journal.close()
+
+
+def test_interrupted_replay_keeps_the_original_key(tmp_path):
+    from sovite.execution_client import ExecutionOutcomeUnknown
+
+    class LostClient(UnseenClient):
+        def pull(self, instance_id, operation_id):
+            self.pulled.append(operation_id)
+            raise ExecutionOutcomeUnknown(instance_id, operation_id)
+
+    journal = _open(tmp_path)
+    client = LostClient(1, journal)
+    worker = RemoteWorker(client, "remote-worker-1", journal=journal)
+    worker._journal_write("pending_pull", "pending-unseen", "pull", expected={"idle", "reserved"})
+    with pytest.raises(Exception):
+        asyncio.run(worker.run_once())
+    assert worker.stop.is_set() and client.pulled == ["pending-unseen"]
+    assert journal.load()["operation_id"] == "pending-unseen"
+    journal.close()
+
+
+@pytest.mark.parametrize("kind", ["pull", "start", "complete"])
+def test_unseen_operation_with_a_job_still_needs_manual_reconciliation(tmp_path, kind):
+    class StatusClient(UnseenClient):
+        def status(self, context):
+            return {"state": "unavailable"}
+
+    journal = _open(tmp_path)
+    client = StatusClient(1, journal)
+    worker = RemoteWorker(client, "remote-worker-1", journal=journal)
+    phase = {"pull": "reserved", "start": "pending_start", "complete": "pending_complete"}[kind]
+    worker._journal_write(phase, "pending-bound", kind, expected={"reserved"},
+                          job={"job_id": "job-1", "generation": "sha256:" + "a" * 64, "fence": "a" * 32})
+    assert asyncio.run(worker.run_once()) is False
+    assert worker.stop.is_set() and client.pulled == []
+    assert journal.load()["phase"] == "manual"
+    journal.close()

@@ -202,6 +202,12 @@ class Platform:
                 input_class=row.resolved.get("input_class", row.resolved["grant"]["input_class"]),
                 generation=row.generation, is_operator=row.resolved.get("submission_role") == "operator",
                 workflow_bound=selected is not None)
+            occurrence = row.resolved.get("operator_occurrence")
+            if occurrence is not None:
+                from .operator_recipes import check_binding
+                check_binding(self, session, occurrence, grant_id=row.grant_id, task=row.task,
+                              input_class=recipe["input_class"], expected_generation=row.generation,
+                              caller=row.caller)
             if purpose == "active":
                 currentness.check_job(self, row, recipe, authorization_started_at=started)
             source_release = row.resolved.get("source_release")
@@ -297,7 +303,8 @@ class Platform:
                workflow_role: str | None = None, source_release: str | None = None,
                transfer_id: str | None = None, previous_attempt: str | None = None,
                selection_reason: str | None = None,
-               repository_run: dict | None = None) -> Job:
+               repository_run: dict | None = None, operator_occurrence: dict | None = None,
+               dispatch_occurrence: dict | None = None, direct_c0: dict | None = None) -> Job:
         from .attempts import previous, validate_metadata
         validate_metadata(previous_attempt, selection_reason)
         try:
@@ -342,16 +349,68 @@ class Platform:
                     or repository_run.get("input_class") != input_class):
                 raise PlatformError("invalid_repository_run", "Repository-run owner binding is invalid", 422)
             request["repository_run"] = repository_run
+        packet_path = False
+        if operator_occurrence is not None:
+            owner_metadata = isinstance(operator_occurrence, dict)
+            operator_path = (owner_metadata and is_operator and caller == "operator"
+                             and "review_packet" not in operator_occurrence)
+            packet_path = (not is_operator and isinstance(operator_occurrence, dict)
+                           and isinstance(operator_occurrence.get("review_packet"), dict))
+            if not (operator_path or packet_path) or any(value is not None for value in (
+                    workflow_binding, repository_run, source_release, transfer_id, previous_attempt, selection_reason)):
+                raise PlatformError("invalid_operator_occurrence", "Occurrence metadata is restricted to its owner admission path", 422)
+            from .operator_recipes import occurrence_identity
+            try:
+                occurrence_key = digest(occurrence_identity(operator_occurrence))
+                if dispatch_occurrence is None and idempotency_key != occurrence_key:
+                    raise ValueError("Trigger identity mismatch")
+                if dispatch_occurrence is not None and not packet_path:
+                    raise ValueError("Dispatch is restricted to typed review packet admission")
+            except (KeyError, TypeError, ValueError):
+                raise PlatformError("invalid_operator_occurrence", "Occurrence identity is invalid", 422) from None
+            request["operator_occurrence"] = operator_occurrence
+        if dispatch_occurrence is not None:
+            if (self.settings.hosting_envelope_path or type(dispatch_occurrence) is not dict
+                    or dispatch_occurrence.get("key") != idempotency_key
+                    or (operator_occurrence is not None and not packet_path)
+                    or any(value is not None for value in (workflow_binding, repository_run,
+                        source_release, transfer_id, previous_attempt, selection_reason))):
+                raise PlatformError("invalid_dispatch_occurrence", "Private owner occurrence metadata is required", 422)
+            request["dispatch_occurrence"] = dispatch_occurrence
+        if direct_c0 is not None:
+            from .direct_c0 import check_submission
+            if any(value is not None for value in (workflow_binding, workflow_role, repository_run, operator_occurrence,
+                    dispatch_occurrence, source_release, transfer_id, previous_attempt, selection_reason)):
+                raise PlatformError("direct_c0_binding_denied", "Private direct C0 admission requires an exact owner occurrence", 403)
+            check_submission(self, direct_c0, task=task, caller=caller, key=idempotency_key, grant_id=grant_id,
+                             input_class=input_class, generation=expected_generation, is_operator=is_operator)
+            request["direct_c0"] = direct_c0
         if expected_generation is not None:
             request["expected_generation"] = expected_generation
         try:
             request_digest = digest(request)
-            key = digest({"caller": caller, "key": idempotency_key})
+            key_material = {"caller": caller, "key": idempotency_key}
+            if operator_occurrence is not None:
+                key_material["domain"] = "operator-occurrence/v1"
+                # Preserve the typed recipe's original occurrence receipt key.
+                # The dispatch journal has its own exact key and Work lineage.
+                key_material["key"] = occurrence_key
+            elif dispatch_occurrence is not None:
+                key_material["domain"] = "dispatch-occurrence/v1"
+            if direct_c0 is not None:
+                key_material["domain"] = "direct-c0/v1"
+            key = digest(key_material)
         except (ValueError, TypeError, RecursionError):
             raise PlatformError("invalid_request", "The task request must contain valid UTF-8 values", 422) from None
         try:
             with self.db.sessions.begin() as session:
                 self.db.authority_lock(session)
+                from .direct_c0 import enrollment_key, require_enrollment, profile_for
+                enrolled = session.get(MetadataRow, enrollment_key(grant_id))
+                if direct_c0 is None and (enrolled is not None or getattr(getattr(self, "direct_c0_profile", None), "grant_id", None) == grant_id):
+                    raise PlatformError("direct_c0_binding_denied", "The dedicated C0 grant requires owner session admission", 403)
+                if direct_c0 is not None:
+                    require_enrollment(session, profile_for(self))
                 existing = session.scalar(select(Job).where(Job.idempotency_key == key))
                 if existing:
                     same_role = existing.resolved.get("submission_role", "caller") == ("operator" if is_operator else "caller")
@@ -361,6 +420,27 @@ class Platform:
                     # Receipt recovery never re-admits or executes work. The result
                     # projection independently rechecks current release authority.
                     return existing
+                if direct_c0 is not None:
+                    from .direct_c0 import unretired
+                    if session.scalar(select(Job.id).where(unretired()).limit(1)) is not None:
+                        raise PlatformError("direct_c0_busy", "A direct C0 occurrence must retire before starting another", 409)
+                dispatch_row = None
+                if dispatch_occurrence is not None:
+                    from .dispatch_admission import check_submission
+                    dispatch_row = check_submission(session, dispatch_occurrence, task=task, caller=caller,
+                        grant_id=grant_id, input_class=input_class, generation=expected_generation,
+                        is_operator=is_operator, key=idempotency_key, operator_occurrence=operator_occurrence)
+                if operator_occurrence is not None:
+                    from .operator_recipes import check_admission
+                    check_admission(self, session, operator_occurrence, grant_id=grant_id,
+                                    task=task, input_class=input_class, expected_generation=expected_generation,
+                                    caller=caller, dispatch_policy_id=(dispatch_row.value["policy_id"] if dispatch_row else None))
+                if operator_occurrence is None:
+                    bundle, _ = self.active(session)
+                    if any(item["grant_id"] == grant_id and (item.get("owner_dispatch_policy") is not None
+                        or (not is_operator and item.get("review_packet", {}).get("caller") == caller))
+                        for item in bundle.get("operator_recipes", [])):
+                        raise PlatformError("review_packet_required", "The collector grant requires enrolled review packet admission", 403)
                 if workflow_binding is not None:
                     selected = self._check_workflow_binding(session, workflow_binding, workflow_role)
                     if selected["grant_id"] != grant_id or selected["input_class"] != input_class:
@@ -385,6 +465,10 @@ class Platform:
                     raise PlatformError("workflow_binding_required", "Output transfers require a bound workflow role", 422)
                 recipe = self.authorize(session, grant_id, caller, input_class, generation=expected_generation, is_operator=is_operator,
                                         workflow_bound=workflow_binding is not None)
+                if direct_c0 is not None:
+                    from .direct_c0 import check_recipe, profile_for
+                    check_recipe(profile_for(self), recipe)
+                    recipe["direct_c0"] = copy.deepcopy(direct_c0)
                 prior = previous(self, session, previous_attempt, caller, role="operator" if is_operator else "caller")
                 if prior is not None:
                     recipe["previous_attempt"] = prior
@@ -405,11 +489,29 @@ class Platform:
                 if workflow_binding is not None:
                     recipe.update(workflow_binding=workflow_binding, workflow_role=workflow_role,
                                   source_release=source_release, transfer_id=transfer_id)
+                if operator_occurrence is not None:
+                    recipe["operator_occurrence"] = copy.deepcopy(operator_occurrence)
+                if dispatch_occurrence is not None:
+                    recipe["dispatch_occurrence"] = copy.deepcopy(dispatch_occurrence)
                 recipe["submission_role"] = "operator" if is_operator else "caller"
                 row = Job(id=uuid.uuid4().hex, receipt="rcpt_" + secrets.token_urlsafe(24), idempotency_key=key, request_digest=request_digest, caller=caller, grant_id=grant_id, generation=recipe["generation"], resolved=recipe, task=task, status="queued", attempts=0, next_attempt_at=time.time())
                 currentness.bind_job(self, row, admission)
                 session.add(row)
-                self.db.audit(session, caller, "task.accepted", row.id, {"grant_id": grant_id, "generation": row.generation})
+                if direct_c0 is not None:
+                    from .direct_c0 import job_index
+                    session.add(MetadataRow(key=job_index(row.id), value=copy.deepcopy(direct_c0)))
+                audit_detail = {"grant_id": grant_id, "generation": row.generation}
+                if operator_occurrence is not None:
+                    audit_detail.update(recipe_id=operator_occurrence["recipe_id"],
+                                        recipe_revision=operator_occurrence["recipe_revision"],
+                                        trigger=operator_occurrence["trigger"])
+                if dispatch_row is not None:
+                    from .dispatch_admission import record_job
+                    record_job(dispatch_row, row)
+                    audit_detail.update(dispatch_occurrence=dispatch_occurrence["key"],
+                                        policy_revision=dispatch_occurrence["policy_revision"],
+                                        route_id=dispatch_occurrence["route_id"])
+                self.db.audit(session, caller, "task.accepted", row.id, audit_detail)
                 session.flush()
                 return row
         except currentness.CurrentnessError as exc:

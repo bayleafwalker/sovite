@@ -2858,6 +2858,7 @@ def test_worker_handles_one_refused_finish_without_reclassification():
             return {"answer": "ok"}
 
     worker = Worker.__new__(Worker)
+    worker.leases = SimpleNamespace(dispatch_occurrence_key=None)
     worker.platform = SimpleNamespace(
         settings=SimpleNamespace(job_timeout_seconds=5, lease_seconds=1),
         store=SimpleNamespace(put=lambda job_id, result: ("object", "a" * 64)),
@@ -2905,6 +2906,7 @@ def test_worker_handles_refusal_inside_store_error_path_once(monkeypatch):
 
     monkeypatch.setattr(asyncio, "to_thread", fail_store)
     worker = Worker.__new__(Worker)
+    worker.leases = SimpleNamespace(dispatch_occurrence_key=None)
     worker.platform = SimpleNamespace(
         settings=SimpleNamespace(job_timeout_seconds=5, lease_seconds=1),
         store=SimpleNamespace(put=lambda job_id, result: None),
@@ -2958,6 +2960,7 @@ def test_worker_routes_store_failure_to_one_finish_call(monkeypatch, failure, ex
     monkeypatch.setattr(asyncio, "to_thread", fail_store)
 
     worker = Worker.__new__(Worker)
+    worker.leases = SimpleNamespace(dispatch_occurrence_key=None)
     worker.platform = SimpleNamespace(
         settings=SimpleNamespace(job_timeout_seconds=5, lease_seconds=1),
         store=SimpleNamespace(put=lambda job_id, result: None),

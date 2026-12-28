@@ -86,6 +86,35 @@ def blocks(*values):
     return chunks
 
 
+def test_direct_responses_preserves_input_prefix_and_caller_label():
+    from types import SimpleNamespace
+    from sovite.repository_native_inference import DirectResponses
+
+    model = {**MODEL, "endpoint": "https://synthetic.invalid/v1", "timeout_seconds": 5}
+    context = SimpleNamespace(model=model, generation="sha256:" + "a" * 64,
+                              job_id="synthetic", fence="b" * 32, deadline=time.time() + 10)
+
+    async def scenario():
+        peer = HttpPeer(blocks(completed()))
+        async with peer.serve():
+            direct = DirectResponses(context)
+            _, headers = direct._responses_destination(time.time() + 5)
+            direct._responses_destination = lambda deadline: (peer.origin + "/responses", headers)
+            first = {**PAYLOAD, "instructions": "stable synthetic instructions"}
+            second = {**first, "input": [*first["input"], {"role": "user", "content": "synthetic follow-up"}]}
+            await direct.responses(model, first)
+            await direct.responses(model, second)
+            assert len(peer.requests) == 2
+            _, first_headers, first_sent = peer.requests[0]
+            _, second_headers, second_sent = peer.requests[1]
+            assert first_headers["user-agent"] == second_headers["user-agent"] == "sovite-platform/native-responses"
+            assert first_sent["instructions"] == second_sent["instructions"]
+            assert second_sent["input"][:len(first_sent["input"])] == first_sent["input"]
+            assert second_sent["tools"] == first_sent["tools"]
+
+    asyncio.run(scenario())
+
+
 def test_fixed_binding_strips_only_local_metadata_and_exposes_completed_usage():
     async def scenario():
         raw = event('response.created', response={'id':'resp_synthetic'}) + completed()
