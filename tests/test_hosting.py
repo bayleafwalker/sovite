@@ -348,7 +348,7 @@ def test_changed_hosting_binding_refuses_dispatch(hosted, change):
     if change in {"resources", "revision", "workspace", "installation_id"}:
         generation = platform.compile(bundle, "author")
         assert generation != rows[0].generation
-        platform.activate(generation, "activator")
+        platform.activate(generation, "activator", expected_current=rows[0].generation)
         deny_dispatch(platform)
 
 
@@ -372,8 +372,10 @@ def test_author_cannot_activate_and_operator_has_no_hosted_policy_role(hosted):
         assert client.post(f"/api/bundles/{generation}/activate", headers={"Origin": settings.public_origin}).status_code == 403
         client.delete("/api/auth/session", headers={"Origin": settings.public_origin})
         assert client.post("/api/auth/session", json={"token": ACTIVATOR}).status_code == 200
-        assert client.post(f"/api/bundles/{generation}/activate").status_code == 403
-        assert client.post(f"/api/bundles/{generation}/activate", headers={"Origin": settings.public_origin}).status_code == 200
+        guarded = f"/api/bundles/{generation}/activate-if-current/{old}"
+        assert client.post(guarded).status_code == 403
+        assert client.post(f"/api/bundles/{generation}/activate", headers={"Origin": settings.public_origin}).status_code == 428
+        assert client.post(guarded, headers={"Origin": settings.public_origin}).status_code == 200
         assert platform.active()[1] == generation
     for role in ("author", "operator"):
         with pytest.raises(PlatformError):
@@ -438,7 +440,7 @@ def test_cross_workspace_tenant_replay_refuses_import(hosted, tmp_path):
     envelope["workspace"] = "workspace-b"
     Path(settings.hosting_envelope_path).write_text(json.dumps(envelope))
     generation = platform.compile(bundle, "author")
-    platform.activate(generation, "activator")
+    platform.activate(generation, "activator", expected_current=row.generation)
     with pytest.raises(ValueError, match="generation"):
         import_qualification(platform.db, settings, generation, str(path))
     row.payload.update(workspace="workspace-b", generation=generation, hosting=envelope_binding(envelope), runtime_binding=runtime_settings_fingerprint(settings))
@@ -783,7 +785,7 @@ def test_review_2b_cli_only_author_credentials_cannot_activate(hosted, monkeypat
         # The selected role variable is authoritative: an author token there is refused
         # by the server rather than falling back to the configured activator token.
         monkeypatch.setenv("SOVITE_ACTIVATOR_TOKEN", AUTHOR)
-        monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation])
+        monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation, "--expected-current", before])
         with pytest.raises(SystemExit) as error:
             cli.main()
         assert error.value.code == 1 and platform.active()[1] == before

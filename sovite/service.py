@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 
+import re
 import secrets
 import json
 import time
@@ -16,6 +17,7 @@ from . import policy
 from . import repository_currentness as currentness
 from .db import Base, BundleRevision, Database, GrantState, Job, MetadataRow, canonical, digest
 from .hosting import compile_bundle, load_envelope
+from .provisioning import same_except_order
 from .qualification import is_qualified, validate_issuers
 from .settings import Settings
 from .storage import ArtifactStore
@@ -34,6 +36,22 @@ class PlatformError(Exception):
         self.receipt = receipt
 
 
+class ActivationRefused(PlatformError):
+    """An activation refused against the active generation observed under the lock."""
+
+    def __init__(self, code: str, message: str, observed: str | None, status: int = 409):
+        super().__init__(code, message, status)
+        self.observed = observed
+
+
+GENERATION = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _recordable(generation: str | None) -> str | None:
+    # Caller text that is not a generation could be anything, including a credential.
+    return generation if generation is None or GENERATION.fullmatch(generation) else "invalid"
+
+
 class Platform:
     def __init__(self, settings: Settings, *, repository_currentness_authorizer=None):
         self.settings = settings
@@ -41,13 +59,16 @@ class Platform:
         self.db = Database(settings.database_url, schema=settings.database_schema)
         self.store = ArtifactStore(settings)
 
-    def initialize(self):
+    def initialize(self, *, bootstrap: bool = True):
         validate_issuers(self.settings)
         self.db.initialize(self.settings.database_migrate)
         with self.db.sessions() as session:
             active = session.get(MetadataRow, "active_generation")
         # API replicas do not silently revert a revision loaded through the CLI.
         if active is None and not self.settings.hosting_envelope_path:
+            if not bootstrap:
+                # The guarded activation that follows refuses and records it.
+                return
             self.reload(self.settings.bundle_path, initial=True)
         elif not self.settings.require_qualification:
             bundle, _ = self.active()
@@ -67,7 +88,8 @@ class Platform:
         if role != required and not (role == "operator" and not api and not self.settings.hosting_envelope_path):
             raise PlatformError("forbidden", f"{required.capitalize()} access is required", 403)
 
-    def reload(self, path: str, initial: bool = False, role: str = "operator") -> str:
+    def reload(self, path: str, initial: bool = False, role: str = "operator", *,
+               expected_current: str | None = None, allow_reorder_only: bool = False) -> str:
         if self.settings.hosting_envelope_path:
             raise PlatformError("hosted_reload_forbidden", "Hosted policy requires compile by an author, then activate <generation> by an activator", 403)
         self.policy_role(role, "activator")
@@ -77,11 +99,38 @@ class Platform:
         with self.db.sessions.begin() as session:
             if session.get(BundleRevision, generation) is None:
                 session.add(BundleRevision(generation=generation, bundle=bundle))
-        return self.activate(generation, role, initial)
+        return self.activate(generation, role, initial, expected_current=expected_current,
+                             allow_reorder_only=allow_reorder_only)
 
-    def activate(self, generation: str, role: str = "operator", initial: bool = False) -> str:
+    def activate(self, generation: str, role: str = "operator", initial: bool = False,
+                 *, expected_current: str | None = None, allow_reorder_only: bool = False) -> str:
+        """Activate a compiled generation; a refusal is recorded in the audit chain."""
         self.policy_role(role, "activator")
+        try:
+            return self._activate(generation, role, initial, expected_current, allow_reorder_only)
+        except (PlatformError, ValueError) as exc:
+            if not initial:
+                self._record_refusal(generation, role, expected_current, exc)
+            raise
+
+    def _record_refusal(self, generation: str, role: str, expected_current: str | None, exc: Exception):
+        """Record a refusal in its own transaction, after the activation rolled back."""
+        with self.db.sessions.begin() as session:
+            self.db.authority_lock(session)
+            if isinstance(exc, ActivationRefused):
+                observed = exc.observed
+            else:
+                row = session.get(MetadataRow, "active_generation")
+                observed = row.value.get("generation") if row else None
+            self.db.audit(session, role, "configuration.activation_refused", _recordable(generation), {
+                "reason": getattr(exc, "code", "invalid_bundle"),
+                "expected_current": _recordable(expected_current), "observed_current": observed})
+
+    def _activate(self, generation: str, role: str, initial: bool, expected_current: str | None,
+                  allow_reorder_only: bool) -> str:
         with self.db.sessions() as session:
+            if expected_current is not None and session.get(MetadataRow, "active_generation") is None:
+                raise ActivationRefused("configuration_changed", "No generation is active", None)
             revision = session.get(BundleRevision, generation)
             if revision is None:
                 raise PlatformError("configuration_missing", "Compile the configuration before activation", 404)
@@ -92,25 +141,37 @@ class Platform:
             raise PlatformError("qualification_cannot_be_disabled", "Enforced deployments require trusted qualification", 400)
         with self.db.sessions.begin() as session:
             self.db.authority_lock(session)
-            self.activate_bundle(session, bundle, generation, role=role, initial=initial)
+            self.activate_bundle(session, bundle, generation, role=role, initial=initial,
+                                 expected_current=expected_current, allow_reorder_only=allow_reorder_only)
         return generation
 
-    def activate_bundle(self, session, bundle: dict, generation: str, *, role: str = "operator", initial: bool = False):
-        """Activate a validated bundle while holding the database authority lock."""
+    def activate_bundle(self, session, bundle: dict, generation: str, *,
+                        role: str = "operator", initial: bool = False,
+                        expected_current: str | None = None, allow_reorder_only: bool = False):
+        """Activate a validated bundle while holding the database authority lock.
+
+        A refusal raises inside the caller's transaction. ``activate`` records it
+        after the rollback; a caller that owns the transaction records its own.
+        """
         self.policy_role(role, "activator")
         bundle, expected = compile_bundle(bundle, load_envelope(self.settings.hosting_envelope_path))
         if generation != expected:
             raise PlatformError("hosting_changed", "Recompile against the current hosting envelope", 409)
         if bundle.get("mode") == "enforced" and not self.settings.require_qualification:
             raise PlatformError("qualification_cannot_be_disabled", "Enforced deployments require trusted qualification", 400)
+        row = session.get(MetadataRow, "active_generation")
+        old = row.value.get("generation") if row else None
+        # The comparisons and mutation share the existing authority lock.
+        if expected_current is not None and old != expected_current:
+            raise ActivationRefused("configuration_changed", "The active generation differs from the expected generation", old)
+        if old is not None and old != generation:
+            self._check_change(session, old, bundle, guarded=expected_current is not None,
+                               allow_reorder_only=allow_reorder_only)
         if session.get(BundleRevision, generation) is None:
             session.add(BundleRevision(generation=generation, bundle=bundle))
-        row = session.get(MetadataRow, "active_generation")
         if row:
-            old = row.value.get("generation")
             row.value = {"generation": generation}
         else:
-            old = None
             session.add(MetadataRow(key="active_generation", value={"generation": generation}))
         for grant in bundle.get("grants", []):
             if session.get(GrantState, grant["id"]) is None:
@@ -120,7 +181,30 @@ class Platform:
             # into a new route or resurrect authorization removed in another revision.
             session.execute(update(Job).where(Job.status.in_(["queued", "retry_wait"]), Job.generation != generation).values(status="blocked", error_code="revision_superseded", finished_at=time.time(), updated_at=time.time()))
             session.execute(update(Job).where(Job.status == "running", Job.generation != generation).values(cancel_requested=True))
-        self.db.audit(session, role, "configuration.initialized" if initial else "configuration.activated", generation, {"previous_generation": old, "mode": bundle.get("mode", "development")})
+        detail = {"previous_generation": old, "mode": bundle.get("mode", "development")}
+        if expected_current is not None:
+            detail["expected_current"] = expected_current
+        if allow_reorder_only:
+            detail["allow_reorder_only"] = True
+        self.db.audit(session, role, "configuration.initialized" if initial else "configuration.activated", generation, detail)
+
+    def _check_change(self, session, old: str, bundle: dict, *, guarded: bool, allow_reorder_only: bool):
+        """Refuse an unguarded or a reorder-only change of an active installation."""
+        revision = session.get(BundleRevision, old)
+        enforced = bool(self.settings.hosting_envelope_path) or revision is None or revision.bundle.get("mode") == "enforced"
+        if enforced and not guarded:
+            raise ActivationRefused("precondition_required",
+                "Changing an active enforced installation requires the expected current generation", old, 428)
+        if allow_reorder_only or revision is None or not same_except_order(revision.bundle, bundle):
+            return
+        try:
+            # A changed hosting envelope is a real change even with the same bundle.
+            _, current = compile_bundle(revision.bundle, load_envelope(self.settings.hosting_envelope_path))
+        except (ValueError, OSError):
+            return
+        if current == old:
+            raise ActivationRefused("reorder_only",
+                "The change only reorders resources; it would block queued work without changing any resource", old)
 
     def active(self, session=None) -> tuple[dict, str]:
         if session is None:
@@ -554,16 +638,51 @@ class Platform:
                     raise PlatformError("grant_disabled", "The desired configuration disables this grant", 403)
                 if not is_qualified(session, self.settings, generation, bundle.get("default_profile", "local")):
                     raise PlatformError("qualification_required", "Re-enablement requires current qualification", 403)
-            row = session.get(GrantState, grant_id)
-            if row is None:
-                row = GrantState(id=grant_id)
-                session.add(row)
-            row.inhibited, row.reason, row.updated_at = inhibit, reason, time.time()
-            if inhibit:
-                session.execute(update(Job).where(Job.grant_id == grant_id, Job.status == "running").values(cancel_requested=True, updated_at=time.time()))
-                session.execute(update(Job).where(Job.grant_id == grant_id, Job.status.in_(["queued", "retry_wait"])).values(status="blocked", error_code="grant_inhibited", finished_at=time.time(), updated_at=time.time()))
-            self.db.audit(session, "operator", "grant.inhibited" if inhibit else "grant.resumed", grant_id, {"reason": reason, "generation": generation})
-            return {"id": grant_id, "inhibited": inhibit, "reason": reason, "updated_at": row.updated_at}
+            return self._set_grant_inhibit(session, grant_id, reason, inhibit, generation)
+
+    def _set_grant_inhibit(self, session, grant_id, reason, inhibit, generation):
+        row = session.get(GrantState, grant_id)
+        if row is None:
+            row = GrantState(id=grant_id)
+            session.add(row)
+        row.inhibited, row.reason, row.updated_at = inhibit, reason, time.time()
+        if inhibit:
+            session.execute(update(Job).where(Job.grant_id == grant_id, Job.status == "running").values(cancel_requested=True, updated_at=time.time()))
+            session.execute(update(Job).where(Job.grant_id == grant_id, Job.status.in_(["queued", "retry_wait"])).values(status="blocked", error_code="grant_inhibited", finished_at=time.time(), updated_at=time.time()))
+        self.db.audit(session, "operator", "grant.inhibited" if inhibit else "grant.resumed", grant_id, {"reason": reason, "generation": generation})
+        return {"id": grant_id, "inhibited": inhibit, "reason": reason, "updated_at": row.updated_at}
+
+    def recovery_lock(self, reason: str, *, include_generation: str | None = None) -> dict:
+        """Hold active grants and, optionally, grants in a compiled recovery target."""
+        if not reason.strip() or len(reason) > 500:
+            raise PlatformError("invalid_reason", "Provide an operational reason of 1..500 characters", 422)
+        with self.db.sessions.begin() as session:
+            self.db.authority_lock(session)
+            # A changed hosting envelope can invalidate the active bundle.
+            # Recovery must still be able to hold its recorded grant IDs.
+            active = session.get(MetadataRow, "active_generation")
+            if active is None:
+                raise PlatformError("not_initialized", "The platform has no active configuration", 503)
+            generation = active.value["generation"]
+            revision = session.get(BundleRevision, generation)
+            if revision is None:
+                raise PlatformError("configuration_missing", "The active configuration revision is unavailable", 503)
+            grant_ids = {grant["id"] for grant in revision.bundle["grants"]}
+            if include_generation is not None:
+                revision = session.get(BundleRevision, include_generation)
+                if revision is None:
+                    raise PlatformError("not_found", "Recovery target revision not found", 404)
+                target, expected = compile_bundle(revision.bundle, load_envelope(self.settings.hosting_envelope_path))
+                if expected != include_generation:
+                    raise PlatformError("hosting_changed", "Recompile against the current hosting envelope", 409)
+                grant_ids.update(grant["id"] for grant in target["grants"])
+            for grant_id in sorted(grant_ids):
+                self._set_grant_inhibit(session, grant_id, reason, True, generation)
+            detail = {"reason": reason, "grants": len(grant_ids)}
+            if include_generation is not None:
+                detail["include_generation"] = include_generation
+            self.db.audit(session, "operator", "recovery.locked", generation, detail)
+            return {"status": "locked", "grants": len(grant_ids), "generation": generation}
 
     def inhibit_binding(self, binding_id: str, reason: str, inhibit: bool = True) -> dict:
         from .authority import Authority

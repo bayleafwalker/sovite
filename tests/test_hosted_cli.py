@@ -100,7 +100,7 @@ def test_hosted_compile_and_activate_use_api_without_database(hosted, monkeypatc
             assert session.get(BundleRevision, compiled["generation"]) is not None
         monkeypatch.delenv("SOVITE_AUTHOR_TOKEN")
         monkeypatch.setenv("SOVITE_ACTIVATOR_TOKEN", ACTIVATOR)
-        monkeypatch.setattr(sys, "argv", ["sovite", "activate", compiled["generation"]])
+        monkeypatch.setattr(sys, "argv", ["sovite", "activate", compiled["generation"], "--expected-current", before])
         cli.main()
         activated = json.loads(capsys.readouterr().out)
         assert activated == {"status": "activated", "generation": compiled["generation"]}
@@ -122,7 +122,7 @@ def test_hosted_cli_role_boundary_is_server_enforced(hosted, monkeypatch, capsys
         assert platform.active()[1] == before
         for token in (OPERATOR, CALLER, AUTHOR):
             monkeypatch.setenv("SOVITE_ACTIVATOR_TOKEN", token)
-            monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation])
+            monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation, "--expected-current", before])
             with pytest.raises(SystemExit) as error:
                 cli.main()
             assert error.value.code == 1
@@ -136,7 +136,7 @@ def test_hosted_cli_role_boundary_is_server_enforced(hosted, monkeypatch, capsys
             assert error.value.code == 1
             capsys.readouterr()
         monkeypatch.setenv("SOVITE_ACTIVATOR_TOKEN", ACTIVATOR)
-        monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation])
+        monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation, "--expected-current", before])
         cli.main()
         assert json.loads(capsys.readouterr().out) == {"status": "activated", "generation": generation}
         assert platform.active()[1] == generation
@@ -145,6 +145,7 @@ def test_hosted_cli_role_boundary_is_server_enforced(hosted, monkeypatch, capsys
 def test_hosted_cli_reads_only_the_selected_role(hosted, monkeypatch, capsys):
     settings, platform, bundle, _ = hosted
     clean_env(monkeypatch, settings)
+    before = platform.active()[1]
     bundle["metadata"]["version"] = "role-scoped"
     Path(settings.bundle_path).write_text(yaml.safe_dump(bundle))
     # Malformed unrelated role, caller, database and qualification settings must not
@@ -162,7 +163,7 @@ def test_hosted_cli_reads_only_the_selected_role(hosted, monkeypatch, capsys):
         generation = json.loads(capsys.readouterr().out)["generation"]
         monkeypatch.setenv("SOVITE_AUTHOR_TOKEN", "short")
         monkeypatch.setenv("SOVITE_ACTIVATOR_TOKEN", ACTIVATOR)
-        monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation])
+        monkeypatch.setattr(sys, "argv", ["sovite", "activate", generation, "--expected-current", before])
         cli.main()
         assert platform.active()[1] == generation
 

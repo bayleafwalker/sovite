@@ -408,7 +408,8 @@ and signatures reuse `qualifications`.
 
 Bundle authoring and activation are distinct authenticated roles. An `author`
 submits/compiles drafts through `POST /api/bundles`; an `activator` selects a
-compiled generation through `POST /api/bundles/{generation}/activate`.
+compiled generation through `POST /api/bundles/{generation}/activate` when none is
+active, and otherwise through `activate-if-current/{expected_current}`.
 Compilation stores a revision without changing active authority. Activation
 recompiles against the current envelope and preserves the existing supersession
 and inhibit rules. First hosted startup does not activate the file automatically.
