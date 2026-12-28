@@ -281,6 +281,7 @@ def main():
         if args.command == "ops":
             from .operations_cli import execute
             emit(execute(args))
+            return
         if args.command == "provision-plan":
             from .provisioning import plan_bundle
             emit(plan_bundle(
