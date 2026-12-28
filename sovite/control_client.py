@@ -30,6 +30,14 @@ _UNSAFE_URL = re.compile(r"[\s\x00-\x1f\x7f]")
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
 
+# Fixed local text for refusals a caller can act on; server text is never shown.
+_ACTIVATION_REFUSALS = {
+    "configuration_changed": "the active generation is not the expected one; observe and compare again before retrying",
+    "precondition_required": "a generation is already active; pass --expected-current with the generation this change replaces",
+    "reorder_only": "the change only reorders resources; pass --allow-reorder-only if the order is deliberate",
+}
+
+
 class ControlError(ValueError):
     """The control request produced no confirmed result.
 
@@ -139,6 +147,24 @@ def _transport_failure(operation: str) -> ControlError:
     )
 
 
+def _refusal(response: httpx.Response) -> str:
+    """Fixed text for a known refusal code, otherwise nothing."""
+    if response.status_code not in {409, 428}:
+        return ""
+    if (response.headers.get("content-encoding") or "").strip().lower() not in {"", "identity"}:
+        return ""
+    data = bytearray()
+    for chunk in response.iter_bytes():
+        data.extend(chunk)
+        if len(data) > MAX_RESPONSE_BYTES:
+            return ""
+    try:
+        text = _ACTIVATION_REFUSALS.get(json.loads(bytes(data))["detail"]["code"])
+    except (TypeError, ValueError, KeyError, RecursionError):
+        return ""
+    return ": " + text if text else ""
+
+
 def _post(*, operation: str, url: str, token: str, body: bytes, target: ControlTarget,
           expected_status: int, expected_state: str, transport: httpx.BaseTransport | None = None,
           requested_generation: str | None = None) -> dict:
@@ -155,6 +181,7 @@ def _post(*, operation: str, url: str, token: str, body: bytes, target: ControlT
                 if response.status_code != expected_status:
                     raise ControlError(
                         f"{operation} failed: the control server returned status {response.status_code}"
+                        + (_refusal(response) if operation == "Activation" else "")
                     )
                 encoding = (response.headers.get("content-encoding") or "").strip().lower()
                 if encoding not in {"", "identity"}:
@@ -205,13 +232,18 @@ def compile_command(path: str | None = None, *, env=None, transport: httpx.BaseT
     )
 
 
-def activate_command(generation: str, *, expected_current: str | None = None, env=None, transport: httpx.BaseTransport | None = None) -> dict:
+def activate_command(generation: str, *, expected_current: str | None = None, allow_reorder_only: bool = False,
+                     env=None, transport: httpx.BaseTransport | None = None) -> dict:
     """Activate one compiled generation as the activator role through the control API."""
     env = os.environ if env is None else env
     target = target_from_env(env)
     token = role_token(env, ACTIVATOR_TOKEN_ENV)
     requested = validated_generation(generation)
     suffix = "/activate" if expected_current is None else "/activate-if-current/" + validated_generation(expected_current)
+    if allow_reorder_only:
+        if expected_current is None:
+            raise ControlError("--allow-reorder-only requires --expected-current")
+        suffix += "?allow_reorder_only=true"
     return _post(
         operation="Activation",
         url=target.origin + "/api/bundles/" + requested + suffix,

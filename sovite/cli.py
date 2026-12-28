@@ -21,7 +21,7 @@ from . import __version__, policy
 from .db import Database, DatabaseSchemaError, Job, WorkerExecutionLease, WorkerHeartbeat
 from .hosting import compile_bundle, load_envelope, load_json
 from .qualification import export_qualification, import_qualification, initialize_keys, issue_qualification, runtime_settings_fingerprint, write_qualification
-from .service import Platform
+from .service import ActivationRefused, Platform
 from .settings import Settings
 from .worker import Worker, healthy_worker_count
 
@@ -164,6 +164,14 @@ async def assessment(settings: Settings, output: str) -> dict:
     return evidence
 
 
+def _activation_guards(command):
+    command.add_argument("--expected-current", metavar="GENERATION",
+        help="Refuse unless this generation is active now (compare-and-set only; it does not check that the change was reviewed). "
+             "Required to change an active enforced or hosted installation")
+    command.add_argument("--allow-reorder-only", action="store_true",
+        help="Accept a change that only reorders resources; it still blocks queued work of the old generation")
+
+
 def _build_parser():
     parser = OperatorArgumentParser(
         prog="sovite", description="Operate the provisioned agent platform.",
@@ -208,6 +216,8 @@ def _build_parser():
         short, long = descriptions[name]
         command = commands.add_parser(name, help=short, description=long)
         command.add_argument("path", nargs="?", metavar="BUNDLE", help="Bundle YAML path (defaults to SOVITE_BUNDLE_PATH)")
+        if name == "reload":
+            _activation_guards(command)
     workflow = commands.add_parser("workflow", help="Validate or bind a delivery workflow",
                                    description="Validate a delivery workflow or compile its immutable binding without dispatching it.")
     workflow_commands = workflow.add_subparsers(dest="workflow_command", required=True)
@@ -221,16 +231,18 @@ def _build_parser():
     workflow_compile.add_argument("--session-policy-ref", required=True, help="JSON revision reference, not dispatch authority")
     workflow_compile.add_argument("--input-class", help="Defaults to the most restrictive class in the bundle")
     workflow_compile.add_argument("--output", help="Write the immutable binding to a new JSON file")
-    provision = commands.add_parser("provision-plan", help="Review changes between two declared bundles",
-                                    description="Compare reviewed baseline and desired declarations offline; no server access or activation.")
-    provision.add_argument("--baseline", required=True, help="Previously reviewed bundle YAML")
+    provision = commands.add_parser("provision-plan", help="Compare two declared bundles",
+                                    description="Compare baseline and desired declarations offline; no server access or activation. "
+                                                "The output is not evidence of review. Exits 1 when the change only reorders resources.")
+    provision.add_argument("--baseline", required=True, help="Bundle YAML declared as the baseline")
     provision.add_argument("--desired", required=True, help="Proposed bundle YAML")
     provision.add_argument("--baseline-envelope", help="Optional baseline hosting envelope JSON")
     provision.add_argument("--desired-envelope", help="Optional desired hosting envelope JSON")
+    provision.add_argument("--allow-reorder-only", action="store_true", help="Accept a change that only reorders resources")
     activate = commands.add_parser("activate", help="Activate a compiled configuration generation",
                                    description="Activate an already compiled configuration generation.")
     activate.add_argument("generation", metavar="GENERATION", help="Compiled generation identifier")
-    activate.add_argument("--expected-current", help="Refuse activation unless this reviewed baseline is still active")
+    _activation_guards(activate)
     keys = commands.add_parser("keys", help="Initialize qualification signing keys",
                                description="Create the qualification signing key pair if it is not already initialized.")
     keys.add_argument("action", choices=["init"], metavar="{init}", help="init creates the signing keys")
@@ -284,12 +296,16 @@ def main():
             return
         if args.command == "provision-plan":
             from .provisioning import plan_bundle
-            emit(plan_bundle(
+            report = plan_bundle(
                 policy.load_bundle(args.baseline)[0],
                 policy.load_bundle(args.desired)[0],
                 baseline_envelope=load_envelope(args.baseline_envelope),
                 desired_envelope=load_envelope(args.desired_envelope),
-            ))
+            )
+            emit(report)
+            if report["reorder_only"] and not args.allow_reorder_only:
+                print("The change only reorders resources; activation refuses it without --allow-reorder-only.", file=sys.stderr)
+                raise SystemExit(1)
             return
         if args.command == "workflow":
             from .workflows import compile_workflow, load_workflow
@@ -345,7 +361,8 @@ def main():
             if args.command == "compile":
                 emit(control_client.compile_command(args.path))
             elif args.command == "activate":
-                emit(control_client.activate_command(args.generation, expected_current=args.expected_current))
+                emit(control_client.activate_command(args.generation, expected_current=args.expected_current,
+                                                     allow_reorder_only=args.allow_reorder_only))
             else:
                 raise control_client.ControlError(
                     "Hosted mode does not support reload: compile the bundle with an author credential, "
@@ -392,7 +409,7 @@ def main():
             owner = ReviewRuntimeFile(settings, platform).current().owner
             emit(read_intents(owner, occurrence_id=args.occurrence_id, after=args.after, limit=args.limit))
             return
-        if args.command == "activate" and args.expected_current is not None:
+        if args.command in {"activate", "reload"} and args.expected_current is not None:
             platform.initialize(bootstrap=False)
         else:
             platform.initialize()
@@ -406,11 +423,13 @@ def main():
         elif args.command == "reload":
             from .api import token_identity
             auth = token_identity(os.environ.get("SOVITE_ADMIN_TOKEN", ""), settings)
-            emit({"status": "activated", "generation": platform.reload(args.path or settings.bundle_path, role=auth[1] if auth else "operator"), "existing_sessions": "Previous revisions are blocked; running tasks receive cancellation intent"})
+            emit({"status": "activated", "generation": platform.reload(args.path or settings.bundle_path, role=auth[1] if auth else "operator",
+                expected_current=args.expected_current, allow_reorder_only=args.allow_reorder_only), "existing_sessions": "Previous revisions are blocked; running tasks receive cancellation intent"})
         elif args.command == "activate":
             from .api import token_identity
             auth = token_identity(os.environ.get("SOVITE_ADMIN_TOKEN", ""), settings)
-            emit({"status": "activated", "generation": platform.activate(args.generation, role=auth[1] if auth else "operator", expected_current=args.expected_current)})
+            emit({"status": "activated", "generation": platform.activate(args.generation, role=auth[1] if auth else "operator",
+                expected_current=args.expected_current, allow_reorder_only=args.allow_reorder_only)})
         elif args.command == "worker":
             logging.basicConfig(level=logging.INFO)
             async def run_worker():
@@ -465,7 +484,7 @@ def main():
         # Do not print upstream exception bodies or credentials.
         if isinstance(exc, DatabaseSchemaError):
             print(json.dumps({"code": exc.code, "message": str(exc)}), file=sys.stderr)
-        elif getattr(exc, "code", None) == "configuration_changed":
+        elif isinstance(exc, ActivationRefused):
             print(json.dumps({"code": exc.code, "message": exc.message}), file=sys.stderr)
         elif isinstance(exc, (ValueError, policy.PolicyError)):
             print(str(exc), file=sys.stderr)

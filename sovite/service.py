@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 
+import re
 import secrets
 import json
 import time
@@ -16,6 +17,7 @@ from . import policy
 from . import repository_currentness as currentness
 from .db import Base, BundleRevision, Database, GrantState, Job, MetadataRow, canonical, digest
 from .hosting import compile_bundle, load_envelope
+from .provisioning import same_except_order
 from .qualification import is_qualified, validate_issuers
 from .settings import Settings
 from .storage import ArtifactStore
@@ -34,6 +36,22 @@ class PlatformError(Exception):
         self.receipt = receipt
 
 
+class ActivationRefused(PlatformError):
+    """An activation refused against the active generation observed under the lock."""
+
+    def __init__(self, code: str, message: str, observed: str | None, status: int = 409):
+        super().__init__(code, message, status)
+        self.observed = observed
+
+
+GENERATION = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _recordable(generation: str | None) -> str | None:
+    # Caller text that is not a generation could be anything, including a credential.
+    return generation if generation is None or GENERATION.fullmatch(generation) else "invalid"
+
+
 class Platform:
     def __init__(self, settings: Settings, *, repository_currentness_authorizer=None):
         self.settings = settings
@@ -49,7 +67,8 @@ class Platform:
         # API replicas do not silently revert a revision loaded through the CLI.
         if active is None and not self.settings.hosting_envelope_path:
             if not bootstrap:
-                raise PlatformError("configuration_changed", "No active reviewed baseline exists", 409)
+                # The guarded activation that follows refuses and records it.
+                return
             self.reload(self.settings.bundle_path, initial=True)
         elif not self.settings.require_qualification:
             bundle, _ = self.active()
@@ -69,7 +88,8 @@ class Platform:
         if role != required and not (role == "operator" and not api and not self.settings.hosting_envelope_path):
             raise PlatformError("forbidden", f"{required.capitalize()} access is required", 403)
 
-    def reload(self, path: str, initial: bool = False, role: str = "operator") -> str:
+    def reload(self, path: str, initial: bool = False, role: str = "operator", *,
+               expected_current: str | None = None, allow_reorder_only: bool = False) -> str:
         if self.settings.hosting_envelope_path:
             raise PlatformError("hosted_reload_forbidden", "Hosted policy requires compile by an author, then activate <generation> by an activator", 403)
         self.policy_role(role, "activator")
@@ -79,12 +99,38 @@ class Platform:
         with self.db.sessions.begin() as session:
             if session.get(BundleRevision, generation) is None:
                 session.add(BundleRevision(generation=generation, bundle=bundle))
-        return self.activate(generation, role, initial)
+        return self.activate(generation, role, initial, expected_current=expected_current,
+                             allow_reorder_only=allow_reorder_only)
 
     def activate(self, generation: str, role: str = "operator", initial: bool = False,
-                 *, expected_current: str | None = None) -> str:
+                 *, expected_current: str | None = None, allow_reorder_only: bool = False) -> str:
+        """Activate a compiled generation; a refusal is recorded in the audit chain."""
         self.policy_role(role, "activator")
+        try:
+            return self._activate(generation, role, initial, expected_current, allow_reorder_only)
+        except (PlatformError, ValueError) as exc:
+            if not initial:
+                self._record_refusal(generation, role, expected_current, exc)
+            raise
+
+    def _record_refusal(self, generation: str, role: str, expected_current: str | None, exc: Exception):
+        """Record a refusal in its own transaction, after the activation rolled back."""
+        with self.db.sessions.begin() as session:
+            self.db.authority_lock(session)
+            if isinstance(exc, ActivationRefused):
+                observed = exc.observed
+            else:
+                row = session.get(MetadataRow, "active_generation")
+                observed = row.value.get("generation") if row else None
+            self.db.audit(session, role, "configuration.activation_refused", _recordable(generation), {
+                "reason": getattr(exc, "code", "invalid_bundle"),
+                "expected_current": _recordable(expected_current), "observed_current": observed})
+
+    def _activate(self, generation: str, role: str, initial: bool, expected_current: str | None,
+                  allow_reorder_only: bool) -> str:
         with self.db.sessions() as session:
+            if expected_current is not None and session.get(MetadataRow, "active_generation") is None:
+                raise ActivationRefused("configuration_changed", "No generation is active", None)
             revision = session.get(BundleRevision, generation)
             if revision is None:
                 raise PlatformError("configuration_missing", "Compile the configuration before activation", 404)
@@ -96,13 +142,17 @@ class Platform:
         with self.db.sessions.begin() as session:
             self.db.authority_lock(session)
             self.activate_bundle(session, bundle, generation, role=role, initial=initial,
-                                 expected_current=expected_current)
+                                 expected_current=expected_current, allow_reorder_only=allow_reorder_only)
         return generation
 
     def activate_bundle(self, session, bundle: dict, generation: str, *,
                         role: str = "operator", initial: bool = False,
-                        expected_current: str | None = None):
-        """Activate a validated bundle while holding the database authority lock."""
+                        expected_current: str | None = None, allow_reorder_only: bool = False):
+        """Activate a validated bundle while holding the database authority lock.
+
+        A refusal raises inside the caller's transaction. ``activate`` records it
+        after the rollback; a caller that owns the transaction records its own.
+        """
         self.policy_role(role, "activator")
         bundle, expected = compile_bundle(bundle, load_envelope(self.settings.hosting_envelope_path))
         if generation != expected:
@@ -111,9 +161,12 @@ class Platform:
             raise PlatformError("qualification_cannot_be_disabled", "Enforced deployments require trusted qualification", 400)
         row = session.get(MetadataRow, "active_generation")
         old = row.value.get("generation") if row else None
-        # The comparison and mutation share the existing authority lock.
+        # The comparisons and mutation share the existing authority lock.
         if expected_current is not None and old != expected_current:
-            raise PlatformError("configuration_changed", "The active generation differs from the reviewed baseline", 409)
+            raise ActivationRefused("configuration_changed", "The active generation differs from the expected generation", old)
+        if old is not None and old != generation:
+            self._check_change(session, old, bundle, guarded=expected_current is not None,
+                               allow_reorder_only=allow_reorder_only)
         if session.get(BundleRevision, generation) is None:
             session.add(BundleRevision(generation=generation, bundle=bundle))
         if row:
@@ -131,7 +184,27 @@ class Platform:
         detail = {"previous_generation": old, "mode": bundle.get("mode", "development")}
         if expected_current is not None:
             detail["expected_current"] = expected_current
+        if allow_reorder_only:
+            detail["allow_reorder_only"] = True
         self.db.audit(session, role, "configuration.initialized" if initial else "configuration.activated", generation, detail)
+
+    def _check_change(self, session, old: str, bundle: dict, *, guarded: bool, allow_reorder_only: bool):
+        """Refuse an unguarded or a reorder-only change of an active installation."""
+        revision = session.get(BundleRevision, old)
+        enforced = bool(self.settings.hosting_envelope_path) or revision is None or revision.bundle.get("mode") == "enforced"
+        if enforced and not guarded:
+            raise ActivationRefused("precondition_required",
+                "Changing an active enforced installation requires the expected current generation", old, 428)
+        if allow_reorder_only or revision is None or not same_except_order(revision.bundle, bundle):
+            return
+        try:
+            # A changed hosting envelope is a real change even with the same bundle.
+            _, current = compile_bundle(revision.bundle, load_envelope(self.settings.hosting_envelope_path))
+        except (ValueError, OSError):
+            return
+        if current == old:
+            raise ActivationRefused("reorder_only",
+                "The change only reorders resources; it would block queued work without changing any resource", old)
 
     def active(self, session=None) -> tuple[dict, str]:
         if session is None:

@@ -510,7 +510,10 @@ After explicit database migration, `sovite init` leaves a new hosted installatio
 awaiting activation. Authors submit `{"bundle": ...}` to `POST /api/bundles` or
 run `sovite compile path/to/bundle.yaml` with `SOVITE_AUTHOR_TOKEN`. An activator
 calls `POST /api/bundles/{generation}/activate` or runs
-`sovite activate GENERATION` with `SOVITE_ACTIVATOR_TOKEN`. Both hosted CLI
+`sovite activate GENERATION` with `SOVITE_ACTIVATOR_TOKEN` for the first
+activation. Every later change must name the generation it replaces, with
+`--expected-current` or the `activate-if-current` route; see
+[activation guards](DECLARATIVE-LIFECYCLE.md#activation-guards). Both hosted CLI
 commands are authenticated clients of the running control service: they send one
 bounded HTTPS request, need no database credential, and never read
 `SOVITE_HOSTING_ENVELOPE`, whose authority stays with the serving process.

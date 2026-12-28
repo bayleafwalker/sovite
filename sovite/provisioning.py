@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 from .hosting import compile_bundle
-from .policy import DEFINITIONS
+from .policy import DEFINITIONS, bundle_generation
 
 SECTIONS = (*DEFINITIONS, "connector_roles", "output_contracts")
+
+
+def same_except_order(before: dict, after: dict) -> bool:
+    """Whether two compiled bundles differ at most in the order of listed resources.
+
+    Order may carry meaning, so this never makes two generations equivalent. It
+    identifies a change that names no changed resource and must be deliberate.
+    """
+    def ordered(bundle):
+        return bundle_generation({key: sorted(value, key=lambda row: row["id"]) if key in SECTIONS else value
+                                  for key, value in bundle.items()})
+    return ordered(before) == ordered(after)
 
 
 def plan_bundle(baseline: dict, desired: dict, *, baseline_envelope=None,
@@ -49,6 +61,7 @@ def plan_bundle(baseline: dict, desired: dict, *, baseline_envelope=None,
         "baseline_kind": "operator-supplied-declaration",
         "resource_changes": changes,
         "reordered_sections": reordered,
+        "reorder_only": changed and baseline_envelope == desired_envelope and same_except_order(before, after),
         "changed_bundle_fields": fields,
         "hosting_envelope_changed": baseline_envelope != desired_envelope,
         "activation_effect": {

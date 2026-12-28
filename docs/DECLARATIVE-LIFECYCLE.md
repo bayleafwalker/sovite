@@ -30,7 +30,8 @@ new work owner. No live installation is asserted by this document.
    hosting envelopes using `--baseline-envelope` and `--desired-envelope`.
    Omit these only when comparing non-hosted declarations. The plan exposes
    changed resource IDs, relative order changes among retained IDs, top-level changes, and generation effects, not
-   instruction text or resource values. Its baseline is a supplied declaration,
+   instruction text or resource values. A change that only reorders resources
+   exits 1; see [activation guards](#activation-guards). Its baseline is a supplied declaration,
    not an observation of the active installation. Its output is private
    operational metadata, not a qualification or authority record.
 3. For Kubernetes, use the existing
@@ -43,7 +44,7 @@ new work owner. No live installation is asserted by this document.
 4. Observe the actual current generation through the operator's overview or
    supported owner interface. Compile the desired revision without activating
    it. Compare the server-returned generation to the reviewed desired
-   generation, and use the reviewed baseline as an activation precondition:
+   generation, and name the baseline generation as the activation precondition:
 
    ```sh
    sovite compile desired.yaml
@@ -58,6 +59,8 @@ new work owner. No live installation is asserted by this document.
    An old hosted service lacking this guarded route refuses the call rather
    than falling back to unguarded activation. The guard checks configuration
    identity, not an epoch or a promise that no work or permission changed.
+   The guard is compare-and-set only. It does not check or record that the
+   change was reviewed; keep that evidence in the operator repository.
    First installations use the existing explicit initialization procedure.
 5. An activation changing generation blocks old queued work and requests
    cancellation of running work; cancellation is not proof that an external
@@ -72,6 +75,52 @@ new work owner. No live installation is asserted by this document.
    release refusal, and observe independent work-owner acceptance of the
    expected artifact. Do not use a successful resource reconciliation, provider
    callback, or synthetic run as evidence of live isolation or acceptance.
+
+## Activation guards
+
+`sovite activate` and the standalone `sovite reload` apply the same checks, under
+the lock that also makes the change:
+
+| Refusal | When | What to do |
+| --- | --- | --- |
+| `configuration_changed` | `--expected-current` is not the active generation | Observe and compare again; do not retry blindly |
+| `precondition_required` | The active installation is enforced or hosted, and `--expected-current` is missing | Supply the generation the change replaces |
+| `reorder_only` | Only the order of listed resources differs | Restore the order, or pass `--allow-reorder-only` if it is deliberate |
+
+The order of resources is part of a generation and can carry meaning, so a
+reordered bundle is a different generation: activating it blocks queued work and
+needs new qualification. The refusal prevents that from happening through
+formatting alone. It applies in development mode too.
+
+A refused activation leaves the active generation, jobs and grants unchanged. It
+is then recorded in the audit chain, in a separate transaction, as
+`configuration.activation_refused` with the actor's role, the requested
+generation, and the reason, expected and observed generations. Read it in the
+console's audit view or `GET /api/audit`. Role tokens are shared, so the actor
+names a role and not a person. If the record cannot be written, the command
+fails with the storage error and the configuration is still unchanged. Code that
+calls `Platform.activate_bundle` in its own transaction must record its own
+refusals.
+
+Not implemented: binding a review to an activation. `--expected-current` proves
+only which generation was replaced. Do not describe it as enforced review.
+
+### Upgrading existing installations
+
+No database migration is needed. The first activation of an installation is
+unchanged. Development installations need no new option, except for a change that
+only reorders resources.
+
+For enforced and hosted installations, an activation without the expected
+generation is refused with `precondition_required` (HTTP 428) after the upgrade.
+Change automation in this order:
+
+1. Upgrade the control service. Existing `sovite activate GENERATION` calls and
+   direct `POST .../activate` requests now fail closed; the active configuration
+   keeps running.
+2. Upgrade the CLI and add `--expected-current`, or call
+   `POST /api/bundles/{generation}/activate-if-current/{expected_current}`. A
+   service older than this route answers 404 and changes nothing.
 
 ## Failure and rollback
 

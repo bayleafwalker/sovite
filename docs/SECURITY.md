@@ -170,7 +170,9 @@ runtime filesystem, database, process environment and trust configuration from
 tenants. Direct database access is outside the role model: whoever holds database
 credentials is trusted and can rewrite configuration and authority. Hosted
 `compile` and `activate` are authenticated clients of the control API
-(`POST /api/bundles` and `POST /api/bundles/{generation}/activate`). They need
+(`POST /api/bundles`, `POST /api/bundles/{generation}/activate` for the first
+activation and `POST /api/bundles/{generation}/activate-if-current/{expected_current}`
+for changes). They need
 only `SOVITE_AUTHOR_TOKEN` or `SOVITE_ACTIVATOR_TOKEN` plus an explicit
 `SOVITE_CONTROL_URL`, never a database credential, and they do not read the
 hosting envelope. The service therefore enforces the author/activator boundary

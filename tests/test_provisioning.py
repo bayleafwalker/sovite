@@ -8,7 +8,7 @@ import os
 import uuid
 
 from sqlalchemy import create_engine, select
-from sovite.db import AuditEvent, GrantState
+from sovite.db import AuditEvent, GrantState, MetadataRow
 from sovite.qualification import current_qualification, key_digest
 
 import pytest
@@ -20,11 +20,59 @@ from sovite.provisioning import plan_bundle
 from sovite.service import Platform, PlatformError
 from sovite.worker import Worker
 from test_backend import setup
-from test_hosting import ACTIVATOR, AUTHOR, build_hosted, control_transport, qualify
+from test_hosting import ACTIVATOR, AUTHOR, OPERATOR, build_hosted, control_transport, qualify
 from sovite import control_client
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def refusals(platform):
+    # A new session reads only what was committed.
+    with platform.db.sessions() as session:
+        return list(session.scalars(select(AuditEvent).where(
+            AuditEvent.action == "configuration.activation_refused").order_by(AuditEvent.sequence)))
+
+
+def postgres_url():
+    url = os.environ.get("SOVITE_TEST_POSTGRES_URL")
+    if not url:
+        if os.environ.get("SOVITE_PROVISIONING_REQUIRE_PG") == "1":
+            pytest.fail("SOVITE_TEST_POSTGRES_URL is required")
+        pytest.skip("SOVITE_TEST_POSTGRES_URL is unset")
+    return url
+
+
+@pytest.fixture(params=["sqlite", "postgresql"])
+def owner(request, tmp_path):
+    """An initialized development installation on each supported database."""
+    from sovite.settings import Settings
+    settings = Settings(database_url=f"sqlite:///{tmp_path}/owner.db", artifact_path=str(tmp_path / "artifacts"),
+        bundle_path=str(ROOT / "config/platform.local.yaml"), require_qualification=False)
+    admin = None
+    if request.param == "postgresql":
+        settings.database_url, settings.database_schema = postgres_url(), "provision_test_" + uuid.uuid4().hex
+        admin = create_engine(settings.database_url)
+        with admin.begin() as connection:
+            connection.exec_driver_sql(f'CREATE SCHEMA "{settings.database_schema}"')
+    platform = Platform(settings)
+    try:
+        platform.db.migrate()
+        platform.initialize()
+        yield platform
+    finally:
+        platform.db.engine.dispose()
+        if admin is not None:
+            with admin.begin() as connection:
+                connection.exec_driver_sql(f'DROP SCHEMA "{settings.database_schema}" CASCADE')
+            admin.dispose()
+
+
+def variant(original, version, **changes):
+    desired = copy.deepcopy(original)
+    desired["metadata"]["version"] = version
+    desired.update(changes)
+    return desired
 
 
 def bundle():
@@ -56,6 +104,10 @@ def test_reordering_is_not_mistaken_for_same_generation():
     report = plan_bundle(original, desired)
     assert report["generation_changed"] and not report["resource_changes"]
     assert report["reordered_sections"] == ["agents"]
+    assert report["reorder_only"]
+    desired["agents"][0]["instructions"] = "changed as well"
+    assert not plan_bundle(original, desired)["reorder_only"]
+    assert not plan_bundle(original, original)["reorder_only"]
 
 
 def test_removed_and_added_resource_and_invalid_bundle():
@@ -141,9 +193,12 @@ def test_guarded_initialization_does_not_bootstrap_empty_installation(tmp_path):
         artifact_path=str(tmp_path / "artifacts"), bundle_path=str(ROOT / "config/platform.local.yaml"),
         require_qualification=False))
     platform.db.migrate()
-    with pytest.raises(PlatformError) as not_initialized:
-        platform.initialize(bootstrap=False)
-    assert not_initialized.value.code == "configuration_changed"
+    platform.initialize(bootstrap=False)
+    with pytest.raises(PlatformError) as refused:
+        platform.activate("sha256:" + "b" * 64, expected_current="sha256:" + "a" * 64)
+    assert refused.value.code == "configuration_changed"
+    assert [(event.target, event.detail) for event in refusals(platform)] == [("sha256:" + "b" * 64, {
+        "reason": "configuration_changed", "expected_current": "sha256:" + "a" * 64, "observed_current": None})]
     with pytest.raises(PlatformError) as missing:
         platform.active()
     assert missing.value.code == "not_initialized"
@@ -287,9 +342,7 @@ def test_recovery_hold_preserves_running_cancellation(setup, finish_kind):
 
 
 def test_postgresql_guarded_activation(tmp_path):
-    url = os.environ.get("SOVITE_TEST_POSTGRES_URL")
-    if not url:
-        pytest.skip("SOVITE_TEST_POSTGRES_URL is unset")
+    url = postgres_url()
     from sovite.settings import Settings
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -330,6 +383,9 @@ def test_postgresql_guarded_activation(tmp_path):
         with platform.db.sessions() as session:
             events = session.scalars(select(AuditEvent).where(AuditEvent.action == "configuration.activated")).all()
             assert [event.target for event in events] == [winner]
+        loser = next(generation for generation in candidates if generation != winner)
+        assert [(event.target, event.detail) for event in refusals(platform)] == [(loser, {
+            "reason": "configuration_changed", "expected_current": baseline, "observed_current": winner})]
         assert platform.db.verify_audit()["valid"]
     finally:
         other.db.engine.dispose()
@@ -367,3 +423,206 @@ def test_recovery_lock_cli_include_generation(setup, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["status"] == "locked"
     with platform.db.sessions() as session:
         assert session.get(GrantState, "incident-forensics").inhibited
+
+
+def test_refusal_is_recorded_after_rollback_and_changes_nothing_else(owner):
+    original, baseline = owner.active()
+    queued = owner.submit("incident-forensics", "synthetic work", "cloud-codex", "queued")
+    current = owner.compile(variant(original, "current"))
+    proposed = owner.compile(variant(original, "proposed"))
+    owner.activate(current, expected_current=baseline)
+    waiting = owner.submit("incident-forensics", "synthetic work", "cloud-codex", "waiting")
+
+    with pytest.raises(PlatformError) as refused:
+        owner.activate(proposed, expected_current=baseline)
+    assert (refused.value.code, refused.value.status) == ("configuration_changed", 409)
+
+    [event] = refusals(owner)
+    assert (event.actor, event.target, event.detail) == ("operator", proposed, {
+        "reason": "configuration_changed", "expected_current": baseline, "observed_current": current})
+    assert owner.active()[1] == current
+    assert owner.get_job(queued.id).status == "blocked"
+    assert owner.get_job(waiting.id).status == "queued"
+    with owner.db.sessions() as session:
+        assert session.scalars(select(AuditEvent.target).where(
+            AuditEvent.action == "configuration.activated")).all() == [current]
+    assert owner.db.verify_audit()["valid"]
+
+
+def test_refusal_inside_a_caller_transaction_leaves_no_partial_activation(owner):
+    original, baseline = owner.active()
+    desired = variant(original, "proposed")
+    proposed = owner.compile(desired)
+    with pytest.raises(PlatformError, match="expected generation"):
+        with owner.db.sessions.begin() as session:
+            owner.db.authority_lock(session)
+            owner.activate_bundle(session, desired, proposed, expected_current=proposed)
+    assert owner.active()[1] == baseline and not refusals(owner)
+
+
+def test_refusal_record_never_keeps_text_that_is_not_a_generation(owner):
+    baseline = owner.active()[1]
+    for generation, expected in ((baseline, "a-pasted-credential"), ("a-pasted-credential", baseline)):
+        with pytest.raises(PlatformError):
+            owner.activate(generation, expected_current=expected)
+    with owner.db.sessions() as session:
+        rows = session.scalars(select(AuditEvent)).all()
+        assert "a-pasted-credential" not in json.dumps([[row.target, row.detail] for row in rows])
+    first, second = refusals(owner)
+    assert first.detail["expected_current"] == "invalid" and second.target == "invalid"
+
+
+def test_reorder_only_change_needs_an_explicit_override(owner):
+    original, baseline = owner.active()
+    queued = owner.submit("incident-forensics", "synthetic work", "cloud-codex", "queued")
+    reordered = copy.deepcopy(original)
+    reordered["agents"].reverse()
+    proposed = owner.compile(reordered)
+    for guard in ({"expected_current": baseline}, {}):
+        with pytest.raises(PlatformError) as refused:
+            owner.activate(proposed, **guard)
+        assert refused.value.code == "reorder_only"
+    assert [event.detail["reason"] for event in refusals(owner)] == ["reorder_only"] * 2
+    assert owner.active()[1] == baseline
+    assert owner.get_job(queued.id).status == "queued"
+
+    owner.activate(proposed, expected_current=baseline, allow_reorder_only=True)
+    assert owner.active()[1] == proposed
+    assert owner.get_job(queued.id).status == "blocked"
+    # A reorder together with a real change is an ordinary change.
+    owner.activate(owner.compile(variant(original, "changed")), expected_current=proposed)
+
+
+def test_reordering_under_a_changed_envelope_is_a_real_change(tmp_path):
+    settings, platform, original, envelope = build_hosted(tmp_path)
+    baseline = platform.active()[1]
+    envelope["revision"] += 1
+    Path(settings.hosting_envelope_path).write_text(json.dumps(envelope))
+    target = platform.compile(original, "author")
+    assert platform.activate(target, "activator", expected_current=baseline) == target
+
+
+def test_active_enforced_installation_requires_the_expected_generation(owner, tmp_path):
+    baseline = owner.active()[1]
+    (tmp_path / "hosted").mkdir()
+    enforced = build_hosted(tmp_path / "hosted")[2]
+    assert enforced["mode"] == "enforced" and not owner.settings.hosting_envelope_path
+    changed = variant(enforced, "changed")
+    owner.settings.require_qualification = True
+    # Development installations keep working without the guard, also into enforced mode.
+    first, second = owner.compile(enforced), owner.compile(changed)
+    owner.activate(first)
+    with pytest.raises(PlatformError) as refused:
+        owner.activate(second)
+    assert (refused.value.code, refused.value.status) == ("precondition_required", 428)
+    # Leaving enforced mode is a change of the enforced installation too.
+    with pytest.raises(PlatformError):
+        owner.activate(baseline)
+    assert [(event.target, event.detail["observed_current"]) for event in refusals(owner)] == [
+        (second, first), (baseline, first)]
+    owner.activate(first)
+    owner.activate(second, expected_current=first)
+    assert owner.active()[1] == second
+
+
+def test_hosted_unguarded_route_initializes_but_does_not_change(tmp_path):
+    settings, platform, original, _ = build_hosted(tmp_path)
+    baseline = platform.active()[1]
+    desired = platform.compile(variant(original, "changed"), "author")
+    env = {"SOVITE_CONTROL_URL": "https://control.example", "SOVITE_ACTIVATOR_TOKEN": ACTIVATOR}
+    with TestClient(create_app(settings, platform)) as client:
+        transport = control_transport(client)
+        with pytest.raises(control_client.ControlError, match="428: .*--expected-current"):
+            control_client.activate_command(desired, env=env, transport=transport)
+        assert platform.active()[1] == baseline
+        audit = client.get("/api/audit", headers={"Authorization": "Bearer " + OPERATOR}).json()["items"]
+        event = next(item for item in audit if item["action"] == "configuration.activation_refused")
+        assert (event["actor"], event["target"]) == ("activator", desired)
+        assert event["detail"] == {"reason": "precondition_required", "expected_current": None, "observed_current": baseline}
+
+        with platform.db.sessions.begin() as session:
+            session.delete(session.get(MetadataRow, "active_generation"))
+        assert control_client.activate_command(desired, env=env, transport=transport)["generation"] == desired
+
+        reordered = variant(original, "changed")
+        reordered["data_classes"].reverse()
+        target = platform.compile(reordered, "author")
+        assert target != desired
+        with pytest.raises(control_client.ControlError, match="409: .*--allow-reorder-only"):
+            control_client.activate_command(target, expected_current=desired, env=env, transport=transport)
+        control_client.activate_command(target, expected_current=desired, allow_reorder_only=True,
+            env=env, transport=transport)
+    assert platform.active()[1] == target
+
+
+def test_client_reports_refusals_with_fixed_text_only():
+    import httpx
+    env = {"SOVITE_CONTROL_URL": "https://control.example", "SOVITE_ACTIVATOR_TOKEN": ACTIVATOR}
+    generation = "sha256:" + "a" * 64
+    for body in ({"detail": {"code": "PRIVATE-CANARY"}}, {"detail": {"code": ["PRIVATE-CANARY"]}},
+                 ["PRIVATE-CANARY"], {"detail": {"code": "reorder_only", "message": "PRIVATE-CANARY"}}):
+        with pytest.raises(control_client.ControlError, match="409") as refused:
+            control_client.activate_command(generation, expected_current=generation, env=env,
+                transport=httpx.MockTransport(lambda request: httpx.Response(409, json=body)))
+        assert "PRIVATE-CANARY" not in str(refused.value)
+
+
+def run_cli(monkeypatch, *arguments):
+    import sys
+    from sovite import cli
+    monkeypatch.setattr(sys, "argv", ["sovite", *map(str, arguments)])
+    cli.main()
+
+
+def test_cli_plan_refuses_reorder_only(tmp_path, monkeypatch, capsys):
+    baseline, desired = ROOT / "config/platform.local.yaml", tmp_path / "desired.yaml"
+    reordered = bundle()
+    reordered["agents"].reverse()
+    desired.write_text(json.dumps(reordered))
+    with pytest.raises(SystemExit) as refused:
+        run_cli(monkeypatch, "provision-plan", "--baseline", baseline, "--desired", desired)
+    output = capsys.readouterr()
+    assert refused.value.code == 1 and json.loads(output.out)["reorder_only"]
+    assert "--allow-reorder-only" in output.err
+    run_cli(monkeypatch, "provision-plan", "--baseline", baseline, "--desired", desired, "--allow-reorder-only")
+
+
+@pytest.mark.parametrize("command", ["activate", "reload"])
+def test_local_cli_guards_and_records(setup, tmp_path, monkeypatch, capsys, command):
+    from sovite.settings import Settings
+    settings, platform, original = setup
+    monkeypatch.setattr(Settings, "from_env", lambda **kwargs: settings)
+    baseline = platform.active()[1]
+    path = tmp_path / "desired.yaml"
+    path.write_text(json.dumps(variant(original, "changed")))
+    generation = platform.compile(variant(original, "changed"))
+    argument = generation if command == "activate" else path
+    with pytest.raises(SystemExit):
+        run_cli(monkeypatch, command, argument, "--expected-current", "sha256:" + "0" * 64)
+    assert json.loads(capsys.readouterr().err)["code"] == "configuration_changed"
+    assert [event.target for event in refusals(platform)] == [generation]
+    run_cli(monkeypatch, command, argument, "--expected-current", baseline)
+    assert platform.active()[1] == generation
+
+
+@pytest.mark.parametrize("command", ["activate", "reload"])
+def test_help_labels_the_guard_as_compare_and_set_only(monkeypatch, capsys, command):
+    monkeypatch.setenv("COLUMNS", "1000")  # Wrapping splits hyphenated words.
+    with pytest.raises(SystemExit):
+        run_cli(monkeypatch, command, "--help")
+    text = " ".join(capsys.readouterr().out.split())
+    assert "compare-and-set only" in text and "does not check that the change was reviewed" in text
+
+
+def test_failure_to_record_a_refusal_is_loud_and_changes_nothing(setup, monkeypatch):
+    _, platform, original = setup
+    baseline = platform.active()[1]
+    proposed = platform.compile(variant(original, "proposed"))
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("audit storage unavailable")
+
+    monkeypatch.setattr(platform.db, "audit", unavailable)
+    with pytest.raises(RuntimeError, match="audit storage unavailable"):
+        platform.activate(proposed, expected_current=proposed)
+    assert platform.active()[1] == baseline

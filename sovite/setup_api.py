@@ -210,7 +210,7 @@ def install_routes(app, platform, operator):
                 return projection(row)
             if row.state != "draft" or generation != row.base_generation:
                 raise PlatformError("revision_superseded", "The proposal is stale; create a new proposal")
-            platform.activate_bundle(session, row.bundle, row.generation)
+            platform.activate_bundle(session, row.bundle, row.generation, expected_current=row.base_generation)
             row.state = "activated"
             platform.db.audit(session, auth[0], "setup.draft_activated", row.id,
                               {"author": row.author, "generation": row.generation})
