@@ -22,3 +22,5 @@ deliverables/
 # home (gitops-nixos docs/runbooks/audit-persistence.md). Shards committed before that stay
 # tracked as append-only history; this rule only hides new, untracked shards.
 _artifacts/*/audit*/
+# local state of the agent tools; never commit
+.auditctl/
