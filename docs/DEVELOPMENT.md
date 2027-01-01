@@ -7,30 +7,64 @@ package cache in your home directory).
 
 | Command | Does | Needs | Network |
 |---|---|---|---|
-| `./dev setup [--force]` | Creates `.venv` on Python 3.12: `requirements.lock`, then `-e '.[test,retention]'`, as CI does. Rebuilt when `requirements.lock`, `pyproject.toml` or the tree's path changes | uv, git | first use only (PyPI, github.com, Python 3.12 if uv has none) |
+| `./dev setup [--force]` | Creates `.venv` on Python 3.12 with CI's `test` job install, by pip: `requirements.lock`, then `-e '.[test]'`. Rebuilt when `requirements.lock`, `pyproject.toml` or the tree's path changes | uv, git | every rebuild (pip clones vuoro from github.com; PyPI on first use; Python 3.12 if uv has none) |
 | `./dev check [FILE] [-k EXPR] [pytest args]` | The named tests; with no file or `-k`/`-m`, a fast subset | environment | no |
-| `./dev test [pytest args]` | CI's `test` job: `python -m pytest`, then the Helm check (skipped when you pass pytest args). Serial, about 13 minutes | helm; Docker Compose CLI for one render test | no |
+| `./dev test [pytest args]` | CI's `test` job as `ci.yaml` has it: full pytest, then the Helm check. With arguments, `python -m pytest` with them and nothing else. Serial, about 13 minutes | helm; Docker Compose CLI for one render test | no |
 | `./dev pg [JOB...] [-- pytest args]` | CI's PostgreSQL jobs (`--list`) on disposable containers that are removed afterwards | Docker daemon | first use only (`postgres:16.14`, Garage image) |
 | `./dev smoke [--keep]` | Installs a throwaway local platform, starts API and worker on a free loopback port, runs one synthetic job, checks the result against its recorded SHA-256, stops | environment | no |
-| `./dev helm [args]` | `scripts/validate_deployment.py` | helm (CI uses v4.3.1) | no |
+| `./dev helm [args]` | `scripts/validate_deployment.py` | helm (CI uses v4.3.1; another local version is used as it is) | no |
+
+pip is used, not `uv pip`, because uv replaces the locked `vuoro-service` wheel
+with a git build from `pyproject.toml`. Every command uses the same `.venv` with
+the `test` extra only, as CI's `test` job does. A PostgreSQL job that asks for
+`.[test,retention]` is accepted while `retention` lists nothing that `test` does
+not; otherwise `./dev pg` stops.
 
 No command needs a GPU or a provider credential.
 
+## What comes from CI, and what stops the tool
+
+`./dev test` and `./dev pg` read `.github/workflows/ci.yaml` through
+`scripts/dev_ci.py`. From the `test` job come its test and check steps; from the
+PostgreSQL jobs the image, password, port, socket volume, job variables, database
+setup scripts and test commands.
+
+Anything else in those jobs stops the command, naming the job and the item: an
+unknown or changed step or action; workflow, job or step `env`,
+`working-directory`, `shell` or another unlisted key; another service, service
+variable, option or install; `${{ }}` outside the diagnostics upload; an added,
+renamed or removed job; a connection string whose port or socket the tool would
+not rewrite. `contract-support` is only checked for having no service.
+Accepted but not reproduced: checkout, Python and Helm setup actions, the
+diagnostics upload, `permissions`, `runs-on` and `timeout-minutes` (no time limit
+applies locally). `tests/test_dev_entrypoint.py` reads the real workflow, so a
+change the tool cannot follow also fails CI's `test` job.
+
+Steps that prepare the CI host with `sudo` are never run. The two that the
+coordinator-session change adds are recognised by their exact text; `./dev test`
+runs only their final unprivileged probe (`bwrap`, `systemd-run --user`) and, if
+that fails, stops before any test, naming what is missing. `./dev check tests`
+then runs the suite with those tests skipped or failing.
+
 ## PostgreSQL jobs
 
-`./dev pg` reads the jobs, variables, database setup and test commands from
-`.github/workflows/ci.yaml`; a step it does not recognise is an error. It
-replaces only the published port and socket directory so that runs do not
-collide. `work-projection-postgresql` (5432) and `execution-owner-postgresql`
-(55439) keep CI's port because their tests accept no other: a second worktree
-waits for the first, and the job fails at once if something else holds the port.
+`./dev pg` replaces only the published port and socket directory so that runs do
+not collide. `work-projection-postgresql` (5432) and
+`execution-owner-postgresql` (55439) keep CI's port because their tests accept no
+other: a second worktree waits for the first, and the job fails at once if
+something else holds the port. The lock for that is
+`/tmp/sovite-dev-port-<port>.lock`, shared by all clones on the machine; the
+empty file stays behind.
 
 The work-projection job runs under CI's supervisor, which discards pytest output;
 a failure leaves its diagnostics directory in `/tmp` and prints the failing tests.
 
 Ctrl-C, SIGTERM and SIGHUP stop the tests and remove the database. A run ended
 with SIGKILL cannot clean up: its test process and `sovite-dev-pg-*` container
-stay behind. The next `./dev pg` removes the container.
+stay behind. The next `./dev pg` in the same checkout removes the container. It
+removes only containers whose lock file in `.state/dev-pg/` is in that checkout
+and unheld (after a reboot, only stopped ones). If you delete a worktree first,
+remove them yourself: `docker ps -a --filter label=sovite.dev.lock`.
 
 ## What `./dev test` skips
 

@@ -20,31 +20,40 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT / "scripts"))
+
+import dev_ci  # noqa: E402  (needs the path above)
+
 VENV = ROOT / ".venv"
 PYTHON = VENV / "bin" / "python"
 STAMP = VENV / ".sovite-dev-stamp"
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yaml"
-# CI installs '.[test]' in most jobs and '.[test,retention]' for candidate retention.
-EXTRAS = "test,retention"
+# What CI's test job installs. Never more, so an import that fails there fails here.
+EXTRAS = "test"
 # Default for ./dev check: policy, caller discovery, MCP, CLI, workflow and Compose boundaries.
 FAST_TESTS = (
     "tests/test_policy.py", "tests/test_policy_v1alpha2.py", "tests/test_route_policy.py",
     "tests/test_discovery.py", "tests/test_mcp_envelope.py", "tests/test_cli_help.py",
     "tests/test_attempt_lineage.py", "tests/test_workflows.py", "tests/test_workflow_examples.py",
-    "tests/test_compose_boundaries.py",
+    "tests/test_compose_boundaries.py", "tests/test_dev_entrypoint.py",
 )
 # Jobs whose tests accept only the port CI publishes. Other jobs get a free port.
 FIXED_PORT_JOBS = {"work-projection-postgresql", "execution-owner-postgresql"}
-LABEL = "sovite.dev.owner"
+# A database container belongs to the run that holds the flock on its lock file in
+# this tree. The label records that file's inode and the kernel boot, so neither
+# a copy of the tree nor another machine takes the container for its own.
+LABEL = "sovite.dev.lock"
+LOCKS = ROOT / ".state" / "dev-pg"
 
 USAGE = """usage: ./dev <command> [arguments]
 
-  setup [--force]          create or refresh .venv (Python 3.12, CI's install)
+  setup [--force]          create or refresh .venv (Python 3.12, CI's pip install)
   check [FILE|-k EXPR]     focused tests; with neither, a fast subset
-  test [pytest args]       CI's main test job: full pytest, then the Helm check
+  test [pytest args]       CI's test job, as ci.yaml has it (with args: pytest only)
   pg [JOB...] [-- args]    CI's PostgreSQL jobs on disposable containers (--list)
   smoke [--keep]           API + worker on loopback, one synthetic job, then stop
   helm [args]              scripts/validate_deployment.py
@@ -99,12 +108,18 @@ def require_docker():
 
 # --- environment -------------------------------------------------------------
 
+def install_commands():
+    """CI's install, with pip: uv resolves the locked vuoro-service wheel differently."""
+    pip = [str(PYTHON), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
+    return [[*pip, "-r", "requirements.lock"], [*pip, "-e", f".[{EXTRAS}]"]]
+
+
 def fingerprint():
     digest = hashlib.sha256()
     for name in ("requirements.lock", "pyproject.toml"):
         digest.update((ROOT / name).read_bytes())
     # The root is included because a copied .venv still points at its old tree.
-    digest.update(f"{ROOT}\0{EXTRAS}\0{sys.version_info[:2]}".encode())
+    digest.update(f"{ROOT}\0{install_commands()}\0{sys.version_info[:2]}".encode())
     return digest.hexdigest()
 
 
@@ -121,18 +136,15 @@ def setup(force=False):
         if not force and current():
             return False
         started = time.monotonic()
-        say(f"creating {VENV} (first use of a package needs network)")
-        env = {**os.environ, "UV_LINK_MODE": os.environ.get("UV_LINK_MODE", "copy")}
+        say(f"creating {VENV} (needs network)")
+        env = {**os.environ}
         env.pop("VIRTUAL_ENV", None)
-        pip = ["uv", "pip", "install", "--python", str(PYTHON)]
-        for command in (
-            ["uv", "venv", "--quiet", "--clear", "--seed", "--python", sys.executable, str(VENV)],
-            [*pip, "-r", "requirements.lock"],
-            [*pip, "-e", f".[{EXTRAS}]"],
-        ):
+        env.pop("PYTHONPATH", None)
+        venv = ["uv", "venv", "--quiet", "--clear", "--seed", "--python", sys.executable, str(VENV)]
+        for command in (venv, *install_commands()):
             if subprocess.run(command, cwd=ROOT, env=env).returncode:
                 raise DevError("environment setup failed in: " + shlex.join(command)
-                               + "\nThe first run needs network access to PyPI and github.com, and git on PATH.")
+                               + "\nIt needs network access to PyPI and github.com, and git on PATH.")
         STAMP.write_text(fingerprint())
         say(f"environment ready in {time.monotonic() - started:.1f} s")
     return True
@@ -166,14 +178,10 @@ def signal_all(pids, signum):
             pass
 
 
-def run(command, *, env, stdin_text=None):
+def run(command, *, env):
     """Run in its own session so that an interrupt can end the whole tree."""
-    process = subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True,
-                               stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL, text=True)
+    process = subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
-        if stdin_text is not None:
-            process.stdin.write(stdin_text)
-            process.stdin.close()
         return process.wait()
     except BaseException:
         tree = [process.pid, *descendants(process.pid)]
@@ -211,15 +219,72 @@ def check(arguments):
     return pytest(arguments if selects else [*FAST_TESTS, *arguments])
 
 
+def shell(script, env):
+    """A workflow step, as the runner's shell runs it."""
+    return run(["bash", "-e", "-c", script], env=env)
+
+
+def load_workflow():
+    import yaml  # available inside the environment only
+    return yaml.safe_load(WORKFLOW.read_text())
+
+
+def optional_dependencies():
+    return tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+
+
+def inside_environment(command, arguments):
+    """Create the environment and re-run inside it, which has PyYAML and psycopg."""
+    setup()
+    if Path(sys.prefix) != VENV:
+        os.execv(str(PYTHON), [str(PYTHON), __file__, command, *arguments])
+
+
+def check_host(program, name, script, env):
+    """Verify what a CI step prepares with sudo. Runs only that step's final, unprivileged probe."""
+    if program == "systemd-run":
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={env['XDG_RUNTIME_DIR']}/bus")
+        required, what = ["systemd-run"], "a systemd user session with delegated cpu, memory and pids controllers"
+    else:
+        required, what = ["bwrap", "git"], "Bubblewrap with unprivileged user namespaces"
+    missing = [tool for tool in required if not shutil.which(tool, path=env["PATH"])]
+    probe = script[script.rindex(f"\n{program} ") + 1:]
+    if missing or shell(probe, env):
+        problem = "not on PATH: " + ", ".join(missing) if missing else "the probe above failed"
+        raise DevError(
+            f"ci.yaml step {name!r} prepares the CI host for {what}. ./dev never runs sudo or changes "
+            f"the host, and {problem}.\nThe tests that need this would be skipped or cannot run here, and "
+            "CI requires them, so ./dev test stops before running anything. "
+            "`./dev check tests` runs the suite without that requirement.")
+
+
 def full_test(arguments):
     require_helm()
     if not shutil.which("docker"):
         say("warning: docker is not on PATH, so the Compose render test will skip (CI runs it)")
-    setup()
-    status = pytest(arguments)
+    inside_environment("test", arguments)
+    plan = dev_ci.test_plan(load_workflow(), optional_dependencies())
     if arguments:
-        return status
-    return status or validate_deployment([])
+        return pytest(arguments)
+    work = Path(tempfile.mkdtemp(prefix="sovite-test-"))
+    try:
+        env = clean_environment()
+        env["RUNNER_TEMP"] = str(work)
+        for kind, name, script in plan:
+            if kind in dev_ci.HOST_STEPS.values():
+                check_host(kind, name, script, env)
+        for kind, _, script in plan:
+            status = 0
+            if kind == "pytest":
+                status = shell(script, env)
+            elif kind == "helm":
+                status = validate_deployment([])
+            if status:
+                return status
+        return 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def validate_deployment(arguments):
@@ -235,19 +300,6 @@ def smoke(arguments):
 
 # --- PostgreSQL jobs ---------------------------------------------------------
 
-def load_jobs():
-    import yaml  # available inside the environment only
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
-    return {name: job for name, job in jobs.items() if "postgres" in job.get("services", {})}
-
-
-def process_start(pid):
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
-    except (OSError, IndexError):
-        return ""
-
-
 def docker(*arguments, check=True, timeout=120):
     result = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout)
     if check and result.returncode:
@@ -255,15 +307,41 @@ def docker(*arguments, check=True, timeout=120):
     return result
 
 
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def claim(container):
+    """Lock held for as long as this run owns the container; returns it and the label value."""
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    stream = (LOCKS / f"{container}.lock").open("x")
+    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return stream, f"{os.fstat(stream.fileno()).st_ino}:{boot_id()}"
+
+
 def remove_stale_containers():
-    """Remove databases left by a run that was killed without a chance to clean up."""
-    listing = docker("ps", "-a", "--filter", f"label={LABEL}", "--format", '{{.ID}} {{.Label "' + LABEL + '"}}')
+    """Remove databases that a killed run of this tree left behind, and no others."""
+    listing = docker("ps", "-a", "--filter", f"label={LABEL}",
+                     "--format", '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Label "' + LABEL + '"}}')
     for line in listing.stdout.splitlines():
-        container, _, owner = line.partition(" ")
-        pid, _, started = owner.partition(":")
-        if pid.isdigit() and process_start(int(pid)) != started:
+        container, name, state, owner = line.split("\t")
+        inode, _, boot = owner.partition(":")
+        path = LOCKS / f"{name}.lock"
+        try:
+            stream = path.open("r+")
+        except OSError:
+            continue  # not started from this tree
+        with stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # its run is alive
+            # After a reboot, or on another machine, only a stopped container is certainly unused.
+            if str(os.fstat(stream.fileno()).st_ino) != inode or (boot != boot_id() and state != "exited"):
+                continue
             say(f"removing abandoned test database {container}")
-            docker("rm", "-f", "-v", container, check=False)
+            if not docker("rm", "-f", "-v", container, check=False).returncode:
+                path.unlink(missing_ok=True)
 
 
 def ensure_image(image):
@@ -320,32 +398,29 @@ def wait_for_postgres(container, port, password):
 
 
 def run_job(name, job, extra):
-    service = job["services"]["postgres"]
-    password = service["env"]["POSTGRES_PASSWORD"]
-    ci_port = int(str(service["ports"][0]).split(":")[0])
-    image = service["image"]
+    password, ci_port, image = job["password"], job["port"], job["image"]
     ensure_image(image)
     work = Path(tempfile.mkdtemp(prefix="sovite-pg-", dir="/tmp"))
     work.chmod(0o755)
     container = None
+    owner = None
     port_lock = None
     keep_work = False
+    mounts, sockets = [], {}
     try:
         if name in FIXED_PORT_JOBS:
             port_lock = lock_port(ci_port)
             publish = f"127.0.0.1:{ci_port}:5432"
         else:
             publish = "127.0.0.1::5432"
-        mounts, sockets = [], {}
-        for index, volume in enumerate(service.get("volumes", [])):
-            source, target = volume.split(":", 1)
+        for index, source in enumerate(job["sockets"]):
             local = work / f"socket{index}"
             local.mkdir()
-            mounts += ["-v", f"{local}:{target}"]
+            mounts += ["-v", f"{local}:/var/run/postgresql"]
             sockets[source] = str(local)
         container = "sovite-dev-pg-" + secrets.token_hex(6)
-        docker("run", "-d", "--pull=never", "--name", container,
-               "--label", f"{LABEL}={os.getpid()}:{process_start(os.getpid())}",
+        owner, label = claim(container)
+        docker("run", "-d", "--pull=never", "--name", container, "--label", f"{LABEL}={label}",
                "-e", "POSTGRES_PASSWORD=" + password, "-p", publish, *mounts, image)
         port = int(docker("port", container, "5432/tcp").stdout.split()[0].rsplit(":", 1)[1])
         wait_for_postgres(container, port, password)
@@ -358,45 +433,38 @@ def run_job(name, job, extra):
             return text
 
         env = clean_environment()
-        env.update({key: localize(str(value)) for key, value in job.get("env", {}).items()})
+        env.update({key: localize(value) for key, value in job["env"].items()})
         env.update(RUNNER_TEMP=str(work), GITHUB_RUN_ID="local", GITHUB_RUN_ATTEMPT="1")
         # The report gives counts and skip reasons even where pytest output is suppressed.
         report = work / "junit.xml"
         env["PYTEST_ADDOPTS"] = shlex.join(["-rs", f"--junitxml={report}", *extra])
 
-        for step in job["steps"]:
-            script = step.get("run", "").strip()
-            if not script or script.startswith("pip install"):
+        for kind, script in job["actions"]:
+            if kind == "pull":
+                ensure_image(script)
                 continue
-            heredoc = re.fullmatch(r"python - <<'(\w+)'\n(.*)\n\1", script, re.DOTALL)
-            if heredoc:
-                status = run([str(PYTHON), "-"], env=env, stdin_text=localize(heredoc.group(2)))
-            elif script.startswith("docker pull "):
-                ensure_image(script.split()[2])
-                continue
-            elif script.startswith(("python -m pytest ", "python scripts/ci/pg_test_diagnostics.py ")):
-                status = run(["bash", "-euo", "pipefail", "-c", localize(script)], env=env)
+            status = shell(localize(script), env)
+            if kind != "setup":
                 summarize(report)
-                if status and "pg_test_diagnostics.py" in script:
+                if status and kind == "diagnostics":
                     keep_work = True
                     say(f"diagnostics kept under {work} (the CI supervisor discards raw pytest output; "
                         "narrow the rerun with -- -k EXPR)")
-            else:
-                raise DevError(f"job {name} has a step ./dev pg does not understand; update scripts/dev.py:\n{script}")
             if status:
                 return status
         return 0
     finally:
         if container:
-            for source in sockets.values():
+            if sockets:
                 # The image gives the socket directory to its own user; let it be deleted.
-                for mount in mounts[1::2]:
-                    if mount.startswith(source + ":"):
-                        target = mount.split(":", 1)[1]
-                        docker("exec", "-u", "root", container, "sh", "-c",
-                               'rm -f "$1"/.s.PGSQL.*; chown "$2" "$1"; chmod 700 "$1"', "sh",
-                               target, f"{os.getuid()}:{os.getgid()}", check=False)
-            docker("rm", "-f", "-v", container, check=False)
+                docker("exec", "-u", "root", container, "sh", "-c",
+                       'rm -f "$1"/.s.PGSQL.*; chown "$2" "$1"; chmod 700 "$1"', "sh",
+                       "/var/run/postgresql", f"{os.getuid()}:{os.getgid()}", check=False)
+            removed = docker("rm", "-f", "-v", container, check=False)
+        if owner:
+            if not removed.returncode:
+                (LOCKS / f"{container}.lock").unlink(missing_ok=True)
+            owner.close()  # a container that could not be removed is retried next time
         if port_lock:
             port_lock.close()
         if not keep_work:
@@ -424,10 +492,8 @@ def pg(arguments):
     listing = "--list" in names
     if not listing:
         require_docker()
-    setup()
-    if Path(sys.prefix) != VENV:  # re-run inside the environment, which has PyYAML and psycopg
-        os.execv(str(PYTHON), [str(PYTHON), __file__, "pg", *arguments])
-    jobs = load_jobs()
+    inside_environment("pg", arguments)
+    jobs = dev_ci.database_jobs(load_workflow(), optional_dependencies())
     if listing:
         print("\n".join(jobs))
         return 0
@@ -462,7 +528,7 @@ def main(arguments):
     interrupt_handlers()
     try:
         return commands[command]()
-    except DevError as error:
+    except (DevError, dev_ci.Drift) as error:
         say(str(error))
         return 3
     except subprocess.TimeoutExpired as error:

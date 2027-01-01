@@ -21,7 +21,8 @@ from installation import private_request, private_write
 
 ROOT = Path(__file__).resolve().parents[1]
 # ./dev smoke points this at a temporary directory so it never touches a real local installation.
-LOCAL = Path(os.environ.get("SOVITE_LOCAL_STATE") or ROOT / ".state" / "local").resolve()
+override = os.environ.get("SOVITE_LOCAL_STATE")
+LOCAL = Path(override).resolve() if override else ROOT / ".state" / "local"
 
 
 def settings():
