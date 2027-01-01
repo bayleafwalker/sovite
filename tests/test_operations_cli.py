@@ -462,3 +462,40 @@ def test_new_commands_require_operator_token_before_network():
         with pytest.raises(ControlError, match="SOVITE_OPERATOR_TOKEN"):
             operations_cli.execute(args(*words), env={"SOVITE_CONTROL_URL": ENV["SOVITE_CONTROL_URL"]},
                                    transport=httpx.MockTransport(lambda request: pytest.fail("unexpected request")))
+
+
+def test_owner_code_equal_to_the_token_is_not_printed():
+    token = "lowercase_operator_token"
+    env = {**ENV, "SOVITE_OPERATOR_TOKEN": token}
+    echo = httpx.MockTransport(lambda request: httpx.Response(403, json={"detail": {"code": token}}))
+    for words in (("job", "job-1"), ("result", "job-1"),
+                  ("submit", "--grant", "grant-a", "--input", "task", "--idempotency-key", "same-key")):
+        with pytest.raises(ControlError) as refused:
+            operations_cli.execute(args(*words), env=env, transport=echo)
+        assert token not in str(refused.value) and "HTTP 403" in str(refused.value)
+    waited = operations_cli.execute(args("wait", "job-1", "--timeout", "0"), env=env, transport=echo)
+    assert token not in json.dumps(waited)
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_wait_stops_at_once_on_a_permanent_refusal(status):
+    polls = []
+
+    def refuse(request):
+        polls.append(request)
+        return httpx.Response(status, json={"detail": {"code": "refused"}})
+
+    waited = operations_cli.execute(args("wait", "job-1", "--timeout", "30"), env=ENV, transport=httpx.MockTransport(refuse))
+    assert len(polls) == 1
+    assert operations_cli.wait_exit_code(waited) == 5 and "refused" in waited["error"]
+
+
+def test_submit_input_file_is_bounded_and_must_be_a_regular_file(tmp_path):
+    no_request = httpx.MockTransport(lambda request: pytest.fail("unexpected request"))
+    large = tmp_path / "large.txt"
+    large.write_text("x" * 65537, encoding="utf-8")
+    base = ("submit", "--grant", "grant-a", "--idempotency-key", "same-key", "--input-file")
+    with pytest.raises(ControlError, match="between 1 and 65536"):
+        operations_cli.execute(args(*base, str(large)), env=ENV, transport=no_request)
+    with pytest.raises(ControlError, match="could not be read"):
+        operations_cli.execute(args(*base, "/dev/zero"), env=ENV, transport=no_request)

@@ -27,7 +27,7 @@ For preview and mutation actions, supply the exact documented API request as `--
 Ad-hoc jobs use the installed operator grant.
 
 - `submit` reads exactly one of `--input`, `--input-file`, or `--stdin` (`--input -` also reads standard input). It prints the Job ID, or the complete projection with `--json`. Repeating a request with the same `--idempotency-key` returns the original Job without creating another one. Declare the class of the task data with `--input-class CLASS`. If it is omitted, the owner assumes the most restrictive class and refuses (`class_denied`) a grant that is not cleared for it.
-- `wait` polls until the Job is terminal or `--timeout` seconds pass (default 300), retrying failed polls until that deadline. It prints the last projection, with `status` replaced by `timeout` if the Job is still unfinished, or `indeterminate` and an `error` if the last poll failed. Invalid local configuration (URL, token or Job ID) is refused at once.
+- `wait` polls until the Job is terminal or `--timeout` seconds pass (default 300), retrying failed polls until that deadline. A refused token or an unknown Job (HTTP 401, 403 or 404) ends the wait at once as `indeterminate`. It prints the last projection, with `status` replaced by `timeout` if the Job is still unfinished, or `indeterminate` and an `error` if the last poll failed. Invalid local configuration (URL, token or Job ID) is refused at once.
 - `result` reads only a completed Job, checks the downloaded artifact against its recorded SHA-256 and refuses on a mismatch, then prints it or writes it to `--output FILE`. The output file is owner-only and written atomically. An existing file is not replaced unless `--overwrite` is given. The directory must exist.
 
 Exit codes of `wait`:

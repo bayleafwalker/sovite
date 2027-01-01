@@ -117,11 +117,12 @@ def timeout_value(value):
     return result
 
 
-def _owner_code(response):
+def _owner_code(response, token):
     try:
         detail = read_response(response).get("detail")
         value = detail.get("code") if isinstance(detail, dict) else None
-        if isinstance(value, str) and OWNER_CODE.fullmatch(value):
+        # An owner that echoes the bearer value must not get it printed.
+        if isinstance(value, str) and OWNER_CODE.fullmatch(value) and value != token:
             return value
     except ControlError:
         pass
@@ -137,9 +138,11 @@ def _send(*, method, path, token, target, transport, body=None, status=200, read
         with _client(verify=target.verify, transport=transport) as client:
             with client.stream(method, target.origin + path, params=params, headers=headers, content=body) as response:
                 if response.status_code != status:
-                    code = _owner_code(response)
+                    code = _owner_code(response, token)
                     suffix = f" ({code})" if code else ""
-                    raise ControlError(f"Owner returned HTTP {response.status_code}{suffix}")
+                    refusal = ControlError(f"Owner returned HTTP {response.status_code}{suffix}")
+                    refusal.status = response.status_code
+                    raise refusal
                 try:
                     return reader(response)
                 except ControlError:
@@ -166,7 +169,12 @@ def _submit(args, env, transport):
         value = args.input
     else:
         try:
-            value = args.input_file.read_text(encoding="utf-8")
+            # Regular files only, and no more than the limit plus one character:
+            # a device or a pipe must not block or fill memory.
+            if not args.input_file.is_file():
+                raise OSError("not a regular file")
+            with args.input_file.open(encoding="utf-8") as source:
+                value = source.read(65537)
         except (OSError, UnicodeError):
             raise ControlError("Submit input file could not be read") from None
     if not 1 <= len(value) <= 65536:
@@ -211,6 +219,9 @@ def wait_exit_code(job):
     return WAIT_TIMEOUT
 
 
+PERMANENT_REFUSALS = frozenset({401, 403, 404})
+
+
 def _wait(args, env, transport):
     # Invalid local configuration cannot recover, so it is refused before polling.
     read = _job_reader(args, env, transport)
@@ -223,6 +234,9 @@ def _wait(args, env, transport):
         except ControlError as error:
             job = None
             last_error = error
+            # Waiting cannot cure a refused token or an unknown job.
+            if getattr(error, "status", None) in PERMANENT_REFUSALS:
+                return {"status": "indeterminate", "error": str(error)}
         now = time.monotonic()
         if job is not None and job.get("status") in {"completed", "failed", "cancelled", "blocked"}:
             return job
