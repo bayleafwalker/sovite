@@ -125,11 +125,18 @@ def test_coordinator_session(installed, tmp_path, cli, extra, error, monkeypatch
     monkeypatch.setenv("SOVITE_COORDINATOR_SCRATCH_MIB", "32")
     if extra == "network":
         # Stand in for the public TLS peer after the CONNECT allowlist.
+        first = True
+
         async def open_provider(host):
+            nonlocal first
             assert host == "api.anthropic.com"
             local, peer = socket.socketpair()
             peer.sendall(b"fixture-peer")
-            peer.close()
+            if first:
+                peer.close()
+                first = False
+            else:
+                request.addfinalizer(peer.close)
             return await asyncio.open_connection(sock=local)
 
         monkeypatch.setattr("sovite.coordinator_proxy._public_connection", open_provider)
@@ -142,7 +149,7 @@ def test_coordinator_session(installed, tmp_path, cli, extra, error, monkeypatch
         request.addfinalizer(abstract.close)
         abstract.listen()
         extra = f"""python3 - <<'PY'
-import socket, errno
+import socket, errno, os, time
 for family, address in [(socket.AF_INET, {tcp.getsockname()!r}), (socket.AF_UNIX, {abstract.getsockname()!r}),
                         (socket.AF_INET, ('192.168.1.1', 12345)), (socket.AF_INET, ('203.0.113.1', 443))]:
     with socket.socket(family) as sock:
@@ -159,6 +166,12 @@ for target in ('127.0.0.1:443', 'example.com:443', 'api.anthropic.com:80', 'chat
     with socket.create_connection(('127.0.0.1', 18080), 2) as sock:
         sock.sendall(('CONNECT ' + target + ' HTTP/1.1\\r\\n\\r\\n').encode())
         assert b'403' in sock.recv(256)
+# Leave a descendant holding an established tunnel when the CLI exits.
+sock = socket.create_connection(('127.0.0.1', 18080), 2)
+sock.sendall(b'CONNECT api.anthropic.com:443 HTTP/1.1\\r\\n\\r\\n')
+assert b'200' in sock.recv(256)
+if os.fork() == 0:
+    time.sleep(60)
 PY"""
     executable.write_text(f"""#!/bin/sh
 set -eu

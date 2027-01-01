@@ -79,9 +79,14 @@ async def provider_socket(path, hosts):
 
 async def _launch():
     # The CLI expects a TCP proxy. Only this end lives on session loopback.
-    async with await asyncio.start_server(lambda r, w: _relay(r, w, None), "127.0.0.1", 18080):
+    server = await asyncio.start_server(lambda r, w: _relay(r, w, None), "127.0.0.1", 18080)
+    try:
         child = await asyncio.create_subprocess_exec(*sys.argv[1:])
         return await child.wait()
+    finally:
+        # wait_closed can wait for descendants' tunnels. Let asyncio.run
+        # cancel the remaining relays as soon as the CLI exits.
+        server.close()
 
 
 if __name__ == "__main__":
