@@ -7,6 +7,7 @@ accepting a configuration is deliberately not an assertion that they exist.
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import json
 import re
@@ -305,13 +306,13 @@ BUNDLE_HARNESS["properties"]["kind"]["enum"].extend(COORDINATORS)
 LANDING = obj(["repository", "attempt_branches", "target"], {
     "repository": {"type": "string", "maxLength": 256,
                    "pattern": r"^(forgejo|github|local):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\n)"},
-    "attempt_branches": {"const": "session/*"},
+    "attempt_branches": {"type": "string", "maxLength": 200},
     "admit_real": {"type": "boolean"},
     "review_key": {"type": "string", "pattern": r"^[0-9a-f]{64}$(?!\n)"},
     "target": ID,
     "reviewer": {"type": "string", "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$(?!\n)"},
     "required_checks": {**REFS, "items": REF_TEXT},
-    "excluded_paths": {**REFS, "items": REF_TEXT},
+    "excluded_paths": {**REFS, "items": {**REF_TEXT, "maxLength": 4096}},
     "allow_workflows": {"type": "boolean"},
 })
 BUNDLE_HARNESS["properties"]["repository"] = obj(["id", "mirror_root", "branch", "allowed_areas"], {
@@ -414,12 +415,31 @@ def _validate_landing(repo):
     checks = grant.get("required_checks")
     if not checks or any(c != c.strip() or not c.isprintable() or "*" in c or "?" in c for c in checks):
         _fail("Landing requires exact check names")
+    if not valid_landing_path(grant["attempt_branches"], attempt=True):
+        _fail("Invalid landing attempt branch pattern")
     for path in grant.get("excluded_paths", []):
-        if (not path.isprintable() or path.startswith("!") or any(c in path for c in "*?[]{}\\")
-                or len(path.encode("utf-8")) > 4096
-                or any(p in ("", ".", "..") or p.strip() != p or len(p.encode("utf-8")) > 255
-                       for p in path.split("/"))):
+        if not valid_landing_path(path):
             _fail("Landing exclusions must be plain relative paths")
+
+
+def valid_landing_path(value, *, attempt=False):
+    parts = value.split("/")
+    if attempt:
+        return (len(parts) > 1 and "*" not in parts[0] and "**" not in value
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/*-]{0,199}", value) is not None
+                and ".." not in value and not value.startswith("refs/")
+                and all(p and not p.startswith(".") and not p.endswith((".", ".lock")) for p in parts))
+    return (re.fullmatch(r"[A-Za-z0-9 ._+@/-]{1,4096}", value) is not None
+            and all(0 < len(p) <= 255 and p.strip() == p and not p.endswith(".")
+                    and p.casefold() != ".git" for p in parts))
+
+
+def allows_attempt(pattern, branch):
+    # Broker stars consume at least one character and never cross a slash.
+    parts, names = pattern.split("/"), branch.split("/")
+    return (valid_landing_path(pattern, attempt=True) and len(parts) == len(names)
+            and all(fnmatch.fnmatchcase(name, part.replace("*", "?*"))
+                    for part, name in zip(parts, names)))
 
 
 def validate_bundle(bundle: dict) -> dict:

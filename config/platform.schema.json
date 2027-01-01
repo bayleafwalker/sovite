@@ -983,7 +983,8 @@
                     "pattern": "^(forgejo|github|local):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\\n)"
                   },
                   "attempt_branches": {
-                    "const": "session/*"
+                    "type": "string",
+                    "maxLength": 200
                   },
                   "admit_real": {
                     "type": "boolean"
@@ -1016,7 +1017,7 @@
                     "items": {
                       "type": "string",
                       "minLength": 1,
-                      "maxLength": 2048,
+                      "maxLength": 4096,
                       "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$(?!\\n)"
                     },
                     "uniqueItems": true,

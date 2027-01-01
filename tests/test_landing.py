@@ -619,7 +619,11 @@ def test_local_lost_ack_and_stale_check(setup, monkeypatch):
     {"target": "mian"}, {"target": "refs/heads/main"}, {"required_checks": []},
     {"required_checks": ["*"]}, {"omit": "required_checks"},
     *[{"excluded_paths": [p]} for p in ("deploy/", "*.yml", "!file", "a//b", "../a",
-                                         "a/ b", "a\\b", "a/.", "a" * 256)],
+                                         "a/ b", "a\\b", "a/.", "a" * 256, ".git", "a/.git/x", ".GiT", "a.",
+                                         "é", "a:b", "a$b", "a~1", "a#", "a'b", "/a", "a /b")],
+    *[{"attempt_branches": p} for p in ("*/x", "s*/x", "single", "a/**", "a//b", "refs/x",
+                                         "a/..", "a/.x", "a/b.", "a/b.lock", "a/?", "a/@",
+                                         "a/b..c", "a/" + "x" * 199)],
 ])
 def test_activation_rejects_bad_landing(options):
     from sovite import policy
@@ -974,3 +978,24 @@ def test_reconcile_by_reason(reason, state):
     if reason == "merged-into-another-branch":
         answer.update(outcome="failed", state="merged", number=4)
     assert owner.decide(progress, "status", answer, {}, {}, None, None)[0] == state
+
+@pytest.mark.parametrize("pattern,branch,allowed", [
+    ("session/*", "session/a/b", False), ("session/pre*", "session/pre", False),
+    ("session/pre*", "session/pre-1", True), ("a/*/b-*", "a/x/b-1", True),
+    ("session/literal", "session/literal", True),
+])
+def test_broker_patterns(pattern, branch, allowed):
+    from sovite import policy
+    bundle = bundle_for("/mirror")
+    bundle["harnesses"][0]["repository"]["landing"] = dict(
+        repository="local:org/sample", target="main", required_checks=["ci"],
+        excluded_paths=["a B/.file_1-+@", "/".join(["a" * 255] * 16)], attempt_branches=pattern)
+    policy.validate_bundle(bundle)
+    assert policy.allows_attempt(pattern, branch) is allowed
+
+
+def test_pattern_must_cover_actual_attempt(setup):
+    platform, start, fake, _ = setup
+    with pytest.raises(Refusal, match="branch_denied"):
+        landing(platform, start(attempt_branches="other/*"), "run")
+    assert not fake.requests

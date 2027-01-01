@@ -49,7 +49,7 @@ def authority(platform, session, job, target):
     grant = repo.get("landing")
     require(grant, "landing_not_granted")
     require(target == grant["target"] == repo["branch"] == "main", "target_denied")
-    require(grant.get("attempt_branches") == "session/*", "branch_denied")
+    require(policy.allows_attempt(grant["attempt_branches"], f"session/{job.id}-{job.attempts}"), "branch_denied")
     require(grant.get("reviewer") and grant.get("review_key"), "review_condition_missing")
     require(grant.get("required_checks"), "checks_missing")
     require(results._projection(job)["status"] == "available", "candidate_unavailable")
