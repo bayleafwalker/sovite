@@ -11,7 +11,7 @@ package cache in your home directory).
 | `./dev check [FILE] [-k EXPR] [pytest args]` | The named tests; with no file or `-k`/`-m`, a fast subset | environment | no |
 | `./dev test [pytest args]` | CI's `test` job as `ci.yaml` has it: full pytest, then the Helm check. With arguments, `python -m pytest` with them and nothing else. Serial, about 13 minutes | helm; Docker Compose CLI for one render test; [host requirements](#host-requirements-for-dev-test) | no |
 | `./dev pg [JOB...] [-- pytest args]` | CI's PostgreSQL jobs (`--list`) on disposable containers that are removed afterwards | Docker daemon | first use only (`postgres:16.14`, Garage image) |
-| `./dev smoke [--keep]` | Installs a throwaway local platform, starts API and worker on a free loopback port, runs one synthetic job, checks the result against its recorded SHA-256, stops | environment | no |
+| `./dev smoke [--keep]` | Installs a throwaway local platform, starts API and worker on a free loopback port, runs one synthetic job, checks the result against its recorded SHA-256, stops, then runs the synthetic landing tests through bare Git and the fake broker | environment | no |
 | `./dev helm [args]` | `scripts/validate_deployment.py` | helm (CI uses v4.3.1; another local version is used as it is) | no |
 
 pip is used, not `uv pip`, because uv replaces the locked `vuoro-service` wheel

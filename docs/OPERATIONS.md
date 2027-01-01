@@ -686,7 +686,7 @@ execution evidence; it does not accept Vuoro work or qualify hosted operation.
 
 The earlier releases below had no merge authority. The operator now assigns
 main-branch landing to dispatched coordinators through a separate owner command.
-Only explicitly granted synthetic development repositories qualify. See the
+Development mode and an explicit repository grant are required. See the
 [grant, recovery procedure and first-use requirements](repository-runtime.md#coordinator-landing).
 The repository runtime, workflow handoffs and model sessions retain their
 original limits.

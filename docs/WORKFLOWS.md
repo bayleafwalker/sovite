@@ -13,7 +13,7 @@ does not yet run an unattended workflow scheduler or automatically create or
 merge pull requests. A declared `completion.route: merge` records an intended
 handoff and grants no repository authority. The 2027-01-01 operator decision
 added a separate [coordinator landing step](repository-runtime.md#coordinator-landing)
-for explicitly granted synthetic repositories in development. A workflow route
+for explicitly granted repositories in development. A workflow route
 alone still causes no merge.
 
 ## Boundary decision (ADR decision 7)

@@ -121,8 +121,8 @@ is source-only. These releases provided no installed observer, qualified native
 execution profile, automatic provider allocation or merge authority. On
 2027-01-01 the operator assigned dispatched coordinators responsibility for
 merging to main. Only the separate [landing command](docs/repository-runtime.md#coordinator-landing)
-can exercise this authority, under an explicit grant for a synthetic development
-repository. Model sessions retain no forge access. See the
+can exercise this authority, under an explicit development grant. Real repositories
+require separate policy admission and qualification. Model sessions retain no forge access. See the
 [implementation status table](docs/PLATFORM-SPEC.md#implementation-status-2026-11-07),
 the [repository-session workspace decision record](docs/plans/2026-10-25-repository-session-workspace-foundation.md)
 and [the portable-workflow plan](docs/plans/2026-10-24-portable-agent-workflows.md).
@@ -159,7 +159,7 @@ The native routes use explicit operator-provisioned authentication and exact con
 
 All three use public cloud destinations and declared service/model identity; they do not claim immutable hosted weights. Enforced v2 installations retain image pins, destination policy and qualification requirements. The narrower service-only hosted envelope remains restricted to internal model-gateway connections. Go also supports the bounded `tool-agent` path with Sovite's explicit tool declarations, per-job session header and an identifying User-Agent.
 
-The optional [coordinator session](docs/repository-runtime.md#development-coordinator-sessions) enables native Claude Code or Codex tools only in development on a declared synthetic repository. Real work requires [qualified isolation, credential containment, recovery and usage controls](docs/repository-runtime.md#boundary-before-real-work).
+The optional [coordinator session](docs/repository-runtime.md#development-coordinator-sessions) enables native Claude Code or Codex tools only in development on a synthetic or explicitly admitted repository. Real work requires [qualified isolation, credential containment, recovery and usage controls](docs/repository-runtime.md#boundary-before-real-work).
 
 The original native launchers remain answer-only with fresh home/XDG/task directories, denied native tools, explicit models and no ambient API keys, user settings or workspaces. OpenCode requires v2. Codex preserves a refreshed credential file atomically, including failure and cancellation; its local sidecar lock requires cross-host serialization and coordinated rotation by the operator. Native process-group cancellation also terminates descendants surviving their leader. These controls do not replace deployment isolation or qualification of machine-wide policy.
 

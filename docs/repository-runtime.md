@@ -158,7 +158,8 @@ output clearance to read the record and bundle. Neither kind is a default or
 an HTTP capability. Route policies must name the grant, harness ID or harness
 kind explicitly. A broad model selector cannot opt into tools.
 Enforced mode fails with `coordinator_development_only`.
-An absent or false synthetic declaration fails with `coordinator_synthetic_only`.
+A missing synthetic declaration fails with `coordinator_synthetic_only`.
+Setting it to false requires [explicit real admission](#coordinator-landing).
 
 The model destination must declare `allowed_hosts: [chatgpt.com, auth.openai.com]`
 for Codex or `allowed_hosts: [api.anthropic.com]` for Claude. Extra entries
@@ -276,7 +277,7 @@ export bundle and result. This check does not catch an encoded copy, such
 as base64 in a committed file. A later outcome must establish a real
 credential boundary before use with untrusted callers or real work.
 There is no per-call spend guarantee. Keep real repositories out of this
-profile. The [repository run contract](../sovite/execution_contract/repository-run-v1/README.md#mutable-executor-qualification)
+profile until qualification and explicit admission. The [repository run contract](../sovite/execution_contract/repository-run-v1/README.md#mutable-executor-qualification)
 requires current independent qualification of per-attempt isolation and
 repository confinement, credential containment, exact binding, durable
 checkpoints and candidates, predecessor reconciliation and bounded usage.
@@ -287,115 +288,118 @@ needs deployment evidence for those controls. Forge authority is separate.
 
 ## Coordinator landing
 
-On 2027-01-01 the operator made dispatched coordinator sessions responsible
-for landing their finished work on main. The coordinator invokes a separate
-owner process after the confined model exits. The worker never starts this
-process. Enforced mode, non-synthetic repositories and ordinary repository
-runs cannot use it. No chart setting enables it.
+On 2027-01-01 the operator changed the earlier rule of no merge authority.
+Dispatched coordinators are responsible for landing finished work on main.
+The owner runs a separate command after release. Model sessions, workers and
+ordinary repository runs have no forge authority. Only development mode
+qualifies. No default bundle or chart grants landing.
 
-Before submission, add this example under the coordinator harness's
-`repository` in a trusted development bundle. The operator owns the association
-between the synthetic mirror, remote, CI contexts and reviewer. Use a dedicated
-harness for each grant. Treat the HTTPS origin as a credential recipient.
+### Policy and trust
+
+Add a grant under the coordinator harness's `repository` before submission.
+For example, for a declared synthetic fixture, replace the key placeholder
+with the independent reviewer's raw Ed25519 public key in lowercase hex.
 
 ```yaml
 landing:
   repository: forgejo:fixtures/sample
-  origin: https://forge.example.invalid
   target: main
+  attempt_branches: session/*
   required_checks: [unit, integration]
   reviewer: fixture-reviewer
+  review_key: "<64 hex digits>"
   excluded_paths: [src/release, tests/privileged.py]
-  accept_forgejo_release_authority: write-repository-spans-files-prs-and-releases
 ```
 
-The target must equal the configured branch and be `main`. Every changed path
-in every commit must be in an allowed area. Exclusions are exact relative
-paths or directory prefixes. The default also excludes workflows in
-`.forgejo/workflows`, `.gitea/workflows` and `.github/workflows`. Setting
-`allow_workflows: true` lifts only that default. It cannot expand provider
-permissions or override explicit exclusions.
+The operator binds the canonical bare mirror to the exact registered locator.
+Use a single integration owner and control database for each repository.
+An unfinished job reserves that locator across polls and restarts.
+The target and mirror branch must both be main. The branch is always
+`session/<job-id>-<attempt-number>`. Every commit and the prospective merge
+against the mirror must stay within allowed areas. Exclusions are paths or
+directory prefixes, including the workflow directories of GitHub, Forgejo and
+Gitea by default. Only `allow_workflows: true` lifts the workflow default.
+Keep the mirror current and retain the pinned base until recovery is complete.
 
-List every required CI context or check-run name. At least one is required.
-Use an independent reviewer account controlled separately from the coordinator
-and the forge writer. Its latest decisive review must approve the exact head,
-must remain current and cannot be by the PR author. The repository must
-enforce the checks, review and target protections server-side for this writer,
-including protection against bypass and retargeting. The REST calls pin the
-head. They cannot atomically pin main, review state and statuses together.
-Require trusted CI producers and reserve the `session/` branch namespace.
+Both `forgejo:` and `github:` go exclusively through the broker's mediated
+`POST /v1/landings`. The broker alone holds the forge credential. Configure
+the isolated owner process with `SOVITE_LANDER_ORIGIN` (HTTPS origin),
+`SOVITE_LANDER_CA`, `SOVITE_LANDER_CERT`, `SOVITE_LANDER_KEY` (file paths)
+and `SOVITE_LANDER_TOKEN` (the certificate-bound broker session bearer).
+Keep this environment and these files away from workers and model sessions.
+Use the same subject for recovery. No fallback to a vended token exists.
 
-### Operating and recovering a landing
+The request carries no target or check names. The answer reports an
+aggregate. Configure the broker with main, the same attempt pattern, at least
+the same exclusions and **all** the named required checks. Keep policy
+revisions synchronized. Sovite requires a nonempty list and accepts only
+`success`, including on Forgejo. It cannot verify the broker's configured
+names, target or check sources from this interface.
 
-Use the trusted Sovite operator environment with access to the existing
-database and private artifact store. Pass the original job receipt.
+For a disposable bare mirror only, use `local:fixtures/sample` with
+`synthetic: true`. This writes directly to the fixture. The attempt branch,
+pull and merge records are Git refs. A synthetic check runner records success
+by pointing `refs/sovite/checks/<sha256 of UTF-8 check name in hex>` to the
+exact candidate head. Missing or stale refs block merge. The merge transaction
+verifies the branch, pull, checks and old main, and creates a merge marker
+atomically. Never use a forge mirror as the writable local fixture.
+
+### Review and operation
 
 ```sh
-sovite landing run "$receipt" --target main --wait 60
+sovite landing review-input "$receipt"
+sovite landing run "$receipt" --approval "$signature" --wait 60
 sovite landing status "$receipt"
 sovite landing abandon "$receipt"
 ```
 
-Only `run` starts or resumes publication. `status` reads local history without
-contacting the broker or forge. The output shows the next step, any open
-intent, PR number when known, and ordered events with timestamps and fixed
-outcomes. An intent commits before each push, PR open, verification or merge.
-A receipt references that intent and the same attempt, target, refs, artifact
-digest, policy generation and grant digest. The owner checks the audit chain
-and event order. Protect the database and retain external audit checkpoints
-to detect replacement of the entire local history.
+Have the designated reviewer examine the exact released revision in fresh
+context independent of the author. Verify the base, head, repository, attempt,
+grant digest, generation and artifact against the returned statement. Only
+on approval, sign the decoded `message` string as UTF-8 without a trailing
+newline using the reviewer's private Ed25519 key. Supply the detached
+signature as hex. The key stays with the reviewer. The signature attests
+to fresh context. Sovite cannot observe how the reviewer worked.
+Running without approval allows publication and opening the pull, then
+stops before merge. Coordinator output cannot provide this approval.
 
-The owner reauthorizes the job and matches its release event to the stored
-artifact. The worker's successful credential scan covers uncompressed objects
-including deleted files, bundle bytes and the final result. A release must
-include its scanned bundle digest. Older sessions without that evidence require
-a new session. The owner imports into a fresh bare repository and checks
-ancestry and mergeability against freshly fetched main. A clean advance is
-allowed. For `rebase_needed`, refresh the mirror and run a new session. There
-is no force push, branch rewrite or automatic rebase.
+If broker policy sets `require_approving_review`, the broker separately
+requires an eligible forge approval of that exact head. Neither approval
+substitutes for the other. Sovite review alone provides no boundary against
+a session able to reach and authenticate to the lander directly.
 
-The attempt branch is `session/<job-id>-<attempt-number>`. Resume reuses the
-exact branch and PR and checks for a completed merge before retrying. A
-conflicting ref, mismatched PR or closed unmerged PR stops publication.
-Pending checks poll at five-second intervals within the wait budget. A single
-request may outlast the budget. Missing or failed checks and missing approval
-stop the command. Rerun after CI or review changes. All gates run again before
-merge. Each effect holds the database authority lock through its receipt,
-which can delay other operations on a slow forge. Use a dedicated development
-instance. The lock is released between polls.
+The owner checks release, scan digest and bundle binding, fetches into a
+temporary bare repository and publishes only the new commits, trees and blobs
+in `base..head` (8 MiB request limit). The broker checks the actual target
+and candidate again. Rebase on divergence or conflict. Never force a ref.
+Every operation has a committed intent and audited receipt. Local status
+reads the verified audit chain even after revocation. It includes the binding,
+pending intent, result and bounded reason codes, excluding upstream messages.
+Only a successful merge answer for the bound pull counts as merged.
 
-Abandonment records a terminal local stop. It never deletes a branch, closes a
-PR or undoes a merge. An interrupted push or PR creation may have succeeded.
-Inspect the recorded branch on the forge before cleanup. An uncertain merge
-must be reconciled against the forge before abandonment can finish. A revoked
-grant blocks further effects. Local history remains readable.
+* A broker refusal ends that attempt. Inspect the reason and start a new
+  candidate if needed. HTTP 400, 401, 403 and 409 are terminal as well.
+* Pending checks poll until the wait expires. Missing or failed checks and
+  absent approval leave the attempt unfinished. Correct them and rerun.
+* Retry a failed, unknown or interrupted operation with the same receipt.
+  An unresolved merge repeats the same pinned request with the recorded
+  approval. The broker owns deduplication and rechecks merge conditions.
+  Abandon stops locally without deleting refs or closing pulls. It refuses
+  to guess the result of an unresolved merge.
+* Inspect the actual target on `target-moved-at-merge`,
+  `merge-base-unverified` or `merged-into-another-branch`. The first two
+  can accompany success. The last is a failure. The forge cannot pin the
+  target atomically.
 
-### Broker and first use
+### Before the first real repository
 
-Provision Git with `merge-tree --write-tree`, a trusted PATH containing the
-packaged `credctl`, trusted TLS roots and an enrolled identity for exactly
-one registered synthetic repository. The Git HTTPS URL must resolve at the
-broker to the same repository as the canonical API locator. Grant only
-`repo.write`, `pr.manage` and `pr.merge`. The Git helper receives the full
-repository path. REST operations use `credctl exec` with that repository and
-one capability at a time. Leases live only in the Git/helper or isolated
-request process for that operation. No token goes into the job, model,
-journal, command arguments, configuration file or poll loop. Lease expiry
-is broker-controlled. Sovite caches no lease and does not revoke it remotely.
-
-Forgejo's `write:repository` also permits releases. The exact opt-in string
-above acknowledges this gap for synthetic development only. On GitHub use
-`repository: github:OWNER/NAME`, `origin: https://github.com` and omit the
-Forgejo acknowledgement. Only public repositories with anonymously readable
-checks and statuses qualify. Private or inaccessible check data yields
-`github_public_checks_required`. Anonymous API rate limits apply.
-
-The tests use local Git and simulated wire responses. Before relying on the
-path, exercise the enrolled identity, exact remote mapping, permissions,
-status and review payloads, branch protections, races and recovery on a
-disposable synthetic forge repository. Before admitting **any non-synthetic
-repository**, the broker needs narrower Forgejo operations excluding release
-authority or broker-mediated operations, and GitHub check and status read
-permissions (`checks:read` and `statuses:read`). Only the operator can lift
-this precondition. This implementation continues to reject real repositories
-even if broker capabilities change.
+There are no real admissions by default. Keep them disabled until the
+[coordinator qualification requirements](#boundary-before-real-work) are
+met, the repaired broker is deployed and qualified on disposable repositories,
+and the operator has completed **Before first real use** in the cred-broker
+project's `docs/landing.md`. Review **Landing** in its `docs/threat-model.md`,
+especially what candidate code can do in CI. Record that assessment and the
+review decision. Verify owner isolation, mirror association and synchronized
+policy above. Only then set `synthetic: false` on that repository and
+`admit_real: true` in its specific forge landing grant. This exception never
+admits the local implementation or enforced mode.
