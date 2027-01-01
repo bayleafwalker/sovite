@@ -372,6 +372,21 @@ def check_coordinator(mode, harness):
         raise PolicyError("coordinator_synthetic_only", "Coordinator sessions require a declared synthetic repository.")
 
 
+def _validate_landing(repo):
+    grant = repo["landing"]
+    if grant["target"] != repo["branch"] or grant["target"] != "main":
+        _fail("Landing target must be the granted main branch")
+    checks = grant.get("required_checks")
+    if not checks or any(c != c.strip() or not c.isprintable() or "*" in c or "?" in c for c in checks):
+        _fail("Landing requires exact check names")
+    for path in grant.get("excluded_paths", []):
+        if (not path.isprintable() or path.startswith("!") or any(c in path for c in "*?[]{}\\")
+                or len(path.encode("utf-8")) > 4096
+                or any(p in ("", ".", "..") or p.strip() != p or len(p.encode("utf-8")) > 255
+                       for p in path.split("/"))):
+            _fail("Landing exclusions must be plain relative paths")
+
+
 def validate_bundle(bundle: dict) -> dict:
     """Return an independent validated bundle; reject unresolved/unsafe bindings."""
     v2 = isinstance(bundle, dict) and bundle.get("apiVersion") == "sovite.platform/v1alpha2"
@@ -382,6 +397,8 @@ def validate_bundle(bundle: dict) -> dict:
         path = ".".join(map(str, err.absolute_path)) or "bundle"
         _fail(f"{path}: {err.message}")
     for harness in bundle["harnesses"]:
+        if "landing" in harness.get("repository", {}):
+            _validate_landing(harness["repository"])
         if COORDINATORS.keys() & set(harness.get("capabilities", [])):
             _fail("Coordinator sessions require an explicit harness kind")
         if harness["kind"] in COORDINATORS:

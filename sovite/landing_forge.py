@@ -108,10 +108,24 @@ def check_ref(name):
     return "refs/sovite/checks/" + hashlib.sha256(name.encode()).hexdigest()
 
 
+def mirror_view(repo, path):
+    """Expose only the fixture objects and refs, never its config or hooks."""
+    mirror = _safe_path(repo["mirror_root"], "mirror")
+    if not (mirror / "HEAD").is_file() or not (mirror / "objects").is_dir():
+        raise Refusal("mirror_unavailable")
+    root = path.parent / "mirror.git"
+    if not root.exists():
+        root.mkdir()
+        (root / "HEAD").write_text("ref: refs/heads/main\n")
+        for name in ("objects", "refs", "packed-refs"):
+            (root / name).symlink_to(mirror / name)
+    return root
+
+
 class Local:
     """Synthetic bare mirror. Ref transactions stand in for forge operations."""
     def __init__(self, repo):
-        self.root = _safe_path(repo["mirror_root"], "mirror")
+        self.repo = repo
         self.checks = repo["landing"]["required_checks"]
 
     def read(self, ref):
@@ -124,6 +138,7 @@ class Local:
                        capture_output=True, check=True, timeout=30)
 
     def execute(self, operation, binding, path, current):
+        self.root = mirror_view(self.repo, path)
         head, attempt = binding["head"], binding["attempt"]
         branch = "refs/heads/" + binding["branch"]
         pull = "refs/sovite/pulls/" + attempt

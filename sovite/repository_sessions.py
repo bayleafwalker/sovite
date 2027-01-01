@@ -199,7 +199,7 @@ def _git_env() -> dict[str, str]:
     # Replacement refs and grafts can make Git inspect a different tree or
     # ancestry from the immutable object later exported to another repository.
     # Override even caller-supplied values for every candidate Git operation.
-    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+    env.update({"GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
                 "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
                 "GIT_GRAFT_FILE": os.devnull})

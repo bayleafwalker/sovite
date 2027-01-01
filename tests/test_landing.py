@@ -189,8 +189,6 @@ def test_resume_after_effect_before_receipt(setup, step):
     ({"omit": "landing"}, "landing_not_granted"),
     ({"omit": "review_key"}, "review_condition_missing"),
     ({"omit": "reviewer"}, "review_condition_missing"),
-    ({"omit": "required_checks"}, "checks_missing"),
-    ({"target": "other"}, "target_denied"),
     ({"excluded_paths": ["src/base"]}, "path_excluded"),
     ({"scan": False}, "credential_scan_required"),
     *[({"change": f"{p}/workflows/run.yml", "restore": True}, "path_excluded")
@@ -515,3 +513,37 @@ def test_local_lost_ack_and_stale_check(setup, monkeypatch):
     merged = git(fake.mirror, "rev-parse", "main")
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert git(fake.mirror, "rev-parse", "main") == merged
+
+
+@pytest.mark.parametrize("options", [
+    {"target": "mian"}, {"target": "refs/heads/main"}, {"required_checks": []},
+    {"required_checks": ["*"]}, {"omit": "required_checks"},
+    *[{"excluded_paths": [p]} for p in ("deploy/", "*.yml", "!file", "a//b", "../a",
+                                         "a/ b", "a\\b", "a/.", "a" * 256)],
+])
+def test_activation_rejects_bad_landing(options):
+    from sovite import policy
+    bundle = bundle_for("/mirror")
+    grant = dict(repository="local:org/sample", target="main", required_checks=["ci"],
+                 attempt_branches="session/*")
+    if "omit" in options:
+        del grant[options["omit"]]
+    else:
+        grant.update(options)
+    bundle["harnesses"][0]["repository"]["landing"] = grant
+    with pytest.raises(policy.PolicyError):
+        policy.validate_bundle(bundle)
+
+
+def test_local_ignores_mirror_commands_and_rewrites(setup, tmp_path):
+    platform, start, fake, _ = setup
+    receipt = start(repository="local:org/synthetic")
+    mark_check(platform, receipt, fake.mirror)
+    marker = tmp_path / "ran"
+    git(fake.mirror, "config", "protocol.ext.allow", "always")
+    git(fake.mirror, "config", f"url.ext::touch {marker} %.insteadOf", "/")
+    git(fake.mirror, "config", "core.fsmonitor", f"touch {marker}")
+    git(fake.mirror, "config", "url.file:///missing.insteadOf", "/tmp/")
+    assert landing(platform, receipt, "run")["state"] == "merged"
+    assert not marker.exists()
+    assert ports._git_env()["GIT_ALLOW_PROTOCOL"] == "file"

@@ -14,8 +14,8 @@ from sqlalchemy import select
 
 from . import policy, results
 from .db import AuditEvent, Job, digest
-from .landing_forge import Refusal, make_port
-from .repository_sessions import _area, _canonical_json, _git, _run_git, _safe_path
+from .landing_forge import Refusal, make_port, mirror_view
+from .repository_sessions import _canonical_json, _git, _run_git
 from .service import PlatformError
 
 STEPS = ("publish", "pull", "status", "merge")
@@ -87,7 +87,7 @@ def candidate(platform, job, repo):
 def prepare(path, repo, binding, data):
     base, head = binding["base"], binding["head"]
     _git("init", "--bare", "--object-format=sha1", str(path))
-    mirror = _safe_path(repo["mirror_root"], "mirror")
+    mirror = mirror_view(repo, path)
     require(_git("rev-parse", "--is-bare-repository", cwd=mirror).strip() == b"true")
     _git("fetch", "--no-tags", str(mirror), "refs/heads/main", cwd=path)
     current = _git("rev-parse", "FETCH_HEAD", cwd=path).decode().strip()
@@ -111,7 +111,7 @@ def prepare(path, repo, binding, data):
     changes += _git("diff", "--name-only", "--no-renames", "-z", current,
                     merged.decode().strip(), cwd=path)
     grant = repo["landing"]
-    excluded = [_area(p) for p in grant.get("excluded_paths", [])]
+    excluded = list(grant.get("excluded_paths", []))
     if not grant.get("allow_workflows"):
         excluded.extend(WORKFLOWS)
     for name in changes.decode().split("\0"):
