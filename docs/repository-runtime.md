@@ -324,8 +324,15 @@ directory prefixes, including the workflow directories of GitHub, Forgejo and
 Gitea by default. Only `allow_workflows: true` lifts the workflow default.
 Keep the mirror current and retain the pinned base until recovery is complete.
 Activation requires a nonempty check list and literal exclusions under the
-broker's path rules. No patterns, empty segments, backslashes, dot or parent
-segments, or leading or trailing spaces in a segment are allowed.
+broker's path rules. Use ASCII letters, digits, spaces and `._-+@/` only,
+at most 4096 bytes overall and 255 per segment. Segments cannot be empty,
+start or end with spaces, end with a dot or equal `.git` in any case.
+Attempt patterns have a literal first segment and at least one slash.
+Use plain branch names up to 200 characters (ASCII letters, digits, dots,
+underscores, hyphens and slashes), starting with a letter, digit or underscore.
+No `refs/` prefix, `..`, empty segments, initial dots or segment endings
+`.` or `.lock`. Each `*` matches one or more characters within one segment.
+Adjacent stars are invalid. The actual session branch must match the grant.
 
 Both `forgejo:` and `github:` go exclusively through the broker's mediated
 `POST /v1/landings`. The broker alone holds the forge credential. Configure
@@ -343,8 +350,8 @@ synchronized. Sovite requires `success`, including on Forgejo. It compares
 `required_checks` when returned and compares any `target_seen` and `merged_onto`
 commit IDs against the mirror tip validated before dispatch. A mismatch or
 a broker warning about an unverified or moved merge base requires operator
-inspection. The documented HTTP response can omit these fields, even if the
-broker records them in its own receipt. Aggregate status alone cannot verify
+inspection. Only synthetic fixtures may omit this evidence from successful
+status and merge answers. Aggregate status alone cannot verify
 check names, the target branch, or check sources.
 
 For a disposable bare mirror only, use `local:fixtures/sample` with
@@ -400,32 +407,66 @@ the local Unix operator, submitting caller, repository, artifact and candidate
 head when available, reviewer and required checks. Use nonsecret policy names.
 Upstream messages, unrecognized reason strings and signatures are omitted.
 
-* A candidate refusal (including scan binding, excluded path, rebase or
-  size limit) ends the attempt and frees the repository. Environmental and
-  caller failures leave existing work reserved. Pending checks poll until
-  the wait expires. Supply approval again on retry. Every first merge needs
-  successful checks and verified review on a status read in that invocation.
-* Before merge dispatch, abandon stops locally without deleting refs or
-  closing pulls. A rejected local atomic ref update also permits abandon.
-  A completed refusal stays refused. A blocked or interrupted publication
-  or pull may be retried under the same receipt.
-* After a possible merge, transport errors, HTTP 400/401/403/409, inactive
-  sessions and unusable answers keep the repository reserved. Run again for
-  a status read of the bound pull. No second merge is sent. A bound result
-  settles as `merged`, `merged_elsewhere` (another branch), `merged_by_other`
-  (external merge), `closed` or `still_open`. These states, `abandoned` and
-  `refused` are terminal and release the repository. A merged status alone
-  after dispatch establishes the pull state, not the identity of the merger.
-* `operator_required` records policy disagreement as failure even if the
-  forge already merged. For this or an unresolved send, inspect the forge
-  and broker receipts, ensure no operation is still in flight, then record
-  one of the five observed outcomes and the actual target commit, for example
-  `sovite landing resolve "$receipt" --observed closed --target-head "$sha"`.
-  Resolve records the operator's observation locally, even after revocation.
-  Neither abandon nor resolve undoes a forge change.
-* The CLI prints the outcome and reason on error. Exit codes are 3 for
-  refused, 4 for failed, 5 for unknown and 6 for unfinished. Use local
-  status to see the durable state and whether a retry is possible.
+Run `status` to inspect the journal. Use `run` with the original receipt and
+approval to resume. Each nonterminal state reserves the repository.
+
+| State | Recovery |
+| --- | --- |
+| `not_started` | Correct the admission or release problem and run. There is no reservation yet. |
+| `publish`, `pull` | Restore access and retry the same operation. The broker recognizes prior effects. Abandon ends local work without deleting refs or closing a pull. |
+| `status`, `ready` | Fix pending or failing checks and supply approval again, or abandon. A new invocation reads status and verifies review again before merge. A rejected local atomic update also allows abandon. |
+| `*_in_progress` | Wait for the owner. After a crash, run to record the interruption and resume, or abandon before merge dispatch. A merge dispatch without a receipt already shows as unresolved. |
+| `unresolved` | Run to read the bound pull again. No second merge is sent. Open and closed both keep the reservation because the original request can still land. Only evidence of a merge or explicit resolution releases it. |
+| `operator_required` | Inspect policy, mirror and broker receipts. Before any possible merge, abandon and start a corrected attempt. After possible dispatch, use resolve. |
+
+A bound first merge refusal returns to `status` for these preconditions.
+Each stops the broker before it asks the forge to merge.
+
+* `review-missing` means the independent forge approval gate blocked dispatch.
+* `checks-not-successful` means the last check read blocked dispatch.
+* `pull-request-not-mergeable` means the mergeability gate blocked dispatch.
+* `forge-read-failed` means a prerequisite read failed (also reported as
+  `failed`). After dispatch the broker uses `merge-unverified` or
+  `forge-outcome-unknown` for lost evidence.
+
+Transport failures, HTTP 400/401/403/409, an inactive session and unknown
+merge answers leave a possible send unresolved. A status refusal cannot
+clear that uncertainty. Candidate refusals such as exclusions, excessive
+history, size limits or a required rebase end the attempt as `refused`.
+A new, bound publish refusal with an unfamiliar reason also releases the
+repository unless a prior effect remains possible. Environmental refusals
+allow retry. An ordinary closed pull before dispatch ends as `closed`.
+Other terminal states are `merged`, `merged_elsewhere` (another branch),
+`merged_by_other` (external merge), `abandoned` and `operator_declared`.
+All terminal states release the reservation. A merged status alone after
+dispatch establishes the pull state without identifying the merger.
+
+For a possible merge in `unresolved` or `operator_required`, inspect forge
+and broker receipts and establish that no request is still in flight before
+using, for example,
+`sovite landing resolve "$receipt" --observed closed --target-head "$sha"`.
+Use `closed` or `still_open` with the actual target tip, or `merged`,
+`merged_elsewhere` or `merged_by_other` with the merge commit. The local
+route requires the attempt marker at that commit and ancestry on main.
+For the broker route Sovite attempts a fresh authorized status read and
+records whether the merge commit agrees. After revocation or without
+agreement it records an unconfirmed declaration. Even corroborated
+declarations remain separate from automatic success. Neither abandon nor
+resolve undoes a change.
+
+CLI errors exit 3 for refused, 4 for failed, 5 for unknown and 6 for
+unfinished. A declaration exits 7 on resolve and subsequent run or status,
+with `resolved_by`, `declared`, `confirmed` and `target_head`.
+
+A missing or truncated audit record (including the last one) requires
+manual repair. On `history_invalid`, stop all writers, preserve the damaged
+database and quarantine affected repositories. Recover the complete audit
+chain and matching head from a trusted backup and transaction logs. Verify
+with `sovite audit verify` and reconcile the recovered dispatches with broker
+receipts and forge or local refs before resuming. Never truncate the chain
+or reset the head to make it verify. If the missing history cannot be
+recovered, keep the repository blocked for manual incident recovery.
+A valid chain ending in an intent or invoke uses normal crash recovery.
 
 ### Before the first real repository
 
@@ -436,6 +477,9 @@ and the operator has completed **Before first real use** in the cred-broker
 project's `docs/landing.md`. Review **Landing** in its `docs/threat-model.md`,
 especially what candidate code can do in CI. Record that assessment and the
 review decision. Verify owner isolation, mirror association and synchronized
-policy above. Only then set `synthetic: false` on that repository and
+policy above. Verify the deployed broker returns `required_checks` and
+`target_seen` on successful status and merge responses and `merged_onto`
+for merged pulls, including recovery reads. Missing evidence on a real
+repository fails the landing as `operator_required`. Only then set `synthetic: false` on that repository and
 `admit_real: true` in its specific forge landing grant. This exception never
 admits the local implementation or enforced mode.
