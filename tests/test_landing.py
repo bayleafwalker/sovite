@@ -6,6 +6,7 @@ from sovite import landing_forge as ports
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 import pytest
@@ -36,7 +37,7 @@ class Fake:
         self.remote = remote
         self.effects = []
         self.requests = []
-        self.crash = self.error = self.pr = self.commit = None
+        self.crash = self.pr = self.commit = None
         self.checks = "success"
         self.override = {}
         self.verifications = 0
@@ -306,7 +307,8 @@ def test_recheck_at_merge_and_wait(setup, monkeypatch):
     platform, start, fake, _ = setup
     receipt = start()
     fake.checks = "pending"
-    monkeypatch.setattr(owner.time, "sleep", lambda seconds: setattr(fake, "checks", "failed"))
+    monkeypatch.setattr(owner, "time", SimpleNamespace(
+        monotonic=owner.time.monotonic, sleep=lambda seconds: setattr(fake, "checks", "failed")))
     with pytest.raises(Refusal, match="checks_failed"):
         landing(platform, receipt, "run", wait=60)
     assert fake.verifications == 2 and not fake.done
@@ -475,3 +477,41 @@ def test_real_admission_requires_explicit_forge_policy(setup):
     receipt = start(synthetic=False, admit_real=True)
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert fake.done
+
+
+def test_broker_cannot_skip_status_or_claim_a_different_pull(setup):
+    platform, start, fake, _ = setup
+    receipt = start()
+    for change in (dict(state="merged"), dict(pull_request=45), dict(landing_id="lnd_other")):
+        fake.override["status"] = change
+        with pytest.raises(Refusal) as error:
+            landing(platform, receipt, "run")
+        assert error.value.outcome == "unknown"
+        assert not fake.done
+    fake.override.clear()
+    fake.override["merge"] = dict(reason_code="target-moved-at-merge")
+    assert landing(platform, receipt, "run")["state"] == "merged"
+    assert landing(platform, receipt, "status")["history"][-1]["reason_code"] == "target-moved-at-merge"
+
+
+def test_local_lost_ack_and_stale_check(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start(repository="local:org/synthetic")
+    with pytest.raises(Refusal, match="checks_missing"):
+        landing(platform, receipt, "run")
+    mark_check(platform, receipt, fake.mirror)
+    original = ports.Local.execute
+
+    def lose_ack(self, operation, *args):
+        answer = original(self, operation, *args)
+        if operation == "merge":
+            raise Crash
+        return answer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ports.Local, "execute", lose_ack)
+        with pytest.raises(Crash):
+            landing(platform, receipt, "run")
+    merged = git(fake.mirror, "rev-parse", "main")
+    assert landing(platform, receipt, "run")["state"] == "merged"
+    assert git(fake.mirror, "rev-parse", "main") == merged
