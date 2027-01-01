@@ -202,7 +202,7 @@ def token_identity(token: str, settings: Settings) -> tuple[str, str] | None:
 def create_app(settings: Settings | None = None, platform: Platform | None = None,
                repository_run_owner=None, candidate_publication_service=None,
                *, repository_currentness_authorizer=None, interactive_session_owner=None, direct_c0_owner=None,
-               review_dispatch_owner=None) -> FastAPI:
+               review_dispatch_owner=None, event_clock=time.time) -> FastAPI:
     settings = settings or Settings.from_env()
     if platform is None:
         platform = Platform(settings, repository_currentness_authorizer=repository_currentness_authorizer)
@@ -287,14 +287,31 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     from .resource_owner_api import install_routes as install_resource_owner_routes
     install_resource_owner_routes(app, platform, settings)
 
+    from . import recipe_events
+    if settings.recipe_event_sources:
+        @app.post(recipe_events.PREFIX + "{source}")
+        async def recipe_event(source: str, request: Request):
+            status, body = await asyncio.to_thread(
+                recipe_events.receive, platform, source, request.headers, await request.body(), event_clock())
+            return JSONResponse(body, status_code=status)
+
     @app.middleware("http")
     async def bounds_and_headers(request: Request, call_next):
         execution_route = request.url.path.startswith("/internal/execution/v1/")
         if request.url.path == "/mcp" and request.headers.get("origin") and request.headers["origin"].rstrip("/") != settings.public_origin:
             return JSONResponse({"detail": {"code": "origin_denied", "message": "Request origin is not permitted"}}, status_code=403)
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            intake = (settings.recipe_event_sources and request.method == "POST"
+                      and request.url.path.startswith(recipe_events.PREFIX))
+
+            async def intake_error(reason, status):
+                _, body = await asyncio.to_thread(recipe_events.refuse, platform, event_clock(), reason, status)
+                return JSONResponse(body, status_code=status)
+
             origin = request.headers.get("origin")
             if origin and origin.rstrip("/") != settings.public_origin:
+                if intake:
+                    return await intake_error("origin_denied", 403)
                 code = "execution_scope_denied" if execution_route else "origin_denied"
                 return JSONResponse({"detail": {"code": code, "message": "Request origin is not permitted"}}, status_code=403)
             recovery_metadata_route=(request.url.path.startswith('/api/repository-runs/v1/runs/')
@@ -306,22 +323,35 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 limit = 16 * 1024
             elif request.url.path == "/internal/castle/v1/permit":
                 limit = 2048
+            if intake:
+                limit = min(limit, recipe_events.LIMIT)
             length = request.headers.get("content-length")
             try:
+                if intake and length is not None and (not length.isascii() or not length.isdecimal()
+                                                      or len(request.headers.getlist("content-length")) != 1):
+                    return await intake_error("invalid_length", 400)
                 if length is not None and int(length) > limit:
+                    if intake:
+                        return await intake_error("oversized", 413)
                     code = "execution_payload_too_large" if execution_route else "request_too_large"
                     return JSONResponse({"detail": {"code": code, "message": "Request exceeds the configured limit"}}, status_code=413)
             except ValueError:
+                if intake:
+                    return await intake_error("invalid_length", 400)
                 status_code = 422 if execution_route else 400
                 return JSONResponse({"detail": {"code": "invalid_request", "message": "Invalid request"}}, status_code=status_code)
             data = bytearray()
             async for part in request.stream():
+                if intake and len(data) + len(part) > limit:
+                    return await intake_error("oversized", 413)
                 if recovery_metadata_route and len(data)+len(part)>limit:
                     return JSONResponse({'detail':{'code':'request_too_large','message':'Request exceeds the configured limit'}},status_code=413)
                 data.extend(part)
                 if len(data) > limit:
                     code = "execution_payload_too_large" if execution_route else "request_too_large"
                     return JSONResponse({"detail": {"code": code, "message": "Request exceeds the configured limit"}}, status_code=413)
+            if intake and length is not None and len(data) != int(length):
+                return await intake_error("invalid_length", 400)
             request._body = bytes(data)
             if (request.url.path.startswith("/api/workflows/")
                 or request.url.path in {"/api/output-releases", "/api/route-policy/preview", "/api/operator-recipes/validate"}
@@ -873,6 +903,12 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     @app.post("/api/bindings/{binding_id}/resume")
     async def resume_binding(binding_id: str, body: Reason, auth=Depends(operator)):
         return platform.inhibit_binding(binding_id, body.reason, False)
+
+    @app.get("/api/operator-recipes/deliveries")
+    def recipe_deliveries(auth=Depends(operator)):
+        if settings.hosting_envelope_path:
+            raise PlatformError("recipe_unavailable", "Private installation required", 403)
+        return {"enabled": bool(settings.recipe_event_sources), "items": recipe_events.recent(platform)}
 
     @app.get("/api/operator-recipes")
     async def recipes(auth=Depends(operator)):

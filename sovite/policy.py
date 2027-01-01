@@ -13,9 +13,11 @@ import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from jsonschema import Draft202012Validator
+from .recipe_schedules import WEEKDAYS
 from .native_permit import PERMIT_TOKEN, RUN_PATH, fenced_harness, pinned_harness_urls
 from .model_peer import PROTOCOL as OPERATOR_PEER, PeerIdentityError, peer_urls
 
@@ -104,6 +106,22 @@ REVISION_REF_SCHEMA = obj(
     {"owner": REF_TEXT, "resource_id": REF_TEXT, "revision": REF_TEXT,
      "content_digest": DIGEST},
 )
+
+
+CLOCK_TIME = {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"}
+MISSED = {"enum": ["run_once", "skip"]}
+SCHEDULE = {"oneOf": [
+    obj(["at", "missed"], {
+        "at": CLOCK_TIME, "missed": MISSED,
+        "timezone": {"type": "string", "maxLength": 128, "pattern": r"^[A-Za-z0-9_+/-]+$(?!\n)"},
+        "weekdays": {"type": "array", "uniqueItems": True, "minItems": 1,
+                     "maxItems": 7, "items": {"enum": list(WEEKDAYS)}},
+    }),
+    obj(["interval_minutes", "missed"], {
+        "interval_minutes": {"type": "integer", "minimum": 1, "maximum": 525600},
+        "missed": MISSED,
+    }),
+]}
 
 
 DEFINITIONS = {
@@ -242,8 +260,18 @@ SCHEMA = {
                     "target": obj(["id", "enrollment_revision"], {"id": ID, "enrollment_revision": DIGEST}),
                     "task": {**TEXT, "minLength": 1, "pattern": "\\S"},
                     "source_revision": {"type": "string", "pattern": r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$(?!\n)"},
-                    "schedule_utc": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\n)"},
+                    "schedule_utc": CLOCK_TIME,
+                    "schedule": SCHEDULE,
                     "event_enabled": {"type": "boolean"},
+                    "event_binding": obj(["source", "event"], {
+                        "source": ID, "event": ID,
+                        "repository": {"type": "string", "maxLength": 201},
+                        "task_data": obj(["class", "fields"], {
+                            "class": ID,
+                            "fields": {"type": "array", "uniqueItems": True, "minItems": 1,
+                                       "items": {"enum": ["repository", "ref", "number", "title"]}},
+                        }),
+                    }),
                     "owner_dispatch_policy": ID,
                     "review_packet": obj(["caller", "cluster_uid", "source_name", "collector_version",
                                              "collector_source_digest", "collector_dependency_digests", "base_revision", "max_age_seconds"], {
@@ -676,7 +704,33 @@ def validate_bundle(bundle: dict) -> dict:
     recipes = bundle.get("operator_recipes", [])
     if len({recipe["id"] for recipe in recipes}) != len(recipes):
         _fail("operator_recipes: duplicate identifiers")
+    event_keys = set()
     for recipe in recipes:
+        if binding := recipe.get("event_binding"):
+            from .event_payload import validate_fields
+            if not recipe.get("event_enabled") or recipe.get("review_packet"):
+                _fail("External events require an event-enabled ordinary recipe")
+            if "task_data" in binding and binding["task_data"]["class"] != recipe["input_class"]:
+                _fail("Event task data must use the recipe input class")
+            if "repository" in binding.get("task_data", {}).get("fields", []) and "repository" not in binding:
+                _fail("Repository task data requires an exact repository selector")
+            if "repository" in binding:
+                try:
+                    validate_fields({"repository": binding["repository"]})
+                except ValueError:
+                    _fail("Invalid event repository")
+            key = (binding["source"], binding["event"], binding.get("repository"))
+            if key in event_keys:
+                _fail("Ambiguous event binding")
+            event_keys.add(key)
+        if "schedule" in recipe:
+            if "schedule_utc" in recipe:
+                _fail(f"{recipe['id']}: choose one schedule")
+            if "timezone" in recipe["schedule"]:
+                try:
+                    ZoneInfo(recipe["schedule"]["timezone"])
+                except (ValueError, ZoneInfoNotFoundError, OSError):
+                    _fail(f"{recipe['id']}: unknown schedule timezone")
         ref("grants", recipe["grant_id"], recipe["id"])
         ref("data_classes", recipe["input_class"], recipe["id"])
         if idx["grants"][recipe["grant_id"]].get("workflow_only", False):

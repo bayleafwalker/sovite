@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from .db import BundleRevision, Job, MetadataRow, canonical, digest
+from .recipe_schedules import schedule_window
 from .policy import PolicyError, validate_bundle
 from .service import PlatformError, job_dict
 
@@ -50,13 +51,12 @@ def _paused(session, recipe_id: str) -> dict:
     return row.value if row is not None else {"paused": False}
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def scheduled_slot(recipe: dict, now: datetime | None = None) -> str | None:
-    """The current UTC day's slot only. Older missed days are not backfilled."""
-    now = now or datetime.now(timezone.utc)
-    at = recipe.get("schedule_utc")
-    if at is None or now.strftime("%H:%M") < at:
-        return None
-    return now.date().isoformat()
+    return schedule_window(recipe, now or _now())[0]
 
 
 def _assert_binding(recipe: dict, binding: dict) -> None:
@@ -188,9 +188,13 @@ def _prepare(recipe: dict, generation: str, binding: dict) -> tuple[dict, str]:
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", trigger_id) is None):
         raise PlatformError("invalid_trigger_id", "The trigger identity is invalid", 422)
     if trigger == "schedule":
-        if ("schedule_utc" not in recipe
-                or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", trigger_id) is None):
-            raise PlatformError("trigger_unavailable", "The recipe has no matching daily schedule", 422)
+        pattern = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+        if "schedule" in recipe:
+            pattern += r"T[0-9]{2}:[0-9]{2}Z"
+        elif "schedule_utc" not in recipe:
+            raise PlatformError("trigger_unavailable", "The recipe has no schedule", 422)
+        if re.fullmatch(pattern, trigger_id) is None:
+            raise PlatformError("trigger_unavailable", "The schedule slot format is invalid", 422)
     elif trigger == "event":
         if not recipe.get("event_enabled", False):
             raise PlatformError("trigger_unavailable", "This recipe does not permit event occurrences", 403)
@@ -215,12 +219,34 @@ def _prepare(recipe: dict, generation: str, binding: dict) -> tuple[dict, str]:
                   "trigger": trigger, "trigger_id": trigger_id,
                   "source_revision": revision,
                   "source_basis": "configured" if configured else "collector_supplied" if recipe.get("review_packet") else "operator_supplied" if supplied else "unknown"}
+    if "event_source" in binding:
+        if (trigger != "event" or binding["event_source"] != recipe.get("event_binding", {}).get("source")
+                or not binding["event_source"]):
+            raise PlatformError("invalid_event_data", "Invalid recipe event source", 422)
+        occurrence["event_source"] = binding["event_source"]
+        if not configured:
+            occurrence["source_basis"] = "event_supplied"
     # The caller cannot inject instructions, arbitrary context, or a destination.
     # The declared target and source are context references, not observations or
     # credentials. The selected grant must permit their data class.
-    task = json.dumps({"instructions": recipe["task"], "target": recipe["target"],
-                       "source_revision": revision, "source_basis": occurrence["source_basis"]},
-                      ensure_ascii=False, separators=(",", ":"))
+    document = {"instructions": recipe["task"], "target": recipe["target"],
+                "source_revision": revision, "source_basis": occurrence["source_basis"]}
+    if "event_data" in binding:
+        from .event_payload import validate_fields
+        declaration = recipe.get("event_binding", {}).get("task_data")
+        data = binding["event_data"]
+        try:
+            validate_fields(data)
+            if ("event_source" not in occurrence or not declaration or set(data) != set(declaration["fields"])
+                    or declaration["class"] != recipe["input_class"]
+                    or ("repository" in data and data["repository"] != recipe["event_binding"].get("repository"))):
+                raise ValueError
+        except ValueError:
+            raise PlatformError("invalid_event_data", "Invalid recipe event data", 422) from None
+        # Reconstruct in policy order even after a database JSON round trip.
+        occurrence["event_data"] = {name: data[name] for name in declaration["fields"]}
+        document["event_data"] = {"class": declaration["class"], "fields": occurrence["event_data"]}
+    task = json.dumps(document, ensure_ascii=False, separators=(",", ":"))
     return occurrence, task
 
 
@@ -289,7 +315,7 @@ def check_admission(platform, session, occurrence: dict, *, grant_id: str, task:
     if _paused(session, recipe["id"])["paused"]:
         raise PlatformError("recipe_paused", "The recipe is paused", 403)
     if occurrence["trigger"] == "schedule" and scheduled_slot(recipe) != occurrence["trigger_id"]:
-        raise PlatformError("schedule_not_due", "The requested UTC daily slot is not due")
+        raise PlatformError("schedule_not_due", "The requested schedule slot is not due")
 
 
 def set_paused(platform, recipe_id: str, binding: dict, *, paused: bool, actor: str) -> dict:
@@ -323,7 +349,9 @@ def list_recipes(platform, *, actor: str) -> dict:
     with platform.db.sessions() as session:
         bundle, generation = platform.active(session)
         items = []
+        now = _now()
         for recipe in bundle.get("operator_recipes", []):
+            slot, next_run_at = schedule_window(recipe, now)
             pause = _paused(session, recipe["id"])
             preview = None
             try:
@@ -343,7 +371,8 @@ def list_recipes(platform, *, actor: str) -> dict:
                           "target": recipe["target"], "target_observation": "unknown",
                           "source_revision": recipe.get("source_revision"),
                           "schedule_utc": recipe.get("schedule_utc"),
-                          "current_slot": scheduled_slot(recipe),
+                          "schedule": recipe.get("schedule"),
+                          "current_slot": slot, "next_run_at": next_run_at,
                           "event_enabled": recipe.get("event_enabled", False),
                           "availability": ("paused" if pause["paused"] else "unavailable" if code else
                                            "collector_required" if recipe.get("review_packet") else "available"),
@@ -363,7 +392,7 @@ def list_recipes(platform, *, actor: str) -> dict:
 
 
 def tick(platform) -> None:
-    """One restart-safe scheduler pass; missed earlier UTC days are skipped."""
+    """One restart-safe scheduler pass; at most one slot per recipe."""
     _private(platform)
     with platform.db.sessions() as session:
         bundle, generation = platform.active(session)
@@ -378,7 +407,7 @@ def tick(platform) -> None:
                 "target_enrollment_revision": recipe["target"]["enrollment_revision"],
                 "trigger": "schedule", "trigger_id": slot})
         except PlatformError as exc:
-            LOG.info("Recipe daily occurrence did not admit (%s)", exc.code)
+            LOG.info("Scheduled occurrence did not admit (%s)", exc.code)
 
 
 async def scheduler(platform, stop: asyncio.Event) -> None:
