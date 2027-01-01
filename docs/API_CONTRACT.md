@@ -379,7 +379,10 @@ site request cap) with one `X-Hub-Signature-256` header. Compute its value as
 The signed time must be within 300 seconds of the receiver clock in either
 direction. Synchronize clocks. Retrying requires the same delivery ID and
 exact body. Only a previously reserved delivery can resume admission outside
-that window. Pushes with many commits and pull requests with long bodies can
+that window, for up to 24 hours after the first reservation. Retries do
+not extend this limit. For older receipts without a reservation time the
+limit starts at the signed timestamp. Later attempts return HTTP 422
+`expired`. Pushes with many commits and pull requests with long bodies can
 exceed the 65,536-byte cap even when no task fields are requested. The
 receiver returns HTTP 413 with reason `oversized` before authentication.
 
@@ -416,9 +419,19 @@ author's association. Missing evidence never matches an association list,
 including on pushes and checks. Pushes have no action. Leave `actions`
 unset for them. A selector mismatch records `no_match` and starts no job.
 
-Push and pull request events supply a ref. Pull requests, issues and comments
-supply the object number and title. Comment bodies never enter the task.
+For pushes, `refs` selects the full signed ref, such as `refs/heads/main`.
+For pull requests, `refs: [main]` selects the target branch
+(`pull_request.base.ref`). A missing base cannot match. A requested task
+field `ref` still describes the PR head branch alongside the head revision.
+Policy rejects `refs` for the event names `issue`, `comment` and
+`check_completed`, including when used by generic sources.
+
+Pull requests, issues and comments supply the object number and title.
+Comment bodies never enter the task.
 Older object timestamps can cause a delayed or redelivered webhook to expire.
+Even when `deleted` is enabled, the 300-second window uses the comment's own
+`comment.updated_at`. Deleting an hour-old, unedited comment returns
+HTTP 422 `expired` even if GitHub delivers the deletion immediately.
 
 For a generic source anyone holding its secret can assert the event and
 all fields. No GitHub defaults apply. Optional `actions`, `refs` and
@@ -441,15 +454,19 @@ supply a 40- or 64-digit lowercase hexadecimal revision. Optional data uses
 an owner/name pair (up to 100 ASCII characters each, including names like
 `org/.github`), a simple ref (up to 255 ASCII characters including `@`, `#`
 and `/`), a positive integer through 2147483647, and a nonblank title of up
-to 200 Unicode code points (printable text plus joiners, non-joiners and
-non-breaking spaces). These task bounds apply only to requested fields.
+to 200 Unicode code points. Titles allow Unicode spaces, soft hyphens and
+emoji sequences. They exclude C0/C1 controls, DEL and Unicode bidi controls.
+These task bounds apply only to requested fields.
 Overlong or invalid requested values receive HTTP 422 `invalid_event_data`
 without truncation. Repository matching, envelope and revision checks
 always apply. Extra payload keys cannot set policy or enter the task.
 
 `GET /api/operator-recipes/deliveries` requires operator access. It returns
 per-process `unauthenticated_refusals` counts by reason (reset on restart)
-and the last 100 authenticated entries, newest first. An interrupted
+and authenticated entries in arrival order, newest first. The last 100
+ignored entries (duplicates and nonmatches) and the last 100 other entries
+share one view with independent limits. The operator recipe list also
+includes these refusal counts when intake is enabled. An interrupted
 admission shows as `pending` until completion or history eviction.
 Unknown sources and invalid or missing signatures all return HTTP 401
 `invalid_signature` when intake is enabled. Pre-authentication failures never

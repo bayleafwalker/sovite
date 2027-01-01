@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -25,6 +26,7 @@ class Delivery:
     timestamp: float
     action: str | None
     association: str | None
+    base_ref: str | None = None
 
     def expired(self, now: float) -> bool:
         return abs(now - self.timestamp) > 300
@@ -62,7 +64,9 @@ def validate_fields(fields: dict) -> None:
         title = fields["title"]
         if not isinstance(title, str) or not 1 <= len(title) <= 200 or not title.strip():
             raise ValueError("malformed")
-        if any(not c.isprintable() and c not in "\u200c\u200d\u00a0" for c in title):
+        # Unicode Bidi_Control, plus C0/C1 controls and invalid surrogates.
+        if any(unicodedata.category(c) in {"Cc", "Cs"} or c in "\u061c\u200e\u200f"
+               or "\u202a" <= c <= "\u202e" or "\u2066" <= c <= "\u2069" for c in title):
             raise ValueError("malformed")
 
 
@@ -137,6 +141,11 @@ def parse(kind: str, raw: bytes, headers: Headers) -> Delivery:
             validate_fields({"repository": fields["repository"]})
         if not 0 <= timestamp < 253402300800:  # Unix epoch through year 9999
             raise ValueError("malformed")
-        return Delivery(delivery, event, fields, revision, timestamp, body.get("action"), association)
+        base_ref = None
+        if kind == "github" and event == "pull_request":
+            base = body["pull_request"].get("base")
+            if isinstance(base, dict):
+                base_ref = base.get("ref")
+        return Delivery(delivery, event, fields, revision, timestamp, body.get("action"), association, base_ref)
     except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
         raise ValueError("malformed") from None

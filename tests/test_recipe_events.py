@@ -331,6 +331,8 @@ def test_unsigned_flood_never_touches_database_or_history(site, monkeypatch):
     assert result["items"] == before
     assert result["unauthenticated_refusals"] == {
         "invalid_signature": 103, "oversized": 1, "unreadable_body": 1}
+    listing = client.get("/api/operator-recipes", headers=headers()).json()
+    assert listing["unauthenticated_refusals"] == result["unauthenticated_refusals"]
 
 
 def test_bad_signature_and_unknown_perform_same_authentication(site):
@@ -349,12 +351,18 @@ def test_bad_signature_and_unknown_perform_same_authentication(site):
 
 
 def test_history_cap_keeps_newest_only(site):
-    _, platform, _, _ = site
+    client, platform, _, _ = site
+    assert send(client).status_code == 202
+    assert send(client, delivery_id="old", timestamp=NOW-301).status_code == 422
+    decisions = recipe_events.recent(platform)
+    assert [item["reason"] for item in decisions] == ["expired", "admitted"]
     with platform.db.sessions.begin() as session:
         platform.db.authority_lock(session)
         for i in range(102):
             recipe_events._record(session, NOW + i, 200, "no_match", delivery=str(i))
-    assert [item["delivery"] for item in recipe_events.recent(platform)] == [
+    history = recipe_events.recent(platform)
+    assert history[100:] == decisions
+    assert [item["delivery"] for item in history[:100]] == [
         str(i) for i in range(101, 1, -1)]
 
 
@@ -383,3 +391,49 @@ def test_only_selected_fields_are_validated(site):
     assert send(client, delivery_id="unicode", number=-1, **data).status_code == 202
     with platform.db.sessions() as session:
         assert data in [json.loads(job.task)["event_data"]["fields"] for job in session.scalars(select(Job))]
+
+
+def test_refs_require_an_event_with_a_ref(installed):
+    _, bundle, recipe = installed
+    for event in ("issue", "comment", "check_completed"):
+        recipe["event_binding"] = {**RULE, "event": event, "refs": ["main"]}
+        with pytest.raises(PolicyError, match="refs"):
+            validate_bundle(bundle)
+    for event in ("pull_request", "push", "build"):
+        recipe["event_binding"] = {**RULE, "event": event, "refs": ["main"]}
+        validate_bundle(bundle)
+
+
+def test_deleted_comment_uses_comment_freshness(site):
+    client, platform, bundle, recipe = site
+    recipe["source_revision"] = HEAD
+    recipe["event_binding"] = dict(source="forge", event="comment", repository="org/repo",
+                                   actions=["deleted"])
+    activate(platform, bundle)
+    for date, reason in [("2024-12-31T23:00:00Z", "expired"), ("2024-12-31T23:55:00Z", "admitted")]:
+        raw = json.dumps({"action": "deleted", "repository": {"full_name": "org/repo"},
+                          "sender": {"id": 7}, "issue": {},
+                          "comment": {"user": {"id": 7}, "author_association": "MEMBER",
+                                      "updated_at": date}}).encode()
+        auth = {**signed(raw, FORGE), "X-GitHub-Delivery": reason, "X-GitHub-Event": "issue_comment"}
+        assert client.post("/api/recipe-events/forge", content=raw, headers=auth).json()["reason"] == reason
+    assert rows(platform) == 1
+
+
+@pytest.mark.parametrize("age,status", [(86400, 202), (86401, 422)])
+def test_resume_limit_from_first_reservation(site, age, status):
+    _, platform, _, _ = site
+    receiver = recipe_events.Receiver(platform)
+    raw = json.dumps({**BODY, "timestamp": NOW - 300}).encode()
+
+    def receive(offset):
+        return receiver.receive("ci", Headers(signed(raw)), raw, NOW + offset)
+
+    with patch.object(recipe_events, "run_occurrence", side_effect=RuntimeError("crash")):
+        for offset in (0, 3600):
+            with pytest.raises(RuntimeError, match="crash"):
+                receive(offset)
+    assert receive(age)[0] == status
+    assert rows(platform) == int(status == 202)
+    assert [item["reason"] for item in recipe_events.recent(platform)] == [
+        "admitted" if status == 202 else "expired"]

@@ -717,6 +717,8 @@ def validate_bundle(bundle: dict) -> dict:
             from .event_payload import validate_fields
             if not recipe.get("event_enabled") or recipe.get("review_packet"):
                 _fail("External events require an event-enabled ordinary recipe")
+            if "refs" in binding and binding["event"] in {"issue", "comment", "check_completed"}:
+                _fail("Event does not support refs")
             if "task_data" in binding and binding["task_data"]["class"] != recipe["input_class"]:
                 _fail("Event task data must use the recipe input class")
             if "repository" in binding.get("task_data", {}).get("fields", []) and "repository" not in binding:

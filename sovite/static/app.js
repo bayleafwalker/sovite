@@ -282,13 +282,16 @@ function recipeBinding(recipe) {
 function viewRecipes() {
   const data=state.data.recipes,recipes=recipeItems(),occurrences=items(data?.occurrences);
   const disabled=!state.online||!!state.errors.recipes;
+  const refusals=Object.entries(data?.unauthenticated_refusals||{})
+    .map(([reason,count])=>esc(titleCase(reason))+" "+esc(formatNumber(count))).join(" · ");
   const rows=recipes.map(recipe=>{
     const matching=occurrences.find(o=>o.recipe_revision===recipe.recipe_revision&&o.trigger==="schedule"&&o.trigger_id===recipe.current_slot);
     const plan=recipe.schedule;
     const schedule=recipe.schedule_utc?`${recipe.schedule_utc} UTC daily`:
       plan?.interval_minutes?`Every ${plan.interval_minutes} min`:
       plan?.at?`${plan.at} ${plan.timezone||"UTC"} · ${plan.weekdays?.join(", ")||"daily"}`:"No schedule";
-    const scheduleStatus=recipe.current_slot?(matching?titleCase(matching.job.status):"Unknown — no admission observed"):"Not due";
+    const scheduleStatus=recipe.schedule_error?titleCase(recipe.schedule_error):
+      recipe.current_slot?(matching?titleCase(matching.job.status):"Unknown — no admission observed"):"Not due";
     return `<tr><td><strong>${esc(recipe.name)}</strong><div class="row-subtitle">${generationCode(recipe.recipe_revision)}</div>${recipe.description?`<div class="row-subtitle">${esc(recipe.description)}</div>`:""}</td>
       <td>${esc(recipe.target.id)}<div class="row-subtitle">${generationCode(recipe.target.enrollment_revision)}</div><div class="row-subtitle">Live target: ${esc(recipe.target_observation)}</div><div class="row-subtitle">Source: ${recipe.source_revision?generationCode(recipe.source_revision):"Unknown"}</div></td>
       <td>${esc(schedule)}${recipe.next_run_at?`<div class="row-subtitle">Next slot ${esc(recipe.next_run_at)}</div>`:""}${recipe.event_enabled?'<div class="row-subtitle">Events enabled</div>':""}<div class="row-subtitle">${esc(scheduleStatus)}</div></td>
@@ -300,6 +303,7 @@ function viewRecipes() {
     `<a class="button" href="#routes">${icon("routes",16)}Preview route policy</a><button class="button primary" data-action="recipe-draft"${disabled||data?.availability==="unavailable"?" disabled":""}>${icon("plus",16)}Draft recipe</button>`)+
     `<p class="muted route-generation">Occurrences use the fixed grant in the active recipe revision. Route preview explores alternatives independently.</p>`+
     (state.errors.recipes?errorPanel("recipes"):`<div class="boundary-note">${icon("clock",16)}<span>${data?.availability==="unavailable"?"Recipes require a private installation.":data?.scheduler_enabled?"Scheduler enabled. Each recipe determines how to handle missed runs.":"Built-in scheduler disabled. Authorized trigger submissions remain available."}</span></div>`+
+    (refusals?`<div class="boundary-note warning section-gap">${icon("warning",16)}<span>Unauthenticated event refusals since this process started · ${refusals}</span></div>`:"")+
     (recipes.length?`<div class="panel section-gap"><div class="table-wrap"><table class="data-table"><thead><tr><th>Recipe / revision</th><th>Declared target</th><th>Trigger</th><th>Admission / route</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div></div>`:empty("No recipes configured","Activate a bundle declaring a recipe and its fixed target and flow grant.","clock"))+
     `<h2 class="section-gap">Recent occurrences</h2>`+(occurrences.length?`<div class="panel"><div class="table-wrap"><table class="data-table"><thead><tr><th>Task / recipe</th><th>Trigger</th><th>Target / source</th><th>Status</th><th>Admitted</th></tr></thead><tbody>${history}</tbody></table></div></div>`:empty("No admitted occurrences","A successful admission records its trigger and resolved execution binding on the existing task.","clock")));
 }

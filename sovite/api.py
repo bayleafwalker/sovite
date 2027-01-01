@@ -928,7 +928,10 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     @app.get("/api/operator-recipes")
     async def recipes(auth=Depends(operator)):
         from .operator_recipes import list_recipes
-        return list_recipes(platform, actor=auth[0])
+        result = list_recipes(platform, actor=auth[0])
+        if settings.recipe_event_sources and not settings.hosting_envelope_path:
+            result["unauthenticated_refusals"] = dict(refusals)
+        return result
 
     @app.post("/api/operator-recipes/validate")
     async def recipe_validate(body: OperatorRecipeDraft, auth=Depends(operator)):

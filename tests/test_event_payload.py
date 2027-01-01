@@ -148,3 +148,28 @@ def test_github_selectors(event, kind, action, association, ref, default, widen)
         assert not matches(**{**widen, "sender_associations": ["FIRST_TIMER"]})
         payload["sender"]["id"] = 9
         assert not matches(**{**widen, "sender_associations": [association]})
+
+
+@pytest.mark.parametrize("head,base,allowed", [
+    ("main", "release", False), ("topic", "main", True), ("main", None, False),
+])
+def test_pull_request_refs_select_base_only(head, base, allowed):
+    from sovite.recipe_events import _match
+
+    pr = {**ISSUE, "head": {"sha": REV, "ref": head}, "author_association": "NONE"}
+    if base:
+        pr["base"] = {"ref": base}
+    delivery = github("pull_request", {"action": "opened", "pull_request": pr})
+    recipe = {"event_binding": {"source": "forge", "event": "pull_request",
+                                "repository": REPO, "refs": ["main"]}}
+    assert (_match({"operator_recipes": [recipe]}, "forge", delivery, "github") is recipe) == allowed
+    assert delivery.fields["ref"] == head
+
+
+def test_title_controls_and_unicode_sequences():
+    validate_fields({"title": "a\u202f中\u3000b\u2009soft\u00adhyphen\u200c👩\u200d💻"
+                              "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"})
+    for code in (*range(32), *range(127, 160), 0x61C, 0x200E, 0x200F,
+                 *range(0x202A, 0x202F), *range(0x2066, 0x206A)):
+        with pytest.raises(ValueError):
+            validate_fields({"title": f"a{chr(code)}b"})

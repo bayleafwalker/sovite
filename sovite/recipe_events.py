@@ -13,6 +13,7 @@ from .service import PlatformError
 
 PREFIX = "/api/recipe-events/"
 LIMIT = 65536
+MAX_PENDING_AGE = 86400
 RECENT = "recipe_event_history"
 _ACTIONS = {"pull_request": ("opened", "synchronize", "reopened"),
             "comment": ("created",), "issue": ("opened",), "check_completed": ("completed",)}
@@ -36,7 +37,16 @@ def _history(session, now, outcome, reason, **info):
         if outcome != "pending" and "recipe_id" in info:
             items = [item for item in items if not (
                 item["outcome"] == "pending" and item["delivery"] == info["delivery"])]
-        row.value = {"items": [entry, *items[:99]]}
+        # Preserve arrival order even for simultaneous deliveries. Ignored
+        # events and decisions each have their own quota.
+        remaining = {True: 100, False: 100}
+        kept = []
+        for item in [entry, *items]:
+            ignored = item["outcome"] == "ignored"
+            if remaining[ignored]:
+                kept.append(item)
+                remaining[ignored] -= 1
+        row.value = {"items": kept}
 
 
 def _record(session, now, status, reason, **info):
@@ -58,7 +68,8 @@ def _match(bundle, source, delivery: Delivery, kind):
         refs = rule.get("refs", () if github and event == "push" else None)
         if actions is not None and delivery.action not in actions:
             continue
-        if refs is not None and fields.get("ref") not in refs:
+        ref = delivery.base_ref if github and event == "pull_request" else fields.get("ref")
+        if refs is not None and ref not in refs:
             continue
         if associations is not None and delivery.association not in associations:
             continue
@@ -115,6 +126,11 @@ def _authenticated(platform, source, kind, headers, raw, now):
                 return _record(session, now, 409, "delivery_conflict", **info)
             if "pending" not in receipt.value:
                 return _record(session, now, 200, "duplicate", **info)
+            # Older receipts have no reservation clock. The signed time
+            # bounds their recovery without starting a new window on retry.
+            reserved_at = receipt.value.get("reserved_at", delivery.timestamp)
+            if now - reserved_at > MAX_PENDING_AGE:
+                return _record(session, now, 422, "expired", recipe_id=receipt.value["recipe_id"], **info)
             # Recover a crash between reservation, owner admission and receipt.
             binding = receipt.value["pending"]
             recipe_id = receipt.value["recipe_id"]
@@ -152,7 +168,7 @@ def _authenticated(platform, source, kind, headers, raw, now):
                 session.add(MetadataRow(key=key, value={**value, "outcome": "ignored"}))
                 return _record(session, now, 200, "no_match", **info)
             _history(session, now, "pending", "admission_pending", recipe_id=recipe_id, **info)
-            value.update(pending=binding, recipe_id=recipe_id)
+            value.update(pending=binding, recipe_id=recipe_id, reserved_at=now)
             session.add(MetadataRow(key=key, value=value))
 
     try:
