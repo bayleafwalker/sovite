@@ -688,6 +688,12 @@ class Database:
                     connection.execute(MetadataRow.__table__.update().where(MetadataRow.key == "schema_version").values(value={"version": number}))
             self._structure(connection, Base.metadata.sorted_tables)
             self._audit_head(connection)
+            # Additive lookup accelerator for existing and fresh installations.
+            # Keep historical table definitions independent of this index.
+            prefix = f'"{self.schema}".' if self.schema else ""
+            connection.exec_driver_sql(
+                f"CREATE INDEX IF NOT EXISTS ix_audit_action_target_sequence "
+                f"ON {prefix}audit_events (action, target, sequence)")
 
     def authority_lock(self, session: Session):
         from sqlalchemy import update
