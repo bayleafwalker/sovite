@@ -255,6 +255,8 @@ def setup(installed, tmp_path, monkeypatch, request):
         root = tmp_path / row.id
         root.mkdir()
         result = asyncio.run(coordinator._attempt(root, row.resolved, "edit", packet, 1000000, "fake-secret"))
+        if scan == "forged":
+            result["candidate"]["bundle_sha256"] = result["credential_scan"] = "0" * 64
         if not scan:
             del result["credential_scan"]
         elif scan == "other":
@@ -293,6 +295,9 @@ def test_resume_after_effect_before_receipt(setup, step):
     ({"omit": "review_key"}, "review_condition_missing"),
     ({"omit": "reviewer"}, "review_condition_missing"),
     ({"excluded_paths": ["src/base"]}, "path_excluded"),
+    ({"scan": "forged"}, "candidate_invalid"),
+    ({"excluded_paths": ["SRC/BASE"]}, "path_excluded"),
+    ({"excluded_paths": ["src/base/child"]}, "path_excluded"),
     ({"scan": False}, "credential_scan_required"),
     ({"scan": "other"}, "credential_scan_required"),
     *[({"change": f"{p}/workflows/run.yml", "restore": True}, "path_excluded")
@@ -1125,3 +1130,119 @@ def test_local_declaration_requires_marker_on_main(setup, monkeypatch):
         landing(platform, receipt, "resolve", observed="merged", target_head=commit)
     git(fake.mirror, "update-ref", "refs/heads/main", commit)
     assert landing(platform, receipt, "resolve", observed="merged", target_head=commit)["confirmed"]
+
+
+@pytest.mark.parametrize("change", [dict(number=None), dict(state=None)])
+def test_missing_pull_evidence(change):
+    progress = owner.Progress(state="status", number=4, landing_id="id")
+    answer = dict(outcome="succeeded", number=4, state="open", landing_id="id", checks="success")
+    answer.pop(next(iter(change)))
+    assert owner.decide(progress, "status", answer, {}, {}, None, None)[:2] == ("status", "unknown")
+
+
+def test_target_exact(setup):
+    platform, start, fake, _ = setup
+    receipt = start()
+    with pytest.raises(Refusal, match="target_denied"):
+        owner.landing(platform, receipt, "run", target="refs/heads/main")
+    assert not fake.requests
+
+
+def test_allowed_areas_rechecked(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    prepare = owner.prepare
+
+    def restrict(path, repo, *args):
+        return prepare(path, dict(repo, allowed_areas=["src/b"]), *args)
+
+    monkeypatch.setattr(owner, "prepare", restrict)
+    with pytest.raises(Refusal, match="path_excluded"):
+        landing(platform, receipt, "run")
+    assert not fake.requests
+
+
+def test_recovery_refusal_and_revocation(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    fake.crash = "merge"
+    with pytest.raises(Crash):
+        landing(platform, receipt, "run")
+
+    def refuse(*args):
+        raise Refusal("path_excluded")
+
+    monkeypatch.setattr(ports.Broker, "execute", refuse)
+    with pytest.raises(Refusal) as error:
+        owner.landing(platform, receipt, "run")
+    status = landing(platform, receipt, "status")
+    assert error.value.outcome == "unknown" and status["state"] == "unresolved"
+    assert status["history"][-4]["outcome"] == "unknown"
+    platform.inhibit("incident-forensics", "fixture")
+    with pytest.raises(Refusal, match="authority_revoked") as error:
+        owner.landing(platform, receipt, "run")
+    assert error.value.outcome == "unknown"
+
+
+def test_reject_early_resolve_and_changed_binding(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    with pytest.raises(Refusal, match="review_missing"):
+        landing(platform, receipt, "run", approval=None)
+    with pytest.raises(Refusal, match="resolution_not_needed"):
+        landing(platform, receipt, "resolve", observed="closed", target_head="a" * 40)
+    candidate = owner.candidate
+
+    def changed(*args):
+        data, binding = candidate(*args)
+        return data, dict(binding, grant="other")
+
+    monkeypatch.setattr(owner, "candidate", changed)
+    with pytest.raises(Refusal, match="history_invalid"):
+        owner.landing(platform, receipt, "run")
+    assert not fake.done
+
+
+def test_exclusive_locator_case(setup):
+    platform, start, fake, _ = setup
+    receipt = start()
+    with pytest.raises(Refusal, match="review_missing"):
+        landing(platform, receipt, "run", approval=None)
+    with platform.db.sessions() as session, pytest.raises(Refusal, match="repository_busy"):
+        owner.exclusive(session, "other", {"repository": "forgejo:ORG/Synthetic"})
+
+
+@pytest.mark.parametrize("tamper", ["terminal", "binding", "intent", "double", "invoked", "unresolved"])
+def test_replay_guards(tamper):
+    binding = {"repository": "repo"}
+
+    def intent(seq, step):
+        return dict(kind="landing.intent", binding=binding, step=step, sequence=seq)
+
+    def invoke(seq, step):
+        return dict(kind="landing.invoke", binding=binding, step=step, intent=seq, current="base")
+
+    def answer(seq, step, state):
+        return dict(kind="landing.receipt", binding=binding, step=step, intent=seq,
+                    invoked=True, next=state, outcome="succeeded", number=4)
+
+    events = [intent(1, "publish"), invoke(1, "publish"), answer(1, "publish", "pull")]
+    if tamper == "terminal":
+        events[-1].update(next="abandoned")
+        events.append(intent(4, "pull"))
+    elif tamper == "binding":
+        events[1].update(binding={})
+    elif tamper == "intent":
+        events[2].update(intent=2)
+    elif tamper == "double":
+        events.insert(2, events[1])
+    elif tamper == "invoked":
+        events[2].update(invoked=False)
+    else:
+        for i, (step, state) in enumerate([("pull", "status"), ("status", "ready"), ("merge", "unresolved")]):
+            seq = 4 + 3 * i
+            events.extend([intent(seq, step), invoke(seq, step), answer(seq, step, state)])
+        events[-1].update(outcome="unknown")
+        events.append(intent(13, "merge"))
+    with pytest.raises(Refusal, match="history_invalid"):
+        owner.replay(events, binding)

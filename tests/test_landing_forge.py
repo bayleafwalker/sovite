@@ -53,12 +53,17 @@ def test_no_redirects(monkeypatch, tmp_path):
     requests = []
 
     def respond(request):
+        assert request.extensions["timeout"]["read"] == 120
         requests.append(request)
         return httpx.Response(307, headers={"Location": "https://different.invalid"})
 
     client = httpx.Client
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(
-        transport=httpx.MockTransport(respond), **kwargs))
+
+    def isolated(**kwargs):
+        assert kwargs["trust_env"] is False
+        return client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", isolated)
     assert ports.post(b"{}") == (307, {})
     assert len(requests) == 1
     monkeypatch.setenv("SOVITE_LANDER_ORIGIN", "https://fixture.invalid/path")
@@ -135,3 +140,23 @@ def test_contradictory_evidence(monkeypatch, change):
     monkeypatch.setattr(ports, "post", post)
     answer = ports.Broker().execute("status", BINDING, None, None)
     assert answer["outcome"] == "unknown" and "token_like" not in json.dumps(answer)
+
+
+def test_object_limit(monkeypatch):
+    def git(*args, **kwargs):
+        if args[0] == "rev-list":
+            return b"one\ntwo"
+        if args[1] == "-t":
+            return b"blob"
+        return b"x" * (3 * 1024 * 1024 + 1)
+
+    monkeypatch.setattr(ports, "_git", git)
+    with pytest.raises(ports.Refusal, match="candidate_too_large"):
+        ports.objects(None, "base", "head")
+
+
+def test_body_limit(monkeypatch):
+    monkeypatch.setattr(ports, "objects", lambda *args: [{"data": "x" * (8 * 1024 * 1024)}])
+    monkeypatch.setattr(ports, "post", lambda body: pytest.fail("oversized request"))
+    with pytest.raises(ports.Refusal, match="candidate_too_large"):
+        ports.Broker().execute("publish", dict(BINDING, base="0" * 40), None, None)
