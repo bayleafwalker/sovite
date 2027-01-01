@@ -15,8 +15,6 @@ from scripts import dev
 dev_ci = dev.dev_ci
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT = yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())
-# The test job of the coordinator session change (pull request 136).
-FUTURE = yaml.safe_load((ROOT / "tests/fixtures/dev/ci-coordinator.yaml").read_text())
 OPTIONAL = dev.optional_dependencies()
 PROJECTION, OWNER = "work-projection-postgresql", "execution-owner-postgresql"
 
@@ -137,45 +135,54 @@ def test_setup_installs_what_ci_installs_with_pip():
     assert ci == step(CURRENT["jobs"]["test"], "pip install")["run"]
 
 
-def run_future_test(monkeypatch, tmp_path, *, tools, probe_status=0):
+def run_full_test(monkeypatch, *, tools, probed=(0, "")):
     ran = []
     monkeypatch.setattr(dev, "require_helm", lambda: None)
     monkeypatch.setattr(dev, "inside_environment", lambda *a: None)
-    monkeypatch.setattr(dev, "load_workflow", lambda: FUTURE)
     monkeypatch.setattr(dev, "validate_deployment", lambda a: ran.append("helm") or 0)
     monkeypatch.setattr(dev.shutil, "which", lambda name, path=None: "/x/" + name if name in tools else None)
 
-    def run(command, *, env):
-        assert command[:3] == ["bash", "-e", "-c"] and env["RUNNER_TEMP"]
-        ran.append(command[3])
-        return probe_status if command[3].startswith(("bwrap", "systemd-run")) else 0
+    def shell(script, env):
+        assert env["RUNNER_TEMP"]
+        ran.append(script)
+        return 0
 
-    monkeypatch.setattr(dev, "run", run)
+    monkeypatch.setattr(dev, "shell", shell)
+    monkeypatch.setattr(dev, "probe", lambda command, env: ran.append(command) or probed)
     return ran, lambda: dev.full_test([])
 
 
-def test_future_workflow_runs_probes_then_tests_without_sudo(monkeypatch, tmp_path):
-    ran, call = run_future_test(monkeypatch, tmp_path, tools={"bwrap", "git", "systemd-run", "docker"})
+def test_full_test_runs_probes_then_tests_without_sudo(monkeypatch):
+    ran, call = run_full_test(monkeypatch, tools={"bwrap", "git", "systemd-run", "docker"})
     assert call() == 0
     assert [script.split()[0] for script in ran] == ["bwrap", "systemd-run", "python", "helm"]
     assert "--junitxml" in ran[2] and "Coordinator end-to-end sessions" in ran[2]
     assert not any("sudo" in script for script in ran)
+    # The probes test a capability, not where a distribution keeps a program.
+    assert ran[0].endswith(" -- true") and "/bin/" not in ran[0] + ran[1]
 
 
-@pytest.mark.parametrize("tools,status,message", [
-    ({"git", "systemd-run"}, 0, "not on PATH: bwrap"),
-    ({"bwrap", "git", "systemd-run"}, 1, "probe above failed"),
+def test_real_probe_reports_status_and_error():
+    status, output = dev.probe("echo why >&2; exit 7", dict(os.environ))
+    assert (status, output) == (7, "why")
+
+
+@pytest.mark.parametrize("tools,probed,expected", [
+    ({"git", "systemd-run"}, (0, ""), ["bwrap probe failed", "not on PATH: bwrap", "nix shell nixpkgs#bubblewrap"]),
+    ({"bwrap", "git", "systemd-run"}, (1, "bwrap: boom"), ["bwrap probe failed", "-- true", "bwrap: boom",
+                                                          "package is bubblewrap"]),
 ])
-def test_future_workflow_stops_when_the_host_is_not_prepared(monkeypatch, tmp_path, tools, status, message):
-    ran, call = run_future_test(monkeypatch, tmp_path, tools=tools, probe_status=status)
-    with pytest.raises(dev.DevError, match=message) as stopped:
+def test_failed_probe_names_itself_its_error_and_the_fix(monkeypatch, tools, probed, expected):
+    ran, call = run_full_test(monkeypatch, tools=tools, probed=probed)
+    with pytest.raises(dev.DevError) as stopped:
         call()
-    assert "skipped or cannot run" in str(stopped.value)
+    for text in [*expected, "skipped or cannot run"]:
+        assert text in str(stopped.value)
     assert not any(script.startswith("python") or script == "helm" for script in ran)
 
 
 def test_changed_host_step_stops():
-    workflow = copy.deepcopy(FUTURE)
+    workflow = copy.deepcopy(CURRENT)
     edit(workflow["jobs"]["test"], "apt-get install", "bubblewrap", "bubblewrap jq")
     with pytest.raises(dev_ci.Drift, match="prerequisites"):
         dev_ci.test_plan(workflow, OPTIONAL)

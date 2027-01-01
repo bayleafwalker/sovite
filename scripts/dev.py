@@ -240,22 +240,51 @@ def inside_environment(command, arguments):
         os.execv(str(PYTHON), [str(PYTHON), __file__, command, *arguments])
 
 
+# What a person does about a failed probe.
+HOST_FIXES = {
+    "bwrap": "Install Bubblewrap and git and allow unprivileged user namespaces. On Debian or Ubuntu the "
+             "package is bubblewrap. On NixOS it can be put on PATH for this command only:\n"
+             "    nix shell nixpkgs#bubblewrap -c ./dev test",
+    "systemd-run": "Run from a login session with a user systemd manager, on cgroup v2 with cpu, memory and "
+                   "pids delegated to user@<uid>.service and swap accounting. Check with "
+                   "`systemctl show user@$(id -u).service -p DelegateControllers`. On NixOS, if they are "
+                   'missing: systemd.services."user@".serviceConfig.Delegate = "cpu memory pids";',
+}
+
+
+def probe_command(program, script):
+    """The unprivileged command that ends a host preparation step."""
+    return script[script.rindex(f"\n{program} ") + 1:]
+
+
+def probe(command, env):
+    """Run a probe; returns its exit status and output."""
+    try:
+        result = subprocess.run(["bash", "-e", "-c", command], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, errors="replace", timeout=60)
+    except subprocess.TimeoutExpired:
+        return 124, "no answer within 60 s"
+    return result.returncode, (result.stderr + result.stdout).strip()[-2000:]
+
+
 def check_host(program, name, script, env):
     """Verify what a CI step prepares with sudo. Runs only that step's final, unprivileged probe."""
+    required = ["bwrap", "git"]
     if program == "systemd-run":
         env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
         env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={env['XDG_RUNTIME_DIR']}/bus")
-        required, what = ["systemd-run"], "a systemd user session with delegated cpu, memory and pids controllers"
-    else:
-        required, what = ["bwrap", "git"], "Bubblewrap with unprivileged user namespaces"
+        required = ["systemd-run"]
+    command = probe_command(program, script)
     missing = [tool for tool in required if not shutil.which(tool, path=env["PATH"])]
-    probe = script[script.rindex(f"\n{program} ") + 1:]
-    if missing or shell(probe, env):
-        problem = "not on PATH: " + ", ".join(missing) if missing else "the probe above failed"
+    status, output = (127, "not on PATH: " + ", ".join(missing)) if missing else probe(command, env)
+    if status:
         raise DevError(
-            f"ci.yaml step {name!r} prepares the CI host for {what}. ./dev never runs sudo or changes "
-            f"the host, and {problem}.\nThe tests that need this would be skipped or cannot run here, and "
-            "CI requires them, so ./dev test stops before running anything. "
+            f"the {program} probe failed (from ci.yaml step {name!r}).\n"
+            f"probe:\n{command}\n"
+            f"error (exit {status}):\n{output or '(no output)'}\n"
+            f"fix: {HOST_FIXES[program]}\n"
+            "./dev never runs sudo or changes the host. The tests that need this would be skipped or cannot "
+            "run here, and CI requires them, so ./dev test stops before running anything. "
             "`./dev check tests` runs the suite without that requirement.")
 
 

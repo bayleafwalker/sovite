@@ -19,7 +19,7 @@ POSTGRES_OPTIONS = "--health-cmd pg_isready --health-interval 5s --health-timeou
 # Host preparation (sudo) that is never run here, by SHA-256 of the exact script.
 # The value is the program whose probe, the script's last command, is run instead.
 HOST_STEPS = {
-    "5a72e08fcb4125dbf3409601693ff2c5e52b8fc9d5c15f6eb6e0a50095707470": "bwrap",
+    "e4dd594fbb469a39b292957852c2612a25de34c6a68ba3812f54140c111ecf13": "bwrap",
     "c70e8d189ddaadb63846757c5878cc96728c7bee535cc5fa9ace1a8312fa5a5a": "systemd-run",
 }
 

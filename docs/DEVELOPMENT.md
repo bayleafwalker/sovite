@@ -9,7 +9,7 @@ package cache in your home directory).
 |---|---|---|---|
 | `./dev setup [--force]` | Creates `.venv` on Python 3.12 with CI's `test` job install, by pip: `requirements.lock`, then `-e '.[test]'`. Rebuilt when `requirements.lock`, `pyproject.toml` or the tree's path changes | uv, git | every rebuild (pip clones vuoro from github.com; PyPI on first use; Python 3.12 if uv has none) |
 | `./dev check [FILE] [-k EXPR] [pytest args]` | The named tests; with no file or `-k`/`-m`, a fast subset | environment | no |
-| `./dev test [pytest args]` | CI's `test` job as `ci.yaml` has it: full pytest, then the Helm check. With arguments, `python -m pytest` with them and nothing else. Serial, about 13 minutes | helm; Docker Compose CLI for one render test | no |
+| `./dev test [pytest args]` | CI's `test` job as `ci.yaml` has it: full pytest, then the Helm check. With arguments, `python -m pytest` with them and nothing else. Serial, about 13 minutes | helm; Docker Compose CLI for one render test; [host requirements](#host-requirements-for-dev-test) | no |
 | `./dev pg [JOB...] [-- pytest args]` | CI's PostgreSQL jobs (`--list`) on disposable containers that are removed afterwards | Docker daemon | first use only (`postgres:16.14`, Garage image) |
 | `./dev smoke [--keep]` | Installs a throwaway local platform, starts API and worker on a free loopback port, runs one synthetic job, checks the result against its recorded SHA-256, stops | environment | no |
 | `./dev helm [args]` | `scripts/validate_deployment.py` | helm (CI uses v4.3.1; another local version is used as it is) | no |
@@ -40,11 +40,22 @@ diagnostics upload, `permissions`, `runs-on` and `timeout-minutes` (no time limi
 applies locally). `tests/test_dev_entrypoint.py` reads the real workflow, so a
 change the tool cannot follow also fails CI's `test` job.
 
-Steps that prepare the CI host with `sudo` are never run. The two that the
-coordinator-session change adds are recognised by their exact text; `./dev test`
-runs only their final unprivileged probe (`bwrap`, `systemd-run --user`) and, if
-that fails, stops before any test, naming what is missing. `./dev check tests`
-then runs the suite with those tests skipped or failing.
+Steps that prepare the CI host with `sudo` are never run. They are recognised by
+their exact text, and `./dev test` runs only their final unprivileged probe.
+
+## Host requirements for `./dev test`
+
+- Bubblewrap (`bwrap`) and git on `PATH`, with unprivileged user namespaces
+  allowed. On Debian or Ubuntu install `bubblewrap`. On NixOS put it on `PATH`
+  for the command: `nix shell nixpkgs#bubblewrap -c ./dev test`.
+- A user systemd manager (`systemd-run --user`, as in a normal login session) on
+  cgroup v2 that can delegate cpu, memory and pids, with swap limited to zero.
+  NixOS and current distributions do this by default; if NixOS does not, set
+  `systemd.services."user@".serviceConfig.Delegate = "cpu memory pids";`.
+
+If a probe fails, `./dev test` stops before any test and prints the probe, its
+error and the fix. `./dev check tests` runs the suite without that requirement;
+coordinator sessions are then skipped or fail.
 
 ## PostgreSQL jobs
 
