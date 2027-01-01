@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import shutil
 import socket
 import subprocess
@@ -10,7 +11,7 @@ import pytest
 from sovite import policy
 from sovite.worker import Worker
 from test_result_access import installed, configure
-from test_subscription_providers import provider_bundle, provision_auth
+from test_subscription_providers import auth_bytes, provider_bundle, provision_auth
 from test_workflow_admission import request as api_request
 
 
@@ -48,20 +49,50 @@ def git(path, *args):
                                     "-C", str(path), *args], text=True).strip()
 
 
+def access_token(exp):
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).rstrip(b"=")
+    return "header." + payload.decode() + ".signature"
+
+
 @pytest.mark.skipif(not shutil.which("bwrap"), reason="requires Bubblewrap")
 @pytest.mark.parametrize("cli,extra,error", [
     ("codex", "", None),
     ("codex", """python3 - <<'PY'
 import os, pathlib
 p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
-p.write_text(p.read_text().replace('access"', 'replacement"'))
-PY""", None),
+import json, subprocess
+original = p.read_bytes()
+auth = json.loads(original)
+auth['tokens'].update(access_token='new-access', refresh_token='new-refresh')
+p.write_text(json.dumps(auth))
+pathlib.Path('src/change').write_text(auth['tokens']['access_token'])
+subprocess.run(['git', 'commit', '-qam', 'rotated'], check=True)
+p.write_bytes(original)
+PY""", "native_runtime_failed"),
     ("codex", """python3 - <<'PY'
 import os, pathlib
 p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
 p.unlink()
 os.mkfifo(p)
+PY""", "native_runtime_failed"),
+    ("codex", """python3 - <<'PY'
+import os, pathlib, json, socket
+auth = json.loads((pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json').read_text())
+assert auth['tokens']['refresh_token'] == 'sovite-refresh-disabled'
+with socket.create_connection(('127.0.0.1', 18080), 2) as sock:
+    sock.sendall(b'CONNECT auth.openai.com:443 HTTP/1.1\\r\\n\\r\\n')
+    assert b'403' in sock.recv(256)
 PY""", None),
+    ("codex", "expired", "coordinator_access_token_lifetime"),
+    ("claude", """python3 - <<'PY'
+import pathlib
+blob = pathlib.Path('src/blob')
+blob.write_bytes(bytes(1024 * 1024))
+for i in range(32):
+    (blob.parent / str(i)).hardlink_to(blob)
+PY
+git add src
+git commit -qm expanded""", "coordinator_checkout_too_large"),
     ("claude", 'echo "$CLAUDE_CODE_OAUTH_TOKEN" > src/change; git commit -qam secret',
      "coordinator_credential_in_result"),
     ("codex", 'echo refresh > src/change; git commit -qam secret; git revert --no-edit HEAD',
@@ -161,7 +192,8 @@ echo '{{"subtype":"success","result":"ok"}}'
     executable.chmod(0o700)
     bundle["harnesses"][0]["executable"] = str(alias)
     source = provision_auth(monkeypatch, tmp_path)
-    source.write_bytes(source.read_bytes().replace(b'"id"', b'"unique-id-token"'))
+    access = access_token(1 if extra == "expired" else 4102444800)
+    source.write_bytes(auth_bytes(access).replace(b'"id"', b'"unique-id-token"'))
     original = source.read_bytes()
     monkeypatch.setenv("TEST_CLAUDE_TOKEN", "test-token")
     monkeypatch.setenv("FJ_TOKEN", "must-not-inherit")
@@ -226,6 +258,13 @@ echo '{{"subtype":"success","result":"ok"}}'
         refused = platform.get_job(row.id)
         assert refused.error_code == "coordinator_credential_in_result"
         assert not refused.artifact_key
+
+
+@pytest.mark.parametrize("token", ["opaque", access_token(None), access_token(2000000000)])
+def test_codex_requires_expiry_beyond_deadline(token):
+    from sovite.coordinator_session import RuntimeFailure, _session_auth
+    with pytest.raises(RuntimeFailure, match="coordinator_access_token_lifetime"):
+        _session_auth(auth_bytes(token).decode(), "2033-05-18T03:33:20+00:00", [])
 
 
 def test_coordinator_requires_explicit_selection():

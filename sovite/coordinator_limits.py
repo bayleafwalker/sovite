@@ -5,7 +5,8 @@ import sys
 
 
 def check_limits(root, memory, processes, cpu):
-    for name, limit in (("memory.max", memory), ("pids.max", processes)):
+    # cgroup v2 accounts swapped-out pages separately from resident memory.
+    for name, limit in (("memory.max", memory), ("memory.swap.max", 0), ("pids.max", processes)):
         if int((root / name).read_text()) > limit:
             raise ValueError(name)
     quota, period = map(int, (root / "cpu.max").read_text().split())

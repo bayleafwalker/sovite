@@ -6,10 +6,14 @@ import socket
 import sys
 
 
-async def _pump(reader, writer):
+_TIMEOUT = 300
+
+
+async def _pump(reader, writer, idle):
     while data := await reader.read(65536):
         writer.write(data)
         await writer.drain()
+        idle.reschedule(asyncio.get_running_loop().time() + _TIMEOUT)
     writer.write_eof()
 
 
@@ -27,7 +31,8 @@ async def _public_connection(host):
 async def _relay(reader, writer, hosts):
     remote = None
     try:
-        async with asyncio.timeout(300):
+        # Bound setup even when a client trickles an incomplete CONNECT.
+        async with asyncio.timeout(_TIMEOUT):
             if hosts is None:
                 upstream, remote = await asyncio.open_unix_connection("/runtime/provider")
             else:
@@ -39,9 +44,10 @@ async def _relay(reader, writer, hosts):
                     return
                 upstream, remote = await _public_connection(target[:-4])
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            async with asyncio.TaskGroup() as group:
-                group.create_task(_pump(reader, remote))
-                group.create_task(_pump(upstream, writer))
+        # Either direction keeps the tunnel alive during a one-way stream.
+        async with asyncio.timeout(_TIMEOUT) as idle, asyncio.TaskGroup() as group:
+            group.create_task(_pump(reader, remote, idle))
+            group.create_task(_pump(upstream, writer, idle))
     except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ExceptionGroup):
         pass
     finally:

@@ -73,7 +73,8 @@ def _boundary(work, executable, codex_home=None, proxy=None):
         if Path(path).exists():
             command += ["--ro-bind", path, path]
     if codex_home is not None:
-        command += ["--bind", str(codex_home), "/home/session/.codex"]
+        command += ["--bind", str(codex_home), "/home/session/.codex",
+                    "--ro-bind", str(codex_home.parent / "auth.json"), "/home/session/.codex/auth.json"]
     target = Path(binary).resolve()
     if target.is_relative_to("/usr") or target.is_relative_to("/nix/store"):
         command += ["--symlink", str(target), "/runtime/cli"]
@@ -187,7 +188,7 @@ def _scope(root):
     command = []
     if os.getenv("SOVITE_COORDINATOR_CONTAINER") != "1":
         command = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={memory}",
-                   "-p", f"TasksMax={processes}", "-p", f"CPUQuota={cpu * 100}%"]
+                   "-p", "MemorySwapMax=0", "-p", f"TasksMax={processes}", "-p", f"CPUQuota={cpu * 100}%"]
     # This outer namespace runs trusted Git and Python only. All writes,
     # including verification, go to the same size-limited private mount.
     return [*command, sys.executable, "-IS", str(Path(__file__).with_name("coordinator_limits.py")),
@@ -203,6 +204,9 @@ async def _dispatch(runner, recipe, task, packet, limit):
     if not any(d["id"] == model["destination"] and hosts.issubset(d.get("allowed_hosts", []))
                for d in recipe["destinations"]):
         raise RuntimeFailure("coordinator_provider_undeclared")
+
+    # Keep the full destination declaration requirement, but never relay refresh traffic.
+    hosts = hosts - {"auth.openai.com"}
 
     def authorize(reader, writer):
         try:
@@ -240,6 +244,29 @@ def _authorize(path):
         return sock.recv(1) == b"1"
 
 
+def _session_auth(credential, deadline, secrets):
+    auth = _chatgpt_auth(credential.encode())
+    tokens = auth["tokens"]
+    secrets.extend(v.encode() for v in tokens.values() if isinstance(v, str) and v)
+    # Use exp only to reject short-lived credentials. The provider authenticates the token.
+    try:
+        _, payload, _ = tokens["access_token"].split(".")
+        claims = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4),
+                                             altchars=b"-_", validate=True))
+        expires = claims["exp"]
+        if type(expires) is not int or expires <= datetime.fromisoformat(deadline).timestamp():
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeFailure("coordinator_access_token_lifetime") from None
+
+    # Codex expects a refresh_token field. Never delegate rotation to the CLI.
+    session_tokens = {key: tokens[key] for key in ("access_token", "account_id", "id_token") if key in tokens}
+    session_tokens["refresh_token"] = "sovite-refresh-disabled"
+    secrets.append(session_tokens["refresh_token"].encode())
+    return json.dumps({"auth_mode": "chatgpt", "tokens": session_tokens,
+                       "last_refresh": datetime.now(timezone.utc).isoformat()})
+
+
 async def _attempt(directory, recipe, task, packet_data, limit, credential):
     root = Path(directory)
     runner = AdapterRunner()
@@ -247,6 +274,13 @@ async def _attempt(directory, recipe, task, packet_data, limit, credential):
     harness = recipe["harness"]
     repo = harness["repository"]
     packet = validate_packet(packet_data)
+    home = None
+    secrets = [credential.encode()]
+    if harness["kind"] == "coordinator-codex":
+        home = root / "codex"
+        home.mkdir(mode=0o700)
+        credential = _session_auth(credential, packet.deadline, secrets)
+        (root / "auth.json").write_text(credential)
     branch = "session/" + packet.attempt_id
     ref = "refs/heads/" + branch
     work = root / "work"
@@ -256,14 +290,6 @@ async def _attempt(directory, recipe, task, packet_data, limit, credential):
     _clone(work, root / "clean", packet.base_sha, branch)
     executable = harness.get("executable", harness["kind"].removeprefix("coordinator-"))
     _git("config", "protocol.allow", "never", cwd=work)
-    home = None
-    secrets = [credential.encode()]
-    if harness["kind"] == "coordinator-codex":
-        home = root / "codex"
-        home.mkdir(mode=0o700)
-        (home / "auth.json").write_text(credential)
-        tokens = _chatgpt_auth(credential.encode())["tokens"]
-        secrets.extend(v.encode() for v in tokens.values() if isinstance(v, str) and v)
     prefix = _boundary(work, executable, home, root.parent / "proxy")
     start = datetime.now(timezone.utc).isoformat()
     await runner.launch_coordinator(recipe, task, work, prefix, credential)
