@@ -99,6 +99,10 @@ git commit -qm expanded""", "coordinator_checkout_too_large"),
      "coordinator_credential_in_result"),
     ("claude", 'git commit --allow-empty -qm "$CLAUDE_CODE_OAUTH_TOKEN"',
      "coordinator_credential_in_result"),
+    ("claude", r'printf " \t%s\n" "$CLAUDE_CODE_OAUTH_TOKEN" > src/change; git commit -qam padded',
+     "coordinator_credential_in_result"),
+    ("claude", "bundle-header", "coordinator_credential_in_result"),
+    ("claude", "limit-refusal", "coordinator_limits_unavailable"),
     ("claude", "network", None), ("claude", "", None),
     ("claude", "echo dirty > src/dirty", "coordinator_dirty_candidate"),
     ("codex", "git switch -qc other", "coordinator_branch_changed"),
@@ -123,6 +127,13 @@ def test_coordinator_session(installed, tmp_path, cli, extra, error, monkeypatch
     alias = tmp_path / cli
     alias.symlink_to(executable)
     monkeypatch.setenv("SOVITE_COORDINATOR_SCRATCH_MIB", "32")
+    token = "test-token"
+    if extra == "bundle-header":
+        # PACK occurs in the decoded bundle header, outside the Git objects.
+        token, extra = "PACK", ""
+    if extra == "limit-refusal":
+        monkeypatch.setenv("SOVITE_COORDINATOR_CONTAINER", "1")
+        monkeypatch.setenv("SOVITE_COORDINATOR_PROCESSES", "1")
     if extra == "network":
         # Stand in for the public TLS peer after the CONNECT allowlist.
         first = True
@@ -193,7 +204,7 @@ test "$(git rev-parse HEAD)" = {base}
 if (echo escaped > '{tmp_path}/escaped'); then exit 1; fi
 case "$*" in
   *workspace-write*features.shell_tool=true*) test -f "$CODEX_HOME/auth.json" ;;
-  *--tools*Bash*) test "$CLAUDE_CODE_OAUTH_TOKEN" = test-token ;;
+  *--tools*Bash*) test "$CLAUDE_CODE_OAUTH_TOKEN" = {token} ;;
   *) exit 2 ;;
 esac
 echo changed > src/change
@@ -208,7 +219,7 @@ echo '{{"subtype":"success","result":"ok"}}'
     access = access_token(1 if extra == "expired" else 4102444800)
     source.write_bytes(auth_bytes(access).replace(b'"id"', b'"unique-id-token"'))
     original = source.read_bytes()
-    monkeypatch.setenv("TEST_CLAUDE_TOKEN", "test-token")
+    monkeypatch.setenv("TEST_CLAUDE_TOKEN", f" \t{token}\n")
     monkeypatch.setenv("FJ_TOKEN", "must-not-inherit")
     configure(platform, bundle, return_contract="class-aware")
     row = platform.submit("incident-forensics", "edit", "cloud-codex", "coordinator-test", "C0")
@@ -263,7 +274,7 @@ echo '{{"subtype":"success","result":"ok"}}'
 
     if cli == "claude" and not extra:
         # A token present only in the result envelope must also block release.
-        monkeypatch.setenv("TEST_CLAUDE_TOKEN", "coordinator-session")
+        monkeypatch.setenv("TEST_CLAUDE_TOKEN", "coordinator-session\n")
         script = executable.read_text().replace("test-token", "coordinator-session")
         executable.write_text(script.replace(base, git(mirror, "rev-parse", "main")))
         row = platform.submit("incident-forensics", "edit", "cloud-codex", "result-token", "C0")
@@ -273,7 +284,18 @@ echo '{{"subtype":"success","result":"ok"}}'
         assert not refused.artifact_key
 
 
-@pytest.mark.parametrize("token", ["opaque", access_token(None), access_token(2000000000)])
+def test_codex_scans_the_normalized_session_token():
+    from sovite.coordinator_session import _session_auth
+    token = access_token(4102444800)
+    secrets = []
+    auth = _session_auth(auth_bytes(f" {token}\n").decode(), "2033-05-18T03:33:20+00:00", secrets)
+    assert json.loads(auth)["tokens"]["access_token"] == token
+    assert token.encode() in secrets
+
+
+@pytest.mark.parametrize("token", ["opaque", access_token(None), access_token(2000000000),
+                                   access_token(2000000030), access_token(1600000000000),
+                                   access_token(1600000000000000)])
 def test_codex_requires_expiry_beyond_deadline(token):
     from sovite.coordinator_session import RuntimeFailure, _session_auth
     with pytest.raises(RuntimeFailure, match="coordinator_access_token_lifetime"):

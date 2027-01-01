@@ -222,7 +222,12 @@ On Kubernetes configure the kubelet's `podPidsLimit` and verify the worker's
 own cgroup reports a finite `pids.max` at or below the configured task limit.
 Pod resource limits alone cannot set this. A limit visible only on a parent
 pod cgroup is insufficient. If necessary configure the container runtime
-to set the worker cgroup limit too. The startup check refuses without it.
+to set the worker cgroup limit too. The worker container also needs
+`securityContext.seccompProfile.type: Unconfined` and `securityContext.procMount: Unmasked`
+for namespace creation and procfs mounts. Use a kubelet with `memorySwap.swapBehavior: NoSwap`
+and verify the runtime sets `memory.swap.max=0` in the worker cgroup.
+The startup probe reports `coordinator_limits_unavailable` if it cannot verify
+the cgroup limits.
 
 Use a canonical local bare SHA-1 mirror available to
 both admission and execution. Keep the fixture and private state outside
@@ -256,8 +261,9 @@ There is no forge credential, push, pull request or merge step.
 **Trust every caller of this profile with the provider credential.** The CLI
 and its tools can read the supplied token or disposable Codex profile.
 Use a dedicated test subscription. Refresh it outside the session. Codex
-requires an access token with a readable integer JWT `exp` later than the
-job deadline or the attempt fails with `coordinator_access_token_lifetime`.
+requires an integer JWT `exp` in Unix seconds (at most ten digits) more
+than 60 seconds beyond both the current time and the job deadline to allow
+for clock skew. Otherwise the attempt fails with `coordinator_access_token_lifetime`.
 This is a lifetime check only. The provider authenticates the token.
 The session gets a read-only `auth.json` with a placeholder in place of
 the refresh token. The proxy denies `auth.openai.com`. This prevents

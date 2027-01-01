@@ -246,7 +246,7 @@ def _authorize(path):
 
 def _session_auth(credential, deadline, secrets):
     auth = _chatgpt_auth(credential.encode())
-    tokens = auth["tokens"]
+    tokens = {k: v.strip() if isinstance(v, str) else v for k, v in auth["tokens"].items()}
     secrets.extend(v.encode() for v in tokens.values() if isinstance(v, str) and v)
     # Use exp only to reject short-lived credentials. The provider authenticates the token.
     try:
@@ -254,7 +254,9 @@ def _session_auth(credential, deadline, secrets):
         claims = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4),
                                              altchars=b"-_", validate=True))
         expires = claims["exp"]
-        if type(expires) is not int or expires <= datetime.fromisoformat(deadline).timestamp():
+        # Require Unix seconds, rejecting millisecond and finer timestamps.
+        required = max(datetime.now(timezone.utc).timestamp(), datetime.fromisoformat(deadline).timestamp())
+        if type(expires) is not int or not required + 60 < expires < 10**10:
             raise ValueError
     except (ValueError, KeyError, TypeError):
         raise RuntimeFailure("coordinator_access_token_lifetime") from None

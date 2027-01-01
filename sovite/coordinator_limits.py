@@ -1,5 +1,6 @@
 """Fail closed unless the scope (or dedicated worker container) is bounded."""
 from pathlib import Path
+import json
 import os
 import sys
 
@@ -15,7 +16,11 @@ def check_limits(root, memory, processes, cpu):
 
 
 if __name__ == "__main__":
-    group = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
-                 if line.startswith("0::/"))
-    check_limits(Path("/sys/fs/cgroup") / group.lstrip("/"), *map(int, sys.argv[1:4]))
+    try:
+        group = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                     if line.startswith("0::/"))
+        check_limits(Path("/sys/fs/cgroup") / group.lstrip("/"), *map(int, sys.argv[1:4]))
+    except (OSError, StopIteration, ValueError):
+        print(json.dumps({"error": "coordinator_limits_unavailable"}))
+        sys.exit(0)
     os.execv(sys.argv[4], sys.argv[4:])

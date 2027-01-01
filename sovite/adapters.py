@@ -166,7 +166,7 @@ def token_headers(config: dict) -> dict[str, str]:
 def subscription_token(harness: dict) -> str:
     auth = harness.get("authentication", {})
     name = auth.get("credential_env")
-    value = os.environ.get(name, "") if isinstance(name, str) else ""
+    value = os.environ.get(name, "").strip() if isinstance(name, str) else ""
     if auth.get("mode") != "subscription" or not value:
         raise RuntimeFailure("subscription_credential_missing")
     return value
