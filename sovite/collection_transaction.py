@@ -3,9 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
-from sqlalchemy import select
-
-from .db import AuditEvent, MetadataRow, digest
+from .audit_window import inspect_chain
 
 
 _OWNER_TRANSACTION_INFO_KEY = "sovite.collection_owner_transaction"
@@ -20,16 +18,7 @@ def _owner_transaction_is_active(session):
 
 
 def _verify_audit(session):
-    previous, sequence = "0" * 64, 0
-    rows = session.scalars(select(AuditEvent).order_by(AuditEvent.sequence)).all()
-    for row in rows:
-        body = {name: getattr(row, name) for name in
-                ("sequence", "created_at", "actor", "action", "target", "detail", "previous_hash")}
-        if row.sequence != sequence + 1 or row.previous_hash != previous or row.hash != digest(body):
-            raise ValueError("collection audit unavailable")
-        previous, sequence = row.hash, row.sequence
-    head = session.get(MetadataRow, "audit_head")
-    if head is None or head.value != {"sequence": sequence, "hash": previous}:
+    if not inspect_chain(session, advance=True)[0]["valid"]:
         raise ValueError("collection audit unavailable")
 
 
