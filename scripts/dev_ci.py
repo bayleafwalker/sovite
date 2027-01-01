@@ -13,6 +13,8 @@ DATABASE_JOBS = ("candidate-retention", "work-projection-postgresql", "resource-
                  "execution-owner-postgresql")
 # contract-support (Nix and a pinned Vuoro checkout) is not reproduced.
 KNOWN_JOBS = {"test", "contract-support", *DATABASE_JOBS}
+CHECKOUT, SETUP_PYTHON = "actions/checkout@v4", "actions/setup-python@v5"
+SETUP_HELM = "azure/setup-helm@v4.3.0"
 RUNNERS = ("ubuntu-latest", "ubuntu-24.04")
 POSTGRES_OPTIONS = "--health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 12"
 
@@ -45,9 +47,25 @@ class Drift(Exception):
     pass
 
 
-def stop(where, item):
+def stop(where, item, detail=""):
     raise Drift(f".github/workflows/ci.yaml {where}: {item}. ./dev does not reproduce this; "
-                "update scripts/dev_ci.py to match CI.")
+                "update scripts/dev_ci.py to match CI." + detail)
+
+
+def unknown_step(where, script):
+    detail = ""
+    if "sudo " in script:
+        detail = ("\nIt prepares the CI host. If ./dev may still run only its final probe, record this SHA-256 "
+                  "in HOST_STEPS in scripts/dev_ci.py:\n" + hashlib.sha256(script.encode()).hexdigest())
+    stop(where, "unknown or changed step", f"{detail}\nThe step's script:\n{script}")
+
+
+def require_actions(job, where, *actions):
+    """The tool stands in for these, so a job without one is a changed job."""
+    used = {step.get("uses") for step in job["steps"]}
+    for action in actions:
+        if action not in used:
+            stop(where, f"no {action} step")
 
 
 def only(mapping, allowed, where):
@@ -88,12 +106,12 @@ def steps_of(job, where):
         body = {key: value for key, value in step.items() if key != "name"}
         if "uses" in body:
             action = body["uses"]
-            if action == "actions/checkout@v4":
+            if action == CHECKOUT:
                 only(body, {"uses"}, at)
-            elif action == "actions/setup-python@v5":
+            elif action == SETUP_PYTHON:
                 if body != {"uses": action, "with": {"python-version": "3.12"}}:
                     stop(at, f"changed {action}")
-            elif action == "azure/setup-helm@v4.3.0" and where == "job test":
+            elif action == SETUP_HELM and where == "job test":
                 if body != {"uses": action, "with": {"version": "v4.3.1"}}:
                     stop(at, f"changed {action}")
             elif action == "actions/upload-artifact@v4" and where != "job test":
@@ -118,6 +136,7 @@ def test_plan(workflow, optional):
     only(job, {"runs-on", "timeout-minutes", "steps"}, "job test")
     if job["runs-on"] not in RUNNERS:
         stop("job test", f"runs-on {job['runs-on']!r}")
+    require_actions(job, "job test", CHECKOUT, SETUP_PYTHON, SETUP_HELM)
     plan = []
     for at, name, script in steps_of(job, "job test"):
         install = PIP.fullmatch(script)
@@ -133,7 +152,7 @@ def test_plan(workflow, optional):
         elif script == "python scripts/validate_deployment.py":
             plan.append(("helm", name, script))
         else:
-            stop(at, "unknown or changed step:\n" + script)
+            unknown_step(at, script)
     for kind in ("install", "pytest"):
         if kind not in [action[0] for action in plan]:
             stop("job test", f"no {kind} step")
@@ -194,6 +213,7 @@ def database_job(name, job, optional):
         if value != "1":
             check_dsn(value, port, sockets, f"{where}, env {key}")
         env[key] = value
+    require_actions(job, where, CHECKOUT, SETUP_PYTHON)
     actions, installs = [], 0
     for at, _, script in steps_of(job, where):
         install, pull, setup = PIP.fullmatch(script), PULL.fullmatch(script), SETUP.fullmatch(script)
@@ -210,7 +230,7 @@ def database_job(name, job, optional):
         elif DIAGNOSTICS.fullmatch(script):
             actions.append(("diagnostics", script))
         else:
-            stop(at, "unknown or changed step:\n" + script)
+            unknown_step(at, script)
     if not installs:
         stop(where, "no install step")
     if not {"test", "diagnostics"} & {kind for kind, _ in actions}:

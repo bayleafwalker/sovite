@@ -6,6 +6,7 @@ Only the standard library is used until the worktree environment exists.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import os
@@ -329,8 +330,20 @@ def smoke(arguments):
 
 # --- PostgreSQL jobs ---------------------------------------------------------
 
+@contextmanager
+def signals_held():
+    """Deliver an interrupt after the block, not in the middle of it."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def docker(*arguments, check=True, timeout=120):
-    result = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout)
+    # Its own session: a terminal's Ctrl-C must not cut off a request the daemon is still carrying out.
+    result = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout,
+                            start_new_session=True)
     if check and result.returncode:
         raise DevError(f"docker {arguments[0]} failed: {result.stderr.strip()[-500:]}")
     return result
@@ -366,7 +379,7 @@ def remove_stale_containers():
             except BlockingIOError:
                 continue  # its run is alive
             # After a reboot, or on another machine, only a stopped container is certainly unused.
-            if str(os.fstat(stream.fileno()).st_ino) != inode or (boot != boot_id() and state != "exited"):
+            if str(os.fstat(stream.fileno()).st_ino) != inode or (boot != boot_id() and state not in {"created", "exited", "dead"}):
                 continue
             say(f"removing abandoned test database {container}")
             if not docker("rm", "-f", "-v", container, check=False).returncode:
@@ -433,6 +446,7 @@ def run_job(name, job, extra):
     work.chmod(0o755)
     container = None
     owner = None
+    started = False
     port_lock = None
     keep_work = False
     mounts, sockets = [], {}
@@ -449,8 +463,10 @@ def run_job(name, job, extra):
             sockets[source] = str(local)
         container = "sovite-dev-pg-" + secrets.token_hex(6)
         owner, label = claim(container)
-        docker("run", "-d", "--pull=never", "--name", container, "--label", f"{LABEL}={label}",
-               "-e", "POSTGRES_PASSWORD=" + password, "-p", publish, *mounts, image)
+        with signals_held():
+            docker("run", "-d", "--pull=never", "--name", container, "--label", f"{LABEL}={label}",
+                   "-e", "POSTGRES_PASSWORD=" + password, "-p", publish, *mounts, image)
+            started = True
         port = int(docker("port", container, "5432/tcp").stdout.split()[0].rsplit(":", 1)[1])
         wait_for_postgres(container, port, password)
 
@@ -483,21 +499,24 @@ def run_job(name, job, extra):
                 return status
         return 0
     finally:
-        if container:
-            if sockets:
-                # The image gives the socket directory to its own user; let it be deleted.
-                docker("exec", "-u", "root", container, "sh", "-c",
-                       'rm -f "$1"/.s.PGSQL.*; chown "$2" "$1"; chmod 700 "$1"', "sh",
-                       "/var/run/postgresql", f"{os.getuid()}:{os.getgid()}", check=False)
-            removed = docker("rm", "-f", "-v", container, check=False)
-        if owner:
-            if not removed.returncode:
-                (LOCKS / f"{container}.lock").unlink(missing_ok=True)
-            owner.close()  # a container that could not be removed is retried next time
-        if port_lock:
-            port_lock.close()
-        if not keep_work:
-            shutil.rmtree(work, ignore_errors=True)
+        with signals_held():
+            if container:
+                if sockets:
+                    # The image gives the socket directory to its own user; let it be deleted.
+                    docker("exec", "-u", "root", container, "sh", "-c",
+                           'rm -f "$1"/.s.PGSQL.*; chown "$2" "$1"; chmod 700 "$1"', "sh",
+                           "/var/run/postgresql", f"{os.getuid()}:{os.getgid()}", check=False)
+                removed = docker("rm", "-f", "-v", container, check=False)
+            if owner:
+                # If `docker run` never succeeded here, the daemon may still create the container
+                # after this removal. The record stays so that the next run removes it.
+                if started and not removed.returncode:
+                    (LOCKS / f"{container}.lock").unlink(missing_ok=True)
+                owner.close()
+            if port_lock:
+                port_lock.close()
+            if not keep_work:
+                shutil.rmtree(work, ignore_errors=True)
 
 
 def summarize(report):

@@ -70,11 +70,14 @@ empty file stays behind.
 The work-projection job runs under CI's supervisor, which discards pytest output;
 a failure leaves its diagnostics directory in `/tmp` and prints the failing tests.
 
-Ctrl-C, SIGTERM and SIGHUP stop the tests and remove the database. A run ended
-with SIGKILL cannot clean up: its test process and `sovite-dev-pg-*` container
-stay behind. The next `./dev pg` in the same checkout removes the container. It
+Ctrl-C, SIGTERM and SIGHUP stop the tests and remove the database; during
+`docker run` and the removal itself they take effect once that call returns (at
+most 120 s). A run ended with SIGKILL, or whose `docker run` failed or timed
+out, can leave a `sovite-dev-pg-*` container (and after SIGKILL its test
+process). The next `./dev pg` in the same checkout removes the container. It
 removes only containers whose lock file in `.state/dev-pg/` is in that checkout
-and unheld (after a reboot, only stopped ones). If you delete a worktree first,
+and unheld (after a reboot, never a running or paused one). A lock file whose
+container never appeared stays as an empty file. If you delete a worktree first,
 remove them yourself: `docker ps -a --filter label=sovite.dev.lock`.
 
 ## What `./dev test` skips

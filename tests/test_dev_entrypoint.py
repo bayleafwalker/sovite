@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -31,6 +32,10 @@ def test_current_workflow_is_understood():
 
 def step(job, needle):
     return next(step for step in job["steps"] if needle in step.get("run", "") + step.get("uses", ""))
+
+
+def drop(job, needle):
+    job["steps"].remove(step(job, needle))
 
 
 def edit(job, needle, old, new):
@@ -65,6 +70,10 @@ DRIFT = {
     "new action": ("unknown action", lambda w, j: j["steps"].append({"uses": "a/b@v1"})),
     "python version": ("changed actions/setup-python", lambda w, j: step(j, "setup-python").update(
         {"with": {"python-version": "3.13"}})),
+    "no test python": ("no actions/setup-python", lambda w, j: drop(w["jobs"]["test"], "setup-python")),
+    "no test helm": ("no azure/setup-helm", lambda w, j: drop(w["jobs"]["test"], "setup-helm")),
+    "no test checkout": ("no actions/checkout", lambda w, j: drop(w["jobs"]["test"], "checkout")),
+    "no job python": ("no actions/setup-python", lambda w, j: drop(j, "setup-python")),
     "job key": ("unsupported key 'container'", lambda w, j: j.update(container="x")),
     "second service": ("unsupported key 'redis'", lambda w, j: j["services"].update(redis={})),
     "service key": ("unsupported key 'db'", lambda w, j: j.update(services={"db": service(j)})),
@@ -181,11 +190,16 @@ def test_failed_probe_names_itself_its_error_and_the_fix(monkeypatch, tools, pro
     assert not any(script.startswith("python") or script == "helm" for script in ran)
 
 
-def test_changed_host_step_stops():
+def test_changed_host_step_says_what_to_record(monkeypatch):
     workflow = copy.deepcopy(CURRENT)
     edit(workflow["jobs"]["test"], "apt-get install", "bubblewrap", "bubblewrap jq")
-    with pytest.raises(dev_ci.Drift, match="prerequisites"):
+    with pytest.raises(dev_ci.Drift, match="prerequisites") as stopped:
         dev_ci.test_plan(workflow, OPTIONAL)
+    advice, _, script = str(stopped.value).partition("\nThe step's script:\n")
+    assert "HOST_STEPS in scripts/dev_ci.py" in advice and script.endswith("-- true")
+    # Recording the printed hash is all it takes.
+    monkeypatch.setitem(dev_ci.HOST_STEPS, advice.split()[-1], "bwrap")
+    dev_ci.test_plan(workflow, OPTIONAL)
 
 
 class FakeDocker:
@@ -254,6 +268,82 @@ def test_a_running_job_owns_its_container(fake_docker, monkeypatch):
     assert dev.run_job("candidate-retention", job, []) == 0
     assert during == [([], 1)]
     assert len(fake_docker.removed) == 1 and list(dev.LOCKS.iterdir()) == []
+
+
+def candidate_job(monkeypatch):
+    monkeypatch.setattr(dev, "ensure_image", lambda image: None)
+    monkeypatch.setattr(dev, "wait_for_postgres", lambda *a: None)
+    monkeypatch.setattr(dev, "shell", lambda script, env: 0)
+    return dev_ci.database_jobs(CURRENT, OPTIONAL)["candidate-retention"]
+
+
+@pytest.mark.parametrize("failure", [dev.Interrupted(2), subprocess.TimeoutExpired("docker run", 120),
+                                     dev.DevError("docker run failed")])
+def test_the_record_outlives_an_unfinished_docker_run(fake_docker, monkeypatch, failure):
+    job = candidate_job(monkeypatch)
+    late = []
+
+    def docker(command, *arguments, **options):
+        if command == "run":  # the request reaches the daemon, which has not created anything yet
+            late.extend(arguments)
+            raise failure
+        return fake_docker(command, *arguments, **options)
+
+    monkeypatch.setattr(dev, "docker", docker)
+    with pytest.raises(type(failure)):
+        dev.run_job("candidate-retention", job, [])
+    assert len(list(dev.LOCKS.iterdir())) == 1
+
+    fake_docker("run", *late)  # now the daemon creates it
+    (name, (_, label)), = fake_docker.containers.items()
+    fake_docker.containers[name] = ("created", label)
+    fake_docker.removed.clear()
+    dev.remove_stale_containers()
+    assert fake_docker.removed == [name] and not list(dev.LOCKS.iterdir())
+
+
+@pytest.mark.parametrize("during", ["run", "rm"])  # the first signal is handled once, so one at a time
+def test_an_interrupt_waits_for_docker_and_leaves_nothing(fake_docker, monkeypatch, during):
+    job = candidate_job(monkeypatch)
+    finished = []
+
+    def docker(command, *arguments, **options):
+        result = fake_docker(command, *arguments, **options)
+        if command == during:
+            signal.raise_signal(signal.SIGINT)
+            finished.append(command)  # not reached if the signal is delivered at once
+        return result
+
+    monkeypatch.setattr(dev, "docker", docker)
+    previous = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        dev.interrupt_handlers()
+        with pytest.raises(dev.Interrupted):
+            dev.run_job("candidate-retention", job, [])
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    assert finished == [during]
+    assert not fake_docker.containers and not list(dev.LOCKS.iterdir())
+
+
+def test_docker_is_outside_the_terminal_process_group(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(dev.subprocess, "run",
+                        lambda command, **options: seen.update(options) or subprocess.CompletedProcess([], 0, "", ""))
+    dev.docker("run")
+    assert seen["start_new_session"] is True
+
+
+@pytest.mark.parametrize("state,removed", [("created", True), ("exited", True), ("running", False),
+                                           ("paused", False)])
+def test_after_a_reboot_only_unused_containers_are_removed(fake_docker, monkeypatch, state, removed):
+    stream, label = dev.claim("old")
+    stream.close()
+    fake_docker.containers["old"] = (state, label)
+    monkeypatch.setattr(dev, "boot_id", lambda: "next-boot")
+    dev.remove_stale_containers()
+    assert fake_docker.removed == (["old"] if removed else [])
 
 
 @pytest.mark.parametrize("override", [False, True])
