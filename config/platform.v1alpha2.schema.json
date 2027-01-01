@@ -313,6 +313,42 @@
                 "type": "string",
                 "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
               },
+              "actions": {
+                "type": "array",
+                "uniqueItems": true,
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+                }
+              },
+              "refs": {
+                "type": "array",
+                "uniqueItems": true,
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                }
+              },
+              "sender_associations": {
+                "type": "array",
+                "uniqueItems": true,
+                "minItems": 1,
+                "items": {
+                  "enum": [
+                    "OWNER",
+                    "MEMBER",
+                    "COLLABORATOR",
+                    "CONTRIBUTOR",
+                    "FIRST_TIMER",
+                    "FIRST_TIME_CONTRIBUTOR",
+                    "MANNEQUIN",
+                    "NONE"
+                  ]
+                }
+              },
               "repository": {
                 "type": "string",
                 "maxLength": 201

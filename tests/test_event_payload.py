@@ -1,5 +1,6 @@
 """Authenticated bytes still carry untrusted data and unsigned routing headers."""
 import json
+from dataclasses import astuple
 
 import pytest
 from starlette.datastructures import Headers
@@ -21,11 +22,12 @@ def encoded(**kwargs):
 def test_generic_projection_and_window():
     fields = {"repository": REPO, "ref": "refs/heads/main", "number": 2147483647, "title": "a" * 200}
     raw = encoded(**fields, source_revision=REV, grant_id="admin", task="override", model="remote")
-    for now in (NOW - 300, NOW + 300):
-        assert parse("generic", raw, Headers(), now) == ("abc", "build.done", fields, REV)
-    for now in (NOW - 301, NOW + 301):
-        with pytest.raises(ValueError, match="^expired$"):
-            parse("generic", raw, Headers({"timestamp": str(now)}), now)
+    delivery = parse("generic", raw, Headers())
+    assert astuple(delivery)[:4] == ("abc", "build.done", fields, REV)
+    for offset in (-300, 300):
+        assert not delivery.expired(NOW + offset)
+    for offset in (-301, 301):
+        assert delivery.expired(NOW + offset)
 
 
 @pytest.mark.parametrize("value", [
@@ -36,8 +38,6 @@ def test_generic_projection_and_window():
     {"title": "a" * 201}, {"title": " "}, {"title": "hello\nworld"}, {"title": 1},
 ])
 def test_field_types_and_bounds(value):
-    with pytest.raises(ValueError, match="^malformed$"):
-        parse("generic", encoded(**value), Headers(), NOW)
     with pytest.raises(ValueError, match="^malformed$"):
         validate_fields(value)
 
@@ -58,13 +58,13 @@ def test_owner_projection_is_closed():
 ])
 def test_malformed_envelopes(raw):
     with pytest.raises(ValueError, match="^malformed$"):
-        parse("generic", raw, Headers(), NOW)
+        parse("generic", raw, Headers())
 
 
-def github(kind, payload, now=NOW, delivery="id"):
+def github(kind, payload, delivery="id"):
     headers = Headers({"X-GitHub-Delivery": delivery, "X-GitHub-Event": kind})
     body = {"repository": {"full_name": REPO, "pushed_at": NOW}, **payload}
-    return parse("github", json.dumps(body).encode(), headers, now)
+    return parse("github", json.dumps(body).encode(), headers)
 
 
 @pytest.mark.parametrize("kind,payload,event,fields,revision", [
@@ -78,10 +78,10 @@ def github(kind, payload, now=NOW, delivery="id"):
      "comment", {"number": 123, "title": "Short"}, None),
 ])
 def test_github_signed_projection(kind, payload, event, fields, revision):
-    assert github(kind, {**payload, "task": "override", "source_revision": REV}) == (
+    delivery = github(kind, {**payload, "task": "override", "source_revision": REV})
+    assert astuple(delivery)[:4] == (
         "id", event, {"repository": REPO, **fields}, revision)
-    with pytest.raises(ValueError, match="^expired$"):
-        github(kind, payload, NOW + 301)
+    assert delivery.expired(NOW + 301)
     with pytest.raises(ValueError, match="^malformed$"):
         github(kind, payload, delivery="../x")
 
@@ -96,6 +96,7 @@ def test_github_signed_projection(kind, payload, event, fields, revision):
     ("check_run", {"action": "requested", "check_run": {"head_sha": REV, "completed_at": DATE}}),
     ("push", {"after": "0"*40, "ref": "main"}),
     ("push", {"after": REV, "ref": "main", "deleted": True}),
+    ("push", {"after": REV, "ref": "main", "pull_request": {}}),
     ("push", {"after": None, "ref": "main"}),
     ("push", {"after": REV, "ref": "main", "repository": {"full_name": REPO}}),
     ("pull_request", {"pull_request": {**ISSUE, "head": None}}),
@@ -103,3 +104,47 @@ def test_github_signed_projection(kind, payload, event, fields, revision):
 def test_signed_payload_must_confirm_header_and_timestamp(kind, payload):
     with pytest.raises(ValueError, match="^malformed$"):
         github(kind, payload)
+
+
+@pytest.mark.parametrize("event,kind,action,association,ref,default,widen", [
+    ("comment", "issue_comment", "created", "MEMBER", None, True, {}),
+    ("comment", "issue_comment", "created", "NONE", None, False, {"sender_associations": ["NONE"]}),
+    ("comment", "issue_comment", "edited", "OWNER", None, False, {"actions": ["edited"]}),
+    ("comment", "issue_comment", "deleted", "COLLABORATOR", None, False, {"actions": ["deleted"]}),
+    ("issue", "issues", "opened", "NONE", None, True, {}),
+    ("issue", "issues", "labeled", "NONE", None, False, {"actions": ["labeled"]}),
+    ("pull_request", "pull_request", "opened", "NONE", None, True, {}),
+    ("pull_request", "pull_request", "reopened", "OWNER", None, True, {}),
+    ("pull_request", "pull_request", "synchronize", "NONE", None, True, {}),
+    ("pull_request", "pull_request", "closed", "NONE", None, False, {"actions": ["closed"]}),
+    ("pull_request", "pull_request", "labeled", "NONE", None, False, {"actions": ["labeled"]}),
+    ("push", "push", None, None, "refs/heads/@types/example#1", False,
+     {"refs": ["refs/heads/main", "refs/heads/@types/example#1"]}),
+])
+def test_github_selectors(event, kind, action, association, ref, default, widen):
+    from sovite.recipe_events import _match
+    obj = {**ISSUE, "author_association": association, "user": {"id": 8}, "title": "x"*500}
+    payload = {"action": action, "sender": {"id": 8}}
+    if event == "push":
+        payload.update(after=REV, ref=ref)
+    elif event == "pull_request":
+        payload["pull_request"] = {**obj, "head": {"ref": "fix/@types/a#1", "sha": REV}}
+    else:
+        payload["issue"] = obj
+        if event == "comment":
+            payload["comment"] = obj
+
+    def matches(**selectors):
+        rule = {"source": "forge", "event": event, "repository": REPO, **selectors}
+        recipe = {"event_binding": rule}
+        return _match({"operator_recipes": [recipe]}, "forge", github(kind, payload), "github") is recipe
+
+    assert matches() is default
+    assert matches(**widen)
+    if ref:
+        assert not matches(refs=["refs/heads/main"])
+    else:
+        assert not matches(**widen, refs=["other"])
+        assert not matches(**{**widen, "sender_associations": ["FIRST_TIMER"]})
+        payload["sender"]["id"] = 9
+        assert not matches(**{**widen, "sender_associations": [association]})

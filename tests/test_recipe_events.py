@@ -1,11 +1,14 @@
 """Private HTTP to the real occurrence owner, with synthetic secrets and time."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import gzip
 import hmac
+from unittest.mock import patch
 import json
 from pathlib import Path
 
 import pytest
+from starlette.datastructures import Headers
 import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -13,7 +16,7 @@ from sqlalchemy import select
 from sovite import recipe_events
 from sovite.api import create_app
 from sovite.db import Job, MetadataRow
-from sovite.operator_recipes import check_binding, set_paused
+from sovite.operator_recipes import run_occurrence, check_binding, set_paused
 from sovite.policy import PolicyError, validate_bundle
 from sovite.service import Platform, PlatformError
 from sovite.settings import Settings
@@ -102,10 +105,10 @@ def test_authentication_bounds_and_freshness_leave_no_reservation(site, monkeypa
 
     monkeypatch.setattr(hmac, "compare_digest", observed)
     for path, body, auth, code, reason in [
-        (URL, raw, {}, 401, "signature_required"),
+        (URL, raw, {}, 401, "invalid_signature"),
         (URL, raw, signed(raw, FORGE), 401, "invalid_signature"),
         (URL, raw + b" ", signed(raw), 401, "invalid_signature"),
-        (URL + "bad", raw, signed(raw), 404, "unknown_source"),
+        (URL + "bad", raw, signed(raw), 401, "invalid_signature"),
         (URL, b"{", signed(b"{"), 422, "malformed"),
         (URL, b"x"*65537, {}, 413, "oversized"),
         (URL, iter([b"a"*65536, b"b"]), {}, 413, "oversized"),
@@ -115,10 +118,20 @@ def test_authentication_bounds_and_freshness_leave_no_reservation(site, monkeypa
     ]:
         response = client.post(path, content=body, headers=auth)
         assert response.status_code == code and response.json()["reason"] == reason
-        assert recipe_events.recent(platform)[0]["reason"] == reason
+        if code == 422:
+            assert recipe_events.recent(platform)[0]["reason"] == reason
+        else:
+            assert client.get(HISTORY, headers=headers()).json()["unauthenticated_refusals"][reason]
     assert (signed(raw, FORGE)["X-Hub-Signature-256"].encode(),
             signed(raw)["X-Hub-Signature-256"].encode()) in calls
+    assert not any(path.startswith(recipe_events.PREFIX) for path in client.app.openapi()["paths"])
+    for bad_body in (gzip.compress(raw), b'{"a":' + b"["*5000 + b"]"*5000 + b"}",
+                     b'{"n":' + b"1"*5000 + b"}"):
+        assert client.post(URL, content=bad_body, headers=signed(bad_body)).status_code == 422
     signature = list(signed(raw).items())
+    name, value = signature[0]
+    assert client.post(URL, headers={name: "sha256=" + value[7:].upper()}, content=raw).status_code == 401
+    assert recipe_events.Receiver(platform).receive("ci", Headers({name: "é"}), raw, NOW)[0] == 401
     assert client.post(URL, headers=signature * 2, content=raw).status_code == 401
     assert send(client, timestamp=NOW-301).json()["reason"] == "expired"
     assert send(client, timestamp=NOW+301).json()["reason"] == "expired"
@@ -152,27 +165,33 @@ def test_replay_concurrent_restart_and_policy_change(site):
         restarted.db.engine.dispose()
 
 
-def test_crash_after_admission_recovers_same_job(site, monkeypatch):
+@pytest.mark.parametrize("after_admission", [False, True])
+def test_interrupted_admission_recovers_after_window(site, monkeypatch, after_admission):
     _, platform, _, _ = site
-    from starlette.datastructures import Headers
     raw = json.dumps(BODY, indent=2).encode()
     admit = recipe_events.run_occurrence
 
     def crash(*args):
-        admit(*args)
+        if after_admission:
+            admit(*args)
         raise RuntimeError("interrupted")
 
     with monkeypatch.context() as patch:
         patch.setattr(recipe_events, "run_occurrence", crash)
         with pytest.raises(RuntimeError, match="interrupted"):
-            recipe_events.receive(platform, "ci", Headers(signed(raw)), raw, NOW)
-    assert rows(platform) == 1
-    assert send(site[0]).status_code == 202 and rows(platform) == 1
+            recipe_events.Receiver(platform).receive("ci", Headers(signed(raw)), raw, NOW)
+    assert rows(platform) == int(after_admission)
+    assert site[0].get(HISTORY, headers=headers()).json()["items"][0]["outcome"] == "pending"
+    for status in (202, 422):
+        assert recipe_events.Receiver(platform).receive("ci", Headers(signed(raw)), raw, NOW + 301)[0] == status
+        assert rows(platform) == 1
+    assert [item["outcome"] for item in recipe_events.recent(platform)] == ["refused", "accepted"]
 
 
 def test_github_native_push_and_unsigned_header_replay(site):
     client, platform, bundle, recipe = site
-    recipe["event_binding"] = {"source": "forge", "event": "push", "repository": "org/repo"}
+    recipe["event_binding"] = {"source": "forge", "event": "push", "repository": "org/repo",
+                               "refs": ["refs/heads/main"]}
     activate(platform, bundle)
     raw = json.dumps({"repository": {"full_name": "org/repo", "pushed_at": NOW},
                       "ref": "refs/heads/main", "after": HEAD, "command": "untrusted"}).encode()
@@ -191,8 +210,10 @@ def test_github_routes_by_signed_structure_and_pins_issue_source(site):
     date = "2025-01-01T00:00:00Z"
     issue = {"number": 43, "title": "Short", "updated_at": date}
     cases = [
-        ("issues", "issue", {"issue": issue}),
-        ("issue_comment", "comment", {"issue": issue, "comment": {"updated_at": date, "body": "hostile"}}),
+        ("issues", "issue", {"action": "opened", "issue": issue}),
+        ("issue_comment", "comment", {"action": "created", "issue": issue, "sender": {"id": 7},
+                                      "comment": {"updated_at": date, "body": "hostile",
+                                                  "user": {"id": 7}, "author_association": "MEMBER"}}),
         ("check_run", "check_completed", {"action": "completed", "check_run": {"head_sha": HEAD, "completed_at": date}}),
         ("pull_request", "pull_request", {"action": "synchronize", "after": HEAD,
                                         "pull_request": {**issue, "head": {"sha": HEAD, "ref": "main"}}}),
@@ -264,12 +285,15 @@ def test_binding_policy_is_closed(installed):
 def test_defaults_and_explicit_private_configuration(installed, monkeypatch, tmp_path):
     platform, _, _ = installed
     with client_for(platform) as client:
-        assert client.post(URL, json=BODY).status_code == 404
+        with patch.object(platform.db, "sessions", side_effect=AssertionError), patch.object(
+                platform.db, "authority_lock", side_effect=AssertionError):
+            assert send(client).status_code == 404
+        assert recipe_events.recent(platform) == [] and rows(platform) == 0
         assert not client.get(HISTORY, headers=headers()).json()["enabled"]
     assert not Settings().operator_recipes_scheduler_enabled
     values = yaml.safe_load(Path("deploy/helm/sovite/values.yaml").read_text())
     assert values["control"]["operatorRecipesSchedulerEnabled"] is False
-    assert "SOVITE_RECIPE_EVENT_SOURCES_FILE" not in Path("deploy/helm/sovite/templates/control.yaml").read_text()
+    assert values["control"]["recipeEventSourcesSecret"] == ""
     path = tmp_path / "sources.json"
     path.write_text(json.dumps(SOURCES))
     monkeypatch.setenv("SOVITE_RECIPE_EVENT_SOURCES_FILE", str(path))
@@ -281,3 +305,81 @@ def test_defaults_and_explicit_private_configuration(installed, monkeypatch, tmp
                    {"recipe_event_sources": {"ci": {"kind": "generic", "secret": "short"}}}):
         with pytest.raises(ValueError):
             replace(settings, **config)
+
+
+def test_unsigned_flood_never_touches_database_or_history(site, monkeypatch):
+    client, platform, _, _ = site
+    assert send(client).status_code == 202
+    before = recipe_events.recent(platform)
+    raw = json.dumps(BODY).encode()
+    with monkeypatch.context() as guard:
+        guard.setattr(platform.db, "sessions", None)
+        guard.setattr(platform.db, "authority_lock", None)
+        for _ in range(101):
+            assert client.post(URL + "-unknown", content=raw).status_code == 401
+        assert client.post(URL, content=raw).status_code == 401
+        assert client.post(URL, content=raw, headers=signed(raw, FORGE)).status_code == 401
+        assert client.post(URL, content=b"x"*65537).status_code == 413
+
+        async def broken_stream(self):
+            raise OSError("interrupted")
+            yield b""
+
+        guard.setattr("starlette.requests.Request.stream", broken_stream)
+        assert client.post(URL, content=raw).status_code == 400
+    result = client.get(HISTORY, headers=headers()).json()
+    assert result["items"] == before
+    assert result["unauthenticated_refusals"] == {
+        "invalid_signature": 103, "oversized": 1, "unreadable_body": 1}
+
+
+def test_bad_signature_and_unknown_perform_same_authentication(site):
+    client = site[0]
+    raw = b"{}"
+    responses = []
+    for path in (URL, URL + "-unknown"):
+        with patch.object(hmac.HMAC, "update", autospec=True, side_effect=hmac.HMAC.update) as mac, patch.object(
+                hmac, "compare_digest", wraps=hmac.compare_digest) as compare:
+            result = client.post(path, content=raw, headers=signed(raw, FORGE))
+            responses.append((result.status_code, result.content))
+            assert mac.call_count == compare.call_count == 1
+            assert mac.call_args.args[1] == raw
+            assert all(len(value) == 71 for value in compare.call_args.args)
+    assert responses[0] == responses[1] and responses[0][0] == 401
+
+
+def test_history_cap_keeps_newest_only(site):
+    _, platform, _, _ = site
+    with platform.db.sessions.begin() as session:
+        platform.db.authority_lock(session)
+        for i in range(102):
+            recipe_events._record(session, NOW + i, 200, "no_match", delivery=str(i))
+    assert [item["delivery"] for item in recipe_events.recent(platform)] == [
+        str(i) for i in range(101, 1, -1)]
+
+
+def test_source_is_bound_in_router_and_owner(site):
+    client, platform, bundle, recipe = site
+    recipe["event_binding"]["source"] = "forge"
+    activate(platform, bundle)
+    assert send(client).json()["reason"] == "no_match"
+    forged = binding(platform, recipe, trigger="event", trigger_id="external.abc",
+                     source_revision=HEAD, event_source="ci",
+                     event_data={"repository": "org/repo", "number": 123})
+    with pytest.raises(PlatformError, match="Invalid recipe event source"):
+        run_occurrence(platform, recipe["id"], forged)
+    assert rows(platform) == 0
+
+
+def test_only_selected_fields_are_validated(site):
+    client, platform, bundle, recipe = site
+    assert send(client, title="x"*500, ref="not a valid ref").status_code == 202
+    assert send(client, delivery_id="bad", number=True).json()["reason"] == "invalid_event_data"
+    recipe["event_binding"].update(repository="org/.github",
+                                   task_data={"class": "C2", "fields": ["ref", "title", "repository"]})
+    activate(platform, bundle)
+    data = {"repository": "org/.github", "title": "Héllo\u00a0👩\u200d💻", "ref": "dependabot/@types/foo#42"}
+    assert send(client, delivery_id="long", **{**data, "title": "a"*201}).status_code == 422
+    assert send(client, delivery_id="unicode", number=-1, **data).status_code == 202
+    with platform.db.sessions() as session:
+        assert data in [json.loads(job.task)["event_data"]["fields"] for job in session.scalars(select(Job))]

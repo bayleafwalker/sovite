@@ -265,6 +265,13 @@ SCHEMA = {
                     "event_enabled": {"type": "boolean"},
                     "event_binding": obj(["source", "event"], {
                         "source": ID, "event": ID,
+                        "actions": {"type": "array", "uniqueItems": True, "minItems": 1, "items": ID},
+                        "refs": {"type": "array", "uniqueItems": True, "minItems": 1,
+                                 "items": {"type": "string", "minLength": 1, "maxLength": 1024}},
+                        "sender_associations": {"type": "array", "uniqueItems": True, "minItems": 1,
+                                                "items": {"enum": ["OWNER", "MEMBER", "COLLABORATOR",
+                                                                   "CONTRIBUTOR", "FIRST_TIMER",
+                                                                   "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", "NONE"]}},
                         "repository": {"type": "string", "maxLength": 201},
                         "task_data": obj(["class", "fields"], {
                             "class": ID,
