@@ -325,7 +325,10 @@ def validate_deployment(arguments):
 
 def smoke(arguments):
     setup()
-    return run([str(PYTHON), "scripts/dev_smoke.py", *arguments], env=clean_environment())
+    status = run([str(PYTHON), "scripts/dev_smoke.py", *arguments], env=clean_environment())
+    if status or "--help" in arguments or "-h" in arguments:
+        return status
+    return pytest(["tests/test_landing.py::test_synthetic_landing"])
 
 
 # --- PostgreSQL jobs ---------------------------------------------------------
