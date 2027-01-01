@@ -13,6 +13,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfoNotFoundError
 
 from sqlalchemy import select
 
@@ -55,8 +56,16 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _schedule_window(recipe: dict, now: datetime) -> tuple[str | None, str | None]:
+    try:
+        return schedule_window(recipe, now)
+    except ZoneInfoNotFoundError as exc:
+        # A replica may lack zone data available on the validating host.
+        raise PlatformError("schedule_timezone_unavailable", "Schedule time zone unavailable on this host", 503) from exc
+
+
 def scheduled_slot(recipe: dict, now: datetime | None = None) -> str | None:
-    return schedule_window(recipe, now or _now())[0]
+    return _schedule_window(recipe, now or _now())[0]
 
 
 def _assert_binding(recipe: dict, binding: dict) -> None:
@@ -67,6 +76,11 @@ def _assert_binding(recipe: dict, binding: dict) -> None:
 
 
 def occurrence_identity(binding: dict) -> dict:
+    # Rich UTC slots survive edits. The full binding stays in the request
+    # digest, so a changed request conflicts rather than recovering an old job.
+    # Preserve the existing receipt keys for date-only schedule_utc slots.
+    if binding["trigger"] == "schedule" and "T" in binding["trigger_id"]:
+        return {key: binding[key] for key in ("recipe_id", "trigger", "trigger_id")}
     return {key: binding[key] for key in (
         "recipe_id", "recipe_revision", "target_id", "target_enrollment_revision", "trigger", "trigger_id")}
 
@@ -351,7 +365,12 @@ def list_recipes(platform, *, actor: str) -> dict:
         items = []
         now = _now()
         for recipe in bundle.get("operator_recipes", []):
-            slot, next_run_at = schedule_window(recipe, now)
+            schedule_error = None
+            try:
+                slot, next_run_at = _schedule_window(recipe, now)
+            except PlatformError as exc:
+                slot = next_run_at = None
+                schedule_error = exc.code
             pause = _paused(session, recipe["id"])
             preview = None
             try:
@@ -371,7 +390,7 @@ def list_recipes(platform, *, actor: str) -> dict:
                           "target": recipe["target"], "target_observation": "unknown",
                           "source_revision": recipe.get("source_revision"),
                           "schedule_utc": recipe.get("schedule_utc"),
-                          "schedule": recipe.get("schedule"),
+                          "schedule": recipe.get("schedule"), "schedule_error": schedule_error,
                           "current_slot": slot, "next_run_at": next_run_at,
                           "event_enabled": recipe.get("event_enabled", False),
                           "availability": ("paused" if pause["paused"] else "unavailable" if code else
@@ -397,10 +416,10 @@ def tick(platform) -> None:
     with platform.db.sessions() as session:
         bundle, generation = platform.active(session)
     for recipe in bundle.get("operator_recipes", []):
-        slot = scheduled_slot(recipe)
-        if slot is None or recipe.get("review_packet"):
-            continue
         try:
+            slot = scheduled_slot(recipe)
+            if slot is None or recipe.get("review_packet"):
+                continue
             run_occurrence(platform, recipe["id"], {
                 "expected_generation": generation, "recipe_revision": recipe_revision(recipe),
                 "target_id": recipe["target"]["id"],

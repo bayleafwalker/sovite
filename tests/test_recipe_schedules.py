@@ -112,3 +112,61 @@ def test_restart_coalesces_or_skips_and_reports_next_run(installed, missed, monk
         assert rows(platform) == (3 if missed == "run_once" else 2)
     finally:
         restarted.db.engine.dispose()
+
+
+def test_recipe_edit_does_not_repeat_admitted_slot(installed, monkeypatch):
+    platform, bundle, recipe = installed
+    del recipe["schedule_utc"]
+    recipe["schedule"] = {"interval_minutes": 15, "missed": "run_once"}
+    now = datetime.fromisoformat("2026-10-01T15:22Z")
+    monkeypatch.setattr(operator_recipes, "_now", lambda: now)
+    path = Path(platform.settings.bundle_path)
+    path.write_text(yaml.safe_dump(bundle))
+    platform.reload(path)
+    original = binding(platform, recipe, trigger="schedule", trigger_id="2026-10-01T15:15Z")
+    operator_recipes.tick(platform)
+    assert rows(platform) == 1
+
+    recipe["task"] = "Updated task"
+    recipe["target"]["enrollment_revision"] = "sha256:" + "a" * 64
+    path.write_text(yaml.safe_dump(bundle))
+    platform.reload(path)
+    operator_recipes.tick(platform)
+    assert rows(platform) == 1
+    assert operator_recipes.run_occurrence(platform, recipe["id"], original).generation == original["expected_generation"]
+    with pytest.raises(PlatformError) as changed:
+        operator_recipes.run_occurrence(
+            platform, recipe["id"], binding(platform, recipe, trigger="schedule", trigger_id=original["trigger_id"]))
+    assert changed.value.code == "idempotency_conflict"
+
+    now = datetime.fromisoformat("2026-10-01T15:31Z")
+    operator_recipes.tick(platform)
+    assert rows(platform) == 2
+
+
+def test_missing_host_timezone_isolated_to_one_schedule(installed, monkeypatch):
+    from zoneinfo import ZoneInfoNotFoundError
+
+    platform, bundle, recipe = installed
+    bundle["operator_recipes"].append({**recipe, "id": "working"})
+    del recipe["schedule_utc"]
+    recipe["schedule"] = {"at": "09:00", "timezone": "Europe/Helsinki", "missed": "run_once"}
+    path = Path(platform.settings.bundle_path)
+    path.write_text(yaml.safe_dump(bundle))
+    platform.reload(path)
+
+    def missing(zone):
+        raise ZoneInfoNotFoundError(zone)
+
+    monkeypatch.setattr("sovite.recipe_schedules.ZoneInfo", missing)
+    monkeypatch.setattr(operator_recipes, "_now", lambda: datetime.fromisoformat("2026-10-01T15:22Z"))
+    operator_recipes.tick(platform)
+    with TestClient(create_app(platform.settings, platform)) as client:
+        response = client.get("/api/operator-recipes", headers=headers())
+        assert response.status_code == 200
+        failed, working = response.json()["items"]
+        assert failed["schedule_error"] == "schedule_timezone_unavailable"
+        assert failed["current_slot"] is failed["next_run_at"] is None
+        assert working["schedule_error"] is None
+        assert working["current_slot"] == "2026-10-01"
+        assert [row["recipe_id"] for row in response.json()["occurrences"]] == ["working"]
