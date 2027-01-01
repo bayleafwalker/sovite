@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from sovite import operator_recipes
 from sovite.api import create_app
+from sovite.db import digest
 from sovite.policy import PolicyError, validate_bundle
 from sovite.recipe_schedules import schedule_window
 from sovite.service import Platform, PlatformError
@@ -25,6 +26,19 @@ def test_legacy_utc_never_backfills_yesterday():
     assert window(recipe, "2026-03-29T23:59")[0] == "2026-03-29"
     assert window(recipe, "2026-03-30T00:00")[0] is None
     assert window({}, "2026-03-30T00:00") == (None, None)
+
+
+def test_legacy_daily_slot_preserves_pre_upgrade_job_key(installed, monkeypatch):
+    platform, _, recipe = installed
+    monkeypatch.setattr(operator_recipes, "_now", lambda: datetime.fromisoformat("2026-03-29T09:15Z"))
+    request = binding(platform, recipe, trigger="schedule", trigger_id="2026-03-29")
+    job = operator_recipes.run_occurrence(platform, recipe["id"], request)
+    # Pre-upgrade daily keys included both revisions but not the bundle generation.
+    legacy_slot = {key: request[key] for key in (
+        "recipe_revision", "target_id", "target_enrollment_revision", "trigger", "trigger_id")}
+    legacy_slot["recipe_id"] = recipe["id"]
+    assert job.idempotency_key == digest({
+        "caller": "operator", "domain": "operator-occurrence/v1", "key": digest(legacy_slot)})
 
 
 def test_weekday_is_local_and_changes_utc_offset():

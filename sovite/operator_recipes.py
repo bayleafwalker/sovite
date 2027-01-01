@@ -149,7 +149,7 @@ def _validate_review_packet(recipe, binding, packet, packet_digest, *, fresh=Fal
         if (type(packet["git"]["head_policy"]["policy_changed"]) is not bool
                 or type(packet["git"]["head_policy"]["exceptions_changed"]) is not bool):
             raise ValueError("policy change flags")
-        now = datetime.now(timezone.utc)
+        now = _now()
         started = _utc(packet["collector"]["started_at"])
         finished = _utc(packet["collector"]["finished_at"])
         generated = _utc(packet["generated_at"])

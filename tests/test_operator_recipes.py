@@ -1,6 +1,6 @@
 """Owner-transaction automation checks through installed task admission."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import asyncio
 import copy
@@ -152,10 +152,12 @@ def _enable_review_packet(platform, recipe, *, max_age=300):
     return recipe, generation
 
 
-def test_review_packet_admission_is_caller_scoped_and_replay_safe(installed):
+def test_review_packet_admission_is_caller_scoped_and_replay_safe(installed, monkeypatch):
     platform, _, recipe = installed
     recipe, generation = _enable_review_packet(platform, recipe, max_age=1)
-    packet, packet_digest = _review_packet(head="b" * 40)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr("sovite.operator_recipes._now", lambda: now)
+    packet, packet_digest = _review_packet(head="b" * 40, now=now)
     body = {**binding(platform, recipe, trigger="event", trigger_id="packet-1", source_revision="b" * 40),
             "packet": packet, "packet_digest": packet_digest}
     path = "/api/operator-recipes/update-review/review-packets"
@@ -170,7 +172,7 @@ def test_review_packet_admission_is_caller_scoped_and_replay_safe(installed):
             assert accepted.status_code == 201, accepted.text
             assert "result" not in accepted.json() and "task" not in accepted.json()
             receipt = accepted.json()["receipt"]
-            time.sleep(1.05)
+            monkeypatch.setattr("sovite.operator_recipes._now", lambda: now + timedelta(seconds=2))
             platform.inhibit("change-assessment", "fixture revocation")
             replay = await client.post(path, headers=headers(CALLER), json=body)
             assert replay.status_code == 201 and replay.json()["receipt"] == receipt
