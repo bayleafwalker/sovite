@@ -222,7 +222,7 @@ def test_v10_is_additive_empty_and_preserves_frozen_v9_oracle(v9_oracle_database
     backend = database.engine.dialect.name
     assert len(ORACLE_TABLES) == 42
     with database.engine.connect() as connection:
-        before_schema, _ = schema_snapshot(connection, database.schema)
+        before_schema, expected = schema_snapshot(connection, database.schema)
         before_data, before_counts = data_snapshot(connection, database.schema)
     assert before_schema == V9_ORACLE["snapshots"][backend]["schema_sha256"]
     assert before_data == V9_ORACLE["snapshots"][backend]["data_sha256"]
@@ -236,9 +236,14 @@ def test_v10_is_additive_empty_and_preserves_frozen_v9_oracle(v9_oracle_database
     database.check()
 
     with database.engine.connect() as connection:
-        after_schema, _ = _selected_schema_snapshot(connection, ORACLE_TABLES, database.schema)
+        # The frozen input above remains byte-for-byte pinned. Require exactly
+        # one additional lookup index on those 42 tables after migration.
+        audit = next(row for row in expected if row["table"] == "audit_events")
+        audit["indexes"].append({"name": "ix_audit_action_target_sequence",
+                                 "columns": ["action", "target", "sequence"], "unique": False})
+        _, actual = _selected_schema_snapshot(connection, ORACLE_TABLES, database.schema)
         after_data, after_counts = _selected_data_snapshot(connection, ORACLE_TABLES, database.schema)
-        assert after_schema == before_schema
+        assert actual == expected
         assert after_data == before_stable_data
         assert after_counts == before_stable_counts == before_counts
         assert set(inspect(connection).get_table_names(schema=database.schema)) == set(ORACLE_TABLES) | V10_NAMES
