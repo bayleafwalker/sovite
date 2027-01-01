@@ -147,12 +147,16 @@ The concrete selections are `gpt-6.1-sol`, `claude-sonnet-5` and
 Availability still depends on the authenticated account and installed CLI.
 No provider account smoke test is implied by these examples.
 
-The supplied subscription launchers are answer-only: native tools and implicit
+The example uses answer-only subscription launchers. Native tools and implicit
 integrations are disabled. They can return candidate implementation text and
 assess supplied evidence. Applying changes, executing checks or running a data
 platform sandbox needs a separately authorized executor or tool integration.
 The example implementer is instructed to report those absent capabilities as
 blockers; it cannot satisfy executed-evidence obligations by producing text.
+
+A separate [coordinator profile](repository-runtime.md#development-coordinator-sessions)
+enables Claude Code or Codex tools in development on declared synthetic
+repositories only. Real repositories require [qualified execution and provider controls](repository-runtime.md#boundary-before-real-work).
 
 This development bundle declares six fixed native services at loopback ports
 8091 through 8096. Each needs its own `SOVITE_HARNESS_AGENT_ID` matching the

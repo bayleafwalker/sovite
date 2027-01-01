@@ -782,6 +782,52 @@ class AdapterRunner:
         if recipe.get("mode", "development") == "enforced" and not isolated:
             raise RuntimeFailure("native_process_requires_external_isolation")
 
+    async def launch_coordinator(self, recipe, task, work, codex_home, prefix):
+        """Run one tool-enabled subscription CLI inside the supplied attempt boundary."""
+        from .policy import COORDINATORS, check_coordinator
+        harness, model = recipe["harness"], recipe["model"]
+        check_coordinator(recipe.get("mode"), harness)
+        kind = COORDINATORS[harness["kind"]]
+        self.native_subscription_guard(recipe, kind.removeprefix("native-") + "-subscription", False)
+        await self.verify_model_identity(model)
+        env = dict(HOME="/home/session", TMPDIR="/tmp", LANG="C.UTF-8",
+                   PATH="/runtime:/usr/local/bin:/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="",
+                   GIT_AUTHOR_NAME="Sovite", GIT_COMMITTER_NAME="Sovite",
+                   GIT_AUTHOR_EMAIL="session@example.invalid", GIT_COMMITTER_EMAIL="session@example.invalid")
+        instructions = (recipe["agent"].get("instructions", "") +
+                        "\nCommit on the current session branch. Do not push or contact a forge. "
+                        "Allowed paths: " + json.dumps(harness["repository"]["allowed_areas"]))
+        command = [*prefix, "/runtime/cli"]
+        if kind == "native-codex":
+            env["CODEX_HOME"] = "/home/session/.codex"
+            command += ["exec", "--json", "--sandbox", "workspace-write", "--add-dir", "/work/.git",
+                        "--model", model["model"], "-c", 'model_provider="openai"',
+                        "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
+                        "-c", "features.shell_tool=true", "-c", 'web_search="disabled"',
+                        "-c", "features.hooks=false", "-c", "features.apps=false"]
+            effort = model.get("parameters", {}).get("reasoning_effort")
+            if effort is not None:
+                command += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
+            with codex_subscription_auth(harness, codex_home):
+                await self.native_process([*command, "-"], cwd=work, env=env,
+                                          prompt=instructions + "\n\n" + task, capture=False)
+            return
+        env.update(CLAUDE_CODE_OAUTH_TOKEN=subscription_token(harness),
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST="1")
+        tools = "Read,Glob,Grep,Edit,Write,Bash"
+        command += ["--print", "--bare", "--output-format", "json", "--model", model["model"],
+                    "--tools", tools, "--allowedTools", tools, "--permission-mode", "dontAsk",
+                    "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                    "--setting-sources", "", "--no-session-persistence", "--append-system-prompt", instructions]
+        raw = await self.native_process(command, cwd=work, env=env, prompt=task)
+        try:
+            result = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            raise RuntimeFailure("native_protocol_error") from None
+        if not isinstance(result, dict) or result.get("is_error") or result.get("subtype") != "success":
+            raise RuntimeFailure("native_runtime_failed")
+
     async def native_codex_subscription(self, recipe: dict, task: str, job_id: str, *, isolated: bool = False) -> dict:
         self.native_subscription_guard(recipe, "codex-subscription", isolated)
         harness, model = recipe["harness"], recipe["model"]

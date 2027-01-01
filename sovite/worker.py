@@ -14,7 +14,7 @@ from .adapters import AdapterRunner, NativeDispatchWitness, RuntimeFailure, nati
 from .db import Job, WorkerHeartbeat
 from .lease_service import CLAIM_LOCK, FinishRefused, LeaseService, replay_safe
 from .service import Platform
-from .policy import native_codex_responses_external
+from .policy import COORDINATORS, native_codex_responses_external
 from .native_permit import fenced_harness
 from .model_peer import PROTOCOL as OPERATOR_PEER
 
@@ -137,6 +137,11 @@ class Worker:
                 return
             operation = asyncio.create_task(self.repository_run_executor.run(
                 job, fence=captured_fence, authorization_check=check_authorization))
+        elif job.resolved["harness"]["kind"] in COORDINATORS:
+            from .coordinator_session import run_session
+            self.runner.authorization_check = check_authorization
+            operation = asyncio.create_task(run_session(
+                self.runner, job, captured_fence, self.platform.settings.max_request_bytes))
         else:
             self.runner.authorization_check = check_authorization
             # create_task copies this context. The witness is scoped only to

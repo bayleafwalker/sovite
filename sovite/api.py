@@ -424,6 +424,11 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             raise PlatformError("forbidden", "A configured repository caller is required", 403)
         return auth
 
+    @app.get("/api/coordinator-sessions/{receipt}")
+    async def coordinator_session(receipt: str, auth=Depends(repository_caller)):
+        from .results import coordinator_record
+        return coordinator_record(platform, receipt, auth[0])
+
     @app.get("/api/repository-runs/v1/runs/{run_id}/attempts/{attempt_id}/activation")
     async def native_activation(run_id: str,attempt_id: str,request: Request,auth=Depends(operator)):
         from .repository_repair_contract.runtime import load_bundle,NATIVE_ACTIVATION_OPERATION

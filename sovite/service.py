@@ -538,6 +538,11 @@ class Platform:
                     raise PlatformError("workflow_binding_required", "Output transfers require a bound workflow role", 422)
                 recipe = self.authorize(session, grant_id, caller, input_class, generation=expected_generation, is_operator=is_operator,
                                         workflow_bound=workflow_binding is not None)
+                if recipe["harness"]["kind"] in policy.COORDINATORS:
+                    if repository_run is not None:
+                        raise PlatformError("coordinator_route_invalid", "Coordinator requires a native job", 403)
+                    from .coordinator_session import resolve_base
+                    recipe["coordinator_base"] = resolve_base(recipe)
                 if direct_c0 is not None:
                     from .direct_c0 import check_recipe, profile_for
                     check_recipe(profile_for(self), recipe)

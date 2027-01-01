@@ -122,3 +122,82 @@ whose admitted external recipe remains `agent-http-v1`. It does not turn the
 existing answer-only native harness into a mutable runtime or commission a
 provider VM. The installed native VM driver, real failure-case qualification,
 and deployment evidence are separate requirements.
+
+## Development coordinator sessions
+
+An ordinary database-backed worker can run a tool-enabled subscription CLI on
+a synthetic fixture. This path uses the job lease and private result store.
+It does not select the VM driver, advertise a qualified repository executor,
+or accept a portable-work packet. The fixed HTTP harness and remote execution
+contract remain unchanged.
+
+Install a development bundle with an explicit grant pointing to an agent with
+`tools: []` and a matching native-subscription model. Point that agent's
+`harness` at a dedicated entry like this one. HTTP tools remain prohibited.
+
+```yaml
+id: fixture-editor
+kind: coordinator-codex
+authentication:
+  mode: subscription
+  credential_file_env: SOVITE_CODEX_AUTH_FILE
+repository:
+  id: sample
+  synthetic: true
+  mirror_root: /srv/fixtures/sample.git
+  branch: main
+  allowed_areas: [src, tests]
+```
+
+For Claude Code use `kind: coordinator-claude`, a `claude-subscription` model
+and `credential_env: SOVITE_CLAUDE_OAUTH_TOKEN` in place of the file reference.
+The Codex model adapter is `codex-subscription`. The usual provider destination,
+class, authorization, inhibition, program ledger and result checks apply.
+Set `return_contract: class-aware` and grant the submitting caller sufficient
+output clearance to read the record and bundle. Neither kind is a default or
+an HTTP capability. Route policies must name the grant, harness ID or harness
+kind explicitly. A broad model selector cannot opt into tools.
+Enforced mode fails with `coordinator_development_only`.
+An absent or false synthetic declaration fails with `coordinator_synthetic_only`.
+
+Install Git, Bubblewrap with working user and PID namespaces, and the CLI on
+the development worker. Use a canonical local bare SHA-1 mirror available to
+both admission and execution. Keep the fixture and private state outside
+system runtime directories. Use only disposable data approved for the
+configured provider. The operator owns the synthetic declaration. Sovite
+resolves `refs/heads/<branch>` during submission and stores its commit in the
+job. Keep that object available through execution. A moved branch does not
+retarget an admitted job. A missing object fails the attempt.
+
+Submit the grant with MCP `begin_task` and an explicit permitted input class.
+Read `GET /api/coordinator-sessions/{receipt}` as the submitting caller.
+The record reports repository, base, head, session branch, harness kind,
+model, start, stop and outcome. Before completion or on failure, head is
+null and times reflect available job timestamps. On success MCP `task_status`
+returns `result.session` and `result.candidate`. The latter uses
+`sovite-repository-candidate-export/v1` with the session branch as the bundle
+ref. Import that ref into a repository containing the base. The private
+artifact preserves the branch after scratch cleanup. The worker never
+publishes a ref to the mirror or a forge.
+
+The CLI sees a remote-free scratch clone at `/work`, private home and temporary
+space, and read-only system tools. Filesystem confinement fails closed if
+Bubblewrap cannot start. A separate clean checkout receives the commits for
+candidate checks. The CLI must leave a clean tree and linear commits on
+`session/<attempt-id>` within the allowed areas. The intermediate bundle is
+bounded to 4 MiB and the export is subject to the existing request size limit.
+There is no forge credential, push, pull request or merge step.
+
+### Boundary before real work
+
+The development worker shares network access with the CLI. Its existing
+subscription credential is accessible to the CLI and potentially its tools.
+There is no per-call spend guarantee. Keep real repositories out of this
+profile. The [repository run contract](../sovite/execution_contract/repository-run-v1/README.md#mutable-executor-qualification)
+requires current independent qualification of per-attempt isolation and
+repository confinement, credential containment, exact binding, durable
+checkpoints and candidates, predecessor reconciliation and bounded usage.
+Verify deadline, cancellation, crash recovery, provider reservation and
+settlement, and the [supervisor and guest boundary](native-recipient-guest-boundary.md)
+including network controls before real dispatch. A sandbox claim or VM still
+needs deployment evidence for those controls. Forge authority is separate.

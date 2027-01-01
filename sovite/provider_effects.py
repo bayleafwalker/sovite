@@ -19,6 +19,7 @@ from decimal import ROUND_CEILING, Decimal
 from sqlalchemy import select
 
 from .db import Base
+from .policy import COORDINATORS
 from .program_ledger import prepare as _prepare_unavailable
 
 MEDIATED, INHIBITED, OUTSIDE_SCOPE = "mediated", "inhibited", "outside scope"
@@ -52,7 +53,7 @@ def route_for(resolved) -> str:
         return "tool-agent-gateway" if gateway else "tool-agent-direct"
     if kind == "agent-http":
         return "external-agent"
-    if kind in ("native-codex", "native-claude", "native-opencode"):
+    if kind in ("native-codex", "native-claude", "native-opencode", *COORDINATORS):
         return "native-subprocess"
     return "unclassified"
 
