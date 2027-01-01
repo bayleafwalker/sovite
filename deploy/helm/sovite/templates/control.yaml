@@ -49,6 +49,9 @@ spec:
           ports: [{name: http, containerPort: 8080}]
           env: {{ include "sovite.runtimeEnv" . | nindent 12 }}
             {{- include "sovite.controlAuthEnv" . | nindent 12 }}
+            {{- if .Values.control.recipeEventSourcesSecret }}
+            - {name: SOVITE_RECIPE_EVENT_SOURCES_FILE, value: /recipe-events/sources.json}
+            {{- end }}
             {{- if .Values.control.operatorRecipesSchedulerEnabled }}
             - {name: SOVITE_OPERATOR_RECIPES_SCHEDULER_ENABLED, value: "true"}
             {{- end }}
@@ -65,6 +68,9 @@ spec:
           volumeMounts:
             - {name: bundle, mountPath: /config, readOnly: true}
             - {name: trust, mountPath: /trust, readOnly: true}
+            {{- if .Values.control.recipeEventSourcesSecret }}
+            - {name: recipe-events, mountPath: /recipe-events, readOnly: true}
+            {{- end }}
             - {name: tmp, mountPath: /tmp}
         {{- if .Values.nativePermit.enabled }}
         - name: native-permit-verifier
@@ -90,6 +96,13 @@ spec:
             items: [{key: {{ .Values.bundle.key }}, path: bundle.yaml}]
         - name: trust
           configMap: {name: {{ .Values.qualification.configMap }}}
+        {{- with .Values.control.recipeEventSourcesSecret }}
+        - name: recipe-events
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0440
+            items: [{key: sources.json, path: sources.json}]
+        {{- end }}
         - name: tmp
           emptyDir: {sizeLimit: 128Mi}
         {{- if .Values.nativePermit.enabled }}

@@ -91,6 +91,11 @@
       "type": "object",
       "properties": {
         "operatorRecipesSchedulerEnabled": {"type": "boolean"},
+        "recipeEventSourcesSecret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+        },
         "replicas": {
           "type": "integer",
           "minimum": 1,
