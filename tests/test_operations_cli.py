@@ -499,3 +499,8 @@ def test_submit_input_file_is_bounded_and_must_be_a_regular_file(tmp_path):
         operations_cli.execute(args(*base, str(large)), env=ENV, transport=no_request)
     with pytest.raises(ControlError, match="could not be read"):
         operations_cli.execute(args(*base, "/dev/zero"), env=ENV, transport=no_request)
+    # Only the limit plus one character is read: the invalid byte far behind it is never reached.
+    tail = tmp_path / "tail.bin"
+    tail.write_bytes(b"x" * 200000 + b"\xff")
+    with pytest.raises(ControlError, match="between 1 and 65536"):
+        operations_cli.execute(args(*base, str(tail)), env=ENV, transport=no_request)
