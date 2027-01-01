@@ -821,19 +821,24 @@
                 "type": "object",
                 "required": [
                   "repository",
-                  "origin",
+                  "attempt_branches",
                   "target"
                 ],
                 "properties": {
                   "repository": {
                     "type": "string",
                     "maxLength": 256,
-                    "pattern": "^(forgejo|github):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\\n)"
+                    "pattern": "^(forgejo|github|local):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\\n)"
                   },
-                  "origin": {
+                  "attempt_branches": {
+                    "const": "session/*"
+                  },
+                  "admit_real": {
+                    "type": "boolean"
+                  },
+                  "review_key": {
                     "type": "string",
-                    "maxLength": 256,
-                    "pattern": "^https://[a-zA-Z0-9.-]+(:[0-9]+)?$(?!\\n)"
+                    "pattern": "^[0-9a-f]{64}$(?!\\n)"
                   },
                   "target": {
                     "type": "string",
@@ -867,9 +872,6 @@
                   },
                   "allow_workflows": {
                     "type": "boolean"
-                  },
-                  "accept_forgejo_release_authority": {
-                    "const": "write-repository-spans-files-prs-and-releases"
                   }
                 },
                 "additionalProperties": false

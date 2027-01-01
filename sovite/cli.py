@@ -193,8 +193,9 @@ def _build_parser():
                           help="migrate applies schema changes; check is read-only")
     commands.add_parser("init", help="Initialize the platform and import its first configuration revision",
                         description="Initialize platform state and import the first configuration revision.")
-    land = commands.add_parser("landing", help="Land or inspect a synthetic coordinator candidate")
-    land.add_argument("action", choices=("run", "status", "abandon"))
+    land = commands.add_parser("landing", help="Land or inspect a coordinator candidate")
+    land.add_argument("action", choices=("run", "status", "abandon", "review-input"))
+    land.add_argument("--approval", help="Detached fresh-context Ed25519 signature in hex")
     land.add_argument("receipt")
     land.add_argument("--target", default="main")
     land.add_argument("--wait", type=int, default=60, help="Seconds to poll pending checks")
@@ -420,7 +421,7 @@ def main():
         if args.command == "landing":
             from .landing import landing, Refusal
             try:
-                emit(landing(platform, args.receipt, args.action, args.target, wait=args.wait))
+                emit(landing(platform, args.receipt, args.action, args.target, wait=args.wait, approval=args.approval))
             except Refusal as exc:
                 emit({"refused": str(exc)})
                 raise SystemExit(1) from None

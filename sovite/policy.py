@@ -267,17 +267,17 @@ SCHEMA = {
 # can declare local development coordinators.
 BUNDLE_HARNESS = copy.deepcopy(DEFINITIONS["harnesses"])
 BUNDLE_HARNESS["properties"]["kind"]["enum"].extend(COORDINATORS)
-LANDING = obj(["repository", "origin", "target"], {
+LANDING = obj(["repository", "attempt_branches", "target"], {
     "repository": {"type": "string", "maxLength": 256,
-                   "pattern": r"^(forgejo|github):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\n)"},
-    "origin": {"type": "string", "maxLength": 256,
-               "pattern": r"^https://[a-zA-Z0-9.-]+(:[0-9]+)?$(?!\n)"},
+                   "pattern": r"^(forgejo|github|local):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\n)"},
+    "attempt_branches": {"const": "session/*"},
+    "admit_real": {"type": "boolean"},
+    "review_key": {"type": "string", "pattern": r"^[0-9a-f]{64}$(?!\n)"},
     "target": ID,
     "reviewer": {"type": "string", "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$(?!\n)"},
     "required_checks": {**REFS, "items": REF_TEXT},
     "excluded_paths": {**REFS, "items": REF_TEXT},
     "allow_workflows": {"type": "boolean"},
-    "accept_forgejo_release_authority": {"const": "write-repository-spans-files-prs-and-releases"},
 })
 BUNDLE_HARNESS["properties"]["repository"] = obj(["id", "mirror_root", "branch", "allowed_areas"], {
     "landing": LANDING,
@@ -364,7 +364,11 @@ def _endpoint(value: str, label: str, *, local: bool) -> None:
 def check_coordinator(mode, harness):
     if mode != "development":
         raise PolicyError("coordinator_development_only", "Coordinator sessions require development mode.")
-    if harness.get("repository", {}).get("synthetic") is not True:
+    repo = harness.get("repository", {})
+    grant = repo.get("landing", {})
+    admitted = (repo.get("synthetic") is False and grant.get("admit_real") is True
+                and grant.get("repository", "").startswith(("github:", "forgejo:")))
+    if repo.get("synthetic") is not True and not admitted:
         raise PolicyError("coordinator_synthetic_only", "Coordinator sessions require a declared synthetic repository.")
 
 

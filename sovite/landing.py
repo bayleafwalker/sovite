@@ -8,15 +8,17 @@ import tempfile
 import time
 from pathlib import Path
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sqlalchemy import select
 
 from . import policy, results
 from .db import AuditEvent, Job, digest
-from .landing_forge import Forge, Refusal, make_forge
-from .repository_sessions import _area, _canonical_json, _git, _run_git
+from .landing_forge import Refusal, make_port
+from .repository_sessions import _area, _canonical_json, _git, _run_git, _safe_path
 from .service import PlatformError
 
-STEPS = ("push", "pull", "verify", "merge")
+STEPS = ("publish", "pull", "status", "merge")
 WORKFLOWS = (".github/workflows", ".forgejo/workflows", ".gitea/workflows")
 
 
@@ -34,15 +36,16 @@ def authority(platform, session, job, target):
     require(harness["kind"] in policy.COORDINATORS, "not_coordinator")
     repo = harness["repository"]
     require(recipe["mode"] == "development", "coordinator_development_only")
-    require(repo.get("synthetic") is True, "coordinator_synthetic_only")
+    try:
+        policy.check_coordinator(recipe["mode"], harness)
+    except policy.PolicyError as exc:
+        raise Refusal(exc.code) from None
     require(harness == job.resolved["harness"], "authority_changed")
     grant = repo.get("landing")
     require(grant, "landing_not_granted")
     require(target == grant["target"] == repo["branch"] == "main", "target_denied")
-    if grant["repository"].startswith("forgejo:"):
-        require(grant.get("accept_forgejo_release_authority") ==
-                "write-repository-spans-files-prs-and-releases", "forgejo_gap_not_accepted")
-    require(grant.get("reviewer"), "review_condition_missing")
+    require(grant.get("attempt_branches") == "session/*", "branch_denied")
+    require(grant.get("reviewer") and grant.get("review_key"), "review_condition_missing")
     require(grant.get("required_checks"), "checks_missing")
     require(results._projection(job)["status"] == "available", "candidate_unavailable")
     release = session.scalars(select(AuditEvent).where(
@@ -81,10 +84,13 @@ def candidate(platform, job, repo):
                       target=repo["branch"], branch=record["branch"], base=base, head=head)
 
 
-def prepare(forge: Forge, path, repo, binding, data):
+def prepare(path, repo, binding, data):
     base, head = binding["base"], binding["head"]
     _git("init", "--bare", "--object-format=sha1", str(path))
-    current = forge.fetch(path, binding["target"])
+    mirror = _safe_path(repo["mirror_root"], "mirror")
+    require(_git("rev-parse", "--is-bare-repository", cwd=mirror).strip() == b"true")
+    _git("fetch", "--no-tags", str(mirror), "refs/heads/main", cwd=path)
+    current = _git("rev-parse", "FETCH_HEAD", cwd=path).decode().strip()
     require(re.fullmatch("[a-f0-9]{40}", current), "forge_unavailable")
     require(_run_git("merge-base", "--is-ancestor", base, current, cwd=path)[0] == 0, "rebase_needed")
     bundle = path.parent / "candidate.bundle"
@@ -111,7 +117,9 @@ def prepare(forge: Forge, path, repo, binding, data):
     for name in changes.decode().split("\0"):
         if name:
             require(any(name == p or name.startswith(p + "/") for p in repo["allowed_areas"])
-                    and not any(name == p or name.startswith(p + "/") for p in excluded), "path_excluded")
+                    and not any(name.casefold() == p.casefold()
+                                or name.casefold().startswith(p.casefold() + "/")
+                                or p.casefold().startswith(name.casefold() + "/") for p in excluded), "path_excluded")
     return current
 
 
@@ -135,7 +143,10 @@ def replay(events, binding):
             require(pending and pending["step"] == step and event["intent"] == pending["sequence"],
                     "history_invalid")
             pending = None
-            if event["outcome"] == "ok":
+            if event["outcome"] == "refused":
+                require(position == len(events) - 1, "history_invalid")
+                return "refused", number, None
+            if event["outcome"] == "succeeded":
                 if step == "abandon":
                     require(position == len(events) - 1, "history_invalid")
                     return "abandoned", number, None
@@ -143,39 +154,72 @@ def replay(events, binding):
                     number = event["number"]
                     require(type(number) is int and number > 0, "history_invalid")
                 index += 1
+            elif step == "merge" and event["outcome"] == "failed":
+                index = STEPS.index("status")
     return (STEPS[index] if index < len(STEPS) else "merged"), number, pending
 
 
-def perform(forge: Forge, step, number, repo, binding, data, abandon):
-    branch, head, target = (binding[k] for k in ("branch", "head", "target"))
-    grant = repo["landing"]
+def exclusive(session, job_id, binding):
+    # Under the audit lock, an unfinished attempt owns this repository across
+    # polls and process restarts. A different job cannot take over its effects.
+    latest = {}
+    for event in session.scalars(select(AuditEvent).where(
+            AuditEvent.action.in_(("landing.intent", "landing.receipt")),
+            AuditEvent.target != job_id).order_by(AuditEvent.sequence)):
+        if event.detail["binding"]["repository"].casefold() == binding["repository"].casefold():
+            latest[event.target] = event.detail
+    for event in latest.values():
+        require(event.get("outcome") == "refused" or
+                (event.get("outcome") == "succeeded" and event["step"] in ("merge", "abandon")),
+                "repository_busy")
+
+
+def review_input(binding):
+    return _canonical_json(dict(statement="sovite/fresh-context-approval/v1", binding=binding))
+
+
+def review(grant, binding, approval):
+    require(approval, "review_missing")
+    try:
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(grant["review_key"]))
+        key.verify(bytes.fromhex(approval), review_input(binding))
+    except (InvalidSignature, ValueError, TypeError):
+        raise Refusal("review_invalid") from None
+
+
+def perform(port, step, number, repo, binding, data, approval):
     if step == "abandon":
-        return {}
-    if number:
-        require(forge.pull(branch, head, target, create=False) == number, "pull_changed")
-        if forge.merged(number, head):
-            require(step == "merge", "unexpected_merge")
-            return {"number": number, "reconciled": True}
-    require(not abandon, "interrupted")
+        return dict(outcome="succeeded")
     with tempfile.TemporaryDirectory(prefix="sovite-land-") as root:
         path = Path(root) / "git"
-        current = prepare(forge, path, repo, binding, data)
-        if step == "pull":
-            return {"main": current, "number": forge.pull(branch, head, target, create=True)}
-        if step == "push":
-            forge.push(path, branch, head)
-            return {"main": current}
-        forge.verify(number, head, target, grant["required_checks"], grant["reviewer"])
+        current = prepare(path, repo, binding, data)
         if step == "merge":
-            forge.merge(number, head)
-            require(forge.merged(number, head), "merge_unconfirmed")
-        return {"main": current, "number": number, "checks": grant["required_checks"],
-                "reviewer": grant["reviewer"]}
+            review(repo["landing"], binding, approval)
+        answer = port.execute(step, binding, path, current)
+    if answer["outcome"] != "succeeded":
+        return answer
+    if step != "publish":
+        if not answer.get("number") or (number and answer["number"] != number):
+            return dict(outcome="unknown", reason_code="pull_changed")
+        if answer.get("state") != ("merged" if step == "merge" else "open"):
+            return dict(outcome="unknown", reason_code="unexpected_pull_state")
+    if step == "status":
+        checks = answer.get("checks")
+        if checks != "success":
+            code = {"pending": "checks_pending", "failed": "checks_failed"}.get(checks, "checks_missing")
+            answer.update(outcome="unfinished", reason_code=code)
+        else:
+            try:
+                review(repo["landing"], binding, approval)
+            except Refusal as exc:
+                answer.update(outcome="unfinished", reason_code=str(exc))
+            else:
+                answer.update(approval=approval, reviewer=repo["landing"]["reviewer"])
+    return answer
 
 
-def landing(platform, receipt, action, target="main", *, wait=0):
-    """Retry unresolved intents against live forge state, never a caller receipt."""
-    require(action in ("run", "abandon", "status"), "invalid_action")
+def landing(platform, receipt, action, target="main", *, wait=0, approval=None):
+    require(action in ("run", "abandon", "status", "review-input"), "invalid_action")
     db = platform.db
     require(db.verify_audit()["valid"], "history_invalid")
     with db.sessions() as session:
@@ -190,49 +234,57 @@ def landing(platform, receipt, action, target="main", *, wait=0):
             return {"state": state, "history": events}
         repo = authority(platform, session, job, target)
     data, binding = candidate(platform, job, repo)
-    forge = make_forge(repo["landing"])
+    if action == "review-input":
+        return {"message": review_input(binding).decode()}
+    port = make_port(repo)
     deadline = time.monotonic() + wait
     while True:
         with db.sessions.begin() as session:
             db.authority_lock(session)
             events = history(session, job.id)
             step, number, pending = replay(events, binding)
+            if step == "refused":
+                raise Refusal(events[-1]["reason_code"])
             if step in ("merged", "abandoned"):
                 return {"state": step, "number": number}
-            # A failed merge response may mean a lost acknowledgement. On
-            # abandon, resolve it read-only before declaring the run abandoned.
-            uncertain = (step == "merge" and events[-1]["step"] == "merge"
-                         and events[-1].get("outcome") != "interrupted")
+            if not events:
+                exclusive(session, job.id, binding)
+            if step == "merge":
+                verified = next(e for e in reversed(events) if e["step"] == "status"
+                                and e.get("outcome") == "succeeded")
+                require(verified["checks"] == "success" and verified["number"] == number, "history_invalid")
+                approval = verified["approval"]
+                if action == "abandon" and events[-1]["step"] == "merge":
+                    raise Refusal("merge_unresolved")
             if pending:
                 step, intent = pending["step"], pending["sequence"]
             else:
-                if action == "abandon" and not uncertain:
+                if action == "abandon":
                     step = "abandon"
                 intent = db.audit(session, "operator", "landing.intent", job.id,
                                   {"binding": binding, "step": step}).sequence
-        # Commit the intent before the effect. Serialize concurrent resumes and
-        # policy revocation with each individual effect, never across polling.
         with db.sessions.begin() as session:
             db.authority_lock(session)
             if history(session, job.id)[-1]["sequence"] != intent:
                 continue
-            outcome, detail = "ok", {}
             try:
                 current_job = session.get(Job, job.id)
                 require(authority(platform, session, current_job, target) == repo
                         and current_job.artifact_sha256 == binding["artifact"], "authority_changed")
-                if action == "abandon" and step in ("push", "pull", "verify"):
+                if action == "abandon" and step != "abandon":
                     raise Refusal("interrupted")
-                detail = perform(forge, step, number, repo, binding, data, action == "abandon")
+                detail = perform(port, step, number, repo, binding, data, approval)
             except Refusal as exc:
-                outcome = str(exc)
-            except (KeyError, ValueError, TypeError, AttributeError):
-                outcome = "invalid_evidence"
+                detail = dict(outcome="unfinished", reason_code=str(exc))
             except Exception:
-                outcome = "landing_unavailable"
+                detail = dict(outcome="unknown", reason_code="landing_unavailable")
+            outcome = detail["outcome"]
+            reason = detail.get("reason_code") or outcome
+            if outcome != "succeeded":
+                detail["reason_code"] = reason
             db.audit(session, "operator", "landing.receipt", job.id,
-                     dict(binding=binding, step=step, intent=intent, outcome=outcome, **detail))
-        if outcome == "checks_pending" and time.monotonic() < deadline:
+                     dict(binding=binding, step=step, intent=intent, **detail))
+        if outcome == "unfinished" and reason == "checks_pending" and time.monotonic() < deadline:
             time.sleep(min(5, max(0, deadline - time.monotonic())))
-        elif outcome != "ok" and not (action == "abandon" and outcome == "interrupted"):
-            raise Refusal(outcome)
+        elif outcome != "succeeded" and not (action == "abandon" and reason == "interrupted"):
+            raise Refusal(reason)
