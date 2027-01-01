@@ -128,3 +128,58 @@ def test_postgres_malformed_active_epoch_never_current(pg, monkeypatch):
     with pytest.raises(owner.CollectionOwnerError) as error:
         owner.currentness(pg, session_id="session", credential=agent())
     assert error.value.status == 503
+
+
+def test_verified_owner_excludes_writer_and_resumes_after_restart(pg):
+    """Independent pools and backend PIDs, including an ordinary audit writer."""
+    import time
+    from queue import Queue
+    from sovite.audit_window import PAGE, status
+    from sovite.collection_transaction import owner_transaction
+    from sovite.db import MetadataRow
+
+    def open_db():
+        return Database(pg.engine.url.render_as_string(hide_password=False), schema=pg.schema)
+
+    peers = [open_db() for _ in range(4)]
+    writer_pid = Queue()
+
+    def append():
+        db = peers[0]
+        with db.sessions.begin() as session:
+            writer_pid.put(session.scalar(text("select pg_backend_pid()")))
+            return db.audit(session, "remote", "pull", "idle").sequence
+
+    def race(db):
+        barrier.wait(timeout=10)
+        with owner_transaction(db) as session:
+            number = db.audit(session, "worker", "event", "job").sequence
+        assert status(db)["valid"]
+        return number
+
+    try:
+        with pg.sessions.begin() as session:
+            for _ in range(PAGE + 1):
+                pg.audit(session, "seed", "event", "job")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            with owner_transaction(pg) as session:
+                writer = pool.submit(append)
+                pid = writer_pid.get(timeout=5)
+                deadline = time.monotonic() + 5
+                while not session.scalar(text("select pg_backend_pid() = ANY(pg_blocking_pids(:pid))"),
+                                         {"pid": pid}):
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                assert status(peers[1])["valid"]
+                assert pg.audit(session, "owner", "act", "job").sequence == PAGE + 2
+            assert writer.result(timeout=5) == PAGE + 3
+            pg.engine.dispose()
+            assert status(peers[2])["checked_through"] == 1
+            barrier = Barrier(4)
+            assert sorted(pool.map(race, peers)) == list(range(PAGE + 4, PAGE + 8))
+        with pg.sessions() as session:
+            assert session.get(MetadataRow, "audit_head").value["sequence"] == PAGE + 7
+        assert pg.verify_audit()["valid"]
+    finally:
+        for db in peers:
+            db.engine.dispose()
