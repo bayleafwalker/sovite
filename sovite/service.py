@@ -756,5 +756,6 @@ def job_dict(row: Job, detail: bool = False) -> dict[str, Any]:
     result = {name: getattr(row, name) for name in fields}
     result["artifact_available"] = bool(row.artifact_key)
     if detail:
+        result["artifact_sha256"] = row.artifact_sha256
         result["task"], result["resolved"] = row.task, row.resolved
     return result

@@ -292,7 +292,23 @@ def main():
     try:
         if args.command == "ops":
             from .operations_cli import execute
-            emit(execute(args))
+            value = execute(args)
+            if args.ops_action == "submit":
+                if args.json:
+                    emit(value)
+                else:
+                    print(value["id"])
+            elif args.ops_action == "result":
+                if args.output:
+                    from .operations_cli import write_output
+                    write_output(args.output, value, overwrite=args.overwrite)
+                else:
+                    sys.stdout.buffer.write(value)
+            else:
+                emit(value)
+                if args.ops_action == "wait":
+                    from .operations_cli import wait_exit_code
+                    raise SystemExit(wait_exit_code(value))
             return
         if args.command == "provision-plan":
             from .provisioning import plan_bundle
@@ -490,6 +506,10 @@ def main():
             print(str(exc), file=sys.stderr)
         else:
             print(f"Operation failed ({type(exc).__name__}); inspect private operational state.", file=sys.stderr)
+        if args.command == "ops" and args.ops_action == "wait":
+            # Exit 1 means the job failed; a wait that could not run must not say that.
+            from .operations_cli import WAIT_UNCERTAIN
+            raise SystemExit(WAIT_UNCERTAIN) from None
         raise SystemExit(1) from None
 
 
