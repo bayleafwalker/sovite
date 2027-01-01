@@ -199,23 +199,61 @@ def test_codex_profile_lock_and_concurrent_rotation_are_preserved(monkeypatch, t
     assert source.read_bytes() == auth_bytes("external", "external")
 
 
-def test_claude_uses_only_explicit_subscription_token_and_no_tools(monkeypatch):
+@pytest.fixture
+def claude_cli(monkeypatch, tmp_path):
     monkeypatch.setenv("TEST_CLAUDE_TOKEN", "EXPLICIT-OAUTH")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "AMBIENT-API")
-    seen = []
-    async def fake(self, command, *, cwd, env, prompt, capture=True):
-        assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "EXPLICIT-OAUTH"
-        assert "ANTHROPIC_API_KEY" not in env
-        assert command[command.index("--model") + 1] == "claude-sonnet-5"
-        assert command[command.index("--tools") + 1] == ""
-        assert "--bare" in command and "--strict-mcp-config" in command
-        assert command[command.index("--mcp-config") + 1] == '{"mcpServers":{}}'
-        seen.append(Path(env["HOME"]))
-        return b'{"type":"result","subtype":"success","is_error":false,"result":"answer"}'
-    monkeypatch.setattr(AdapterRunner, "native_process", fake)
-    result = asyncio.run(AdapterRunner().run_native(recipe("claude-subscription"), "task", "job"))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "AMBIENT-OAUTH")
+    monkeypatch.setenv("CLAUDE_CODE_SIMPLE", "1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    attempts = []
+
+    def install(body):
+        async def fake(self, command, *, cwd, env, prompt, capture=True):
+            assert prompt == "task"
+            assert cwd != tmp_path and cwd.is_dir()
+            home = cwd / "home"
+            assert home.is_dir()
+            assert env == {
+                "PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C.UTF-8",
+                "TMPDIR": str(cwd), "CLAUDE_CODE_TMPDIR": str(cwd),
+                "GIT_CEILING_DIRECTORIES": str(cwd.parent),
+                "CLAUDE_CONFIG_DIR": str(cwd / "claude-config"),
+                "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
+                "XDG_STATE_HOME": str(home / "state"), "XDG_CACHE_HOME": str(home / "cache"),
+                "CLAUDE_CODE_OAUTH_TOKEN": "EXPLICIT-OAUTH",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "1",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            }
+            # Bare mode rejects OAuth even when the token is present.
+            assert "--bare" not in command
+            assert command == [
+                "claude", "--print", "--safe-mode", "--restricted", "--disable-slash-commands",
+                "--output-format", "json", "--model", "claude-sonnet-5", "--tools", "",
+                "--disallowedTools", "mcp__*", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                "--setting-sources", "", "--no-session-persistence", "--system-prompt-snapshot", "off",
+                "--system-prompt", "Answer only.",
+            ]
+            attempts.append(cwd)
+            return body
+
+        monkeypatch.setattr(AdapterRunner, "native_process", fake)
+        request = recipe("claude-subscription")
+        request["agent"]["instructions"] = "Answer only."
+        return request
+
+    yield install
+    assert len(attempts) == 1
+    assert not attempts[0].exists()
+
+
+def test_claude_uses_only_explicit_subscription_token_and_no_tools(claude_cli):
+    request = claude_cli(b'{"type":"result","subtype":"success","is_error":false,"result":"answer"}')
+    result = asyncio.run(AdapterRunner().run_native(request, "task", "job"))
     assert result["answer"] == "answer"
-    assert all(not path.exists() for path in seen)
 
 
 def test_claude_does_not_use_ambient_oauth_or_api_auth(monkeypatch):
@@ -229,13 +267,10 @@ def test_claude_does_not_use_ambient_oauth_or_api_auth(monkeypatch):
 @pytest.mark.parametrize("body", [b"not json", b'{"subtype":"error","result":"private"}',
                                    b'{"subtype":"success","is_error":true,"result":"private"}',
                                    b'{"subtype":"success","result":""}'])
-def test_claude_rejects_error_or_empty_results(monkeypatch, body):
-    monkeypatch.setenv("TEST_CLAUDE_TOKEN", "explicit")
-    async def fake(self, *args, **kwargs):
-        return body
-    monkeypatch.setattr(AdapterRunner, "native_process", fake)
+def test_claude_rejects_error_or_empty_results(claude_cli, body):
+    request = claude_cli(body)
     with pytest.raises(RuntimeFailure):
-        asyncio.run(AdapterRunner().run_native(recipe("claude-subscription"), "task", "job"))
+        asyncio.run(AdapterRunner().run_native(request, "task", "job"))
 
 
 def test_native_opencode_uses_go_provider_and_explicit_tool_denial(monkeypatch):

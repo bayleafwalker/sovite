@@ -880,12 +880,17 @@ class AdapterRunner:
         with tempfile.TemporaryDirectory(prefix="sovite-native-") as directory:
             work = Path(directory)
             env = self.native_environment(work, work / "home")
+            # --bare (CLAUDE_CODE_SIMPLE) ignores subscription OAuth. Safe mode
+            # disables customizations while restricted mode also blocks plugin LSP.
             env.update(CLAUDE_CODE_OAUTH_TOKEN=token, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
-                       CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST="1")
-            command = [harness.get("executable", "claude"), "--print", "--bare", "--output-format", "json",
+                       CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1",
+                       GIT_CEILING_DIRECTORIES=str(work.parent),
+                       CLAUDE_CODE_TMPDIR=str(work), CLAUDE_CONFIG_DIR=str(work / "claude-config"))
+            command = [harness.get("executable", "claude"), "--print", "--safe-mode", "--restricted",
+                       "--disable-slash-commands", "--output-format", "json",
                        "--model", model["model"], "--tools", "", "--disallowedTools", "mcp__*",
                        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                       "--setting-sources", "", "--no-session-persistence",
+                       "--setting-sources", "", "--no-session-persistence", "--system-prompt-snapshot", "off",
                        "--system-prompt", recipe["agent"].get("instructions", "")]
             raw = await self.native_process(command, cwd=work, env=env, prompt=task)
             try:
