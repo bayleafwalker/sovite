@@ -60,11 +60,31 @@ def post(body):
         return response.status_code, document if isinstance(document, dict) else {}
 
 
-def reason(value, fallback):
-    return value if isinstance(value, str) and re.fullmatch("[a-z][a-z0-9_-]{0,95}", value) else fallback
+# Never persist arbitrary strings from the wire, even syntactically valid tokens.
+CANDIDATE_ERRORS = frozenset("""
+base-not-recent rebase-needed path-excluded submodule-not-allowed candidate-not-linear
+candidate-too-large commit-too-large name-too-long path-too-long tree-too-deep
+too-many-entries too-many-changed-paths empty-directory names-collide ci-skip-marker
+candidate-empty commit-not-acceptable tree-not-acceptable objects-not-acceptable objects-incomplete
+""".split())
+REASONS = CANDIDATE_ERRORS.union("""
+repository-unregistered landing-not-granted project-suspended landing-not-configured
+context-no-longer-active branch-not-an-attempt-branch branch-is-target-or-default
+branch-exists branch-protected landing-owned-by-another not-published head-sha-mismatch
+pull-request-not-opened-here pull-request-changed review-missing provider-credential-refused
+pull-request-missing pull-request-closed pull-request-target-mismatch push-rejected
+pull-request-merged-elsewhere pull-request-not-open pull-request-draft
+pull-request-not-mergeable checks-missing checks-not-successful forge-merge-refused
+forge-refused provider-not-configured forge-read-failed forge-unreachable forge-outcome-unknown
+broker-fault merged-into-another-branch target-moved-at-merge merge-base-unverified
+delegation-capability-excluded delegation-target-excluded
+""".split())
 
 
 class Broker:
+    def __init__(self, checks=()):
+        self.checks = checks
+
     def execute(self, operation, binding, path, current):
         request = {key: binding[key] for key in ("repository", "branch", "head")}
         request["operation"] = operation
@@ -78,21 +98,27 @@ class Broker:
         errors = {400: "request-invalid", 401: "unauthenticated",
                   403: "request-denied", 409: "provider-not-configured"}
         if code in errors:
-            return dict(outcome="refused", reason_code=reason(result.get("reason_code"), errors[code]))
+            return dict(outcome="refused", reason_code=errors[code])
         if code != 200 or any(result.get(k) != v for k, v in request.items()):
             return dict(outcome="unknown", reason_code="unbound-answer")
-        outcome = result["outcome"]
+        outcome = result.get("outcome")
         if outcome not in ("succeeded", "refused", "failed", "unfinished", "unknown"):
             return dict(outcome="unknown", reason_code="invalid-outcome")
-        answer = dict(outcome=outcome, reason_code=reason(result.get("reason_code"), None))
-        if re.fullmatch(r"lnd_[a-zA-Z0-9_-]{1,80}", str(result.get("landing_id"))):
-            answer["landing_id"] = result["landing_id"]
-        if type(result.get("repeated")) is bool:
-            answer["repeated"] = result["repeated"]
-        if outcome != "succeeded":
-            return answer
-        if not {"landing_id", "repeated"} <= answer.keys():
+        reason = result.get("reason_code")
+        answer = dict(outcome=outcome, reason_code=reason if reason in REASONS else None)
+        identifier = result.get("landing_id")
+        if not (isinstance(identifier, str) and re.fullmatch(r"lnd_[a-zA-Z0-9_-]{1,80}", identifier)
+                and type(result.get("repeated")) is bool):
             return dict(outcome="unknown", reason_code="invalid-answer")
+        answer.update(landing_id=hashlib.sha256(identifier.encode()).hexdigest(), repeated=result["repeated"])
+        if "required_checks" in result:
+            checks = result["required_checks"]
+            answer["checks_match"] = (isinstance(checks, list) and all(isinstance(c, str) for c in checks)
+                                      and sorted(checks) == sorted(self.checks))
+        for key in ("target_seen", "merged_onto"):
+            if key in result:
+                value = result[key]
+                answer[key] = value if isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) else None
         if type(result.get("pull_request")) is int and result["pull_request"] > 0:
             answer["number"] = result["pull_request"]
         if result.get("state") in ("open", "closed", "merged"):
@@ -170,9 +196,16 @@ class Local:
             commit = _git("-c", "user.name=Sovite", "-c", "user.email=local@example.invalid",
                           "commit-tree", tree, "-p", current, "-p", head, "-m", attempt,
                           cwd=self.root).decode().strip()
-            self.transaction(f"verify {branch} {head}", f"verify {pull} {head}",
-                             *(f"verify {ref} {head}" for ref in refs),
-                             f"update refs/heads/main {commit} {current}", f"create {merged} {commit}")
+            try:
+                self.transaction(f"verify {branch} {head}", f"verify {pull} {head}",
+                                 *(f"verify {ref} {head}" for ref in refs),
+                                 f"update refs/heads/main {commit} {current}", f"create {merged} {commit}")
+            except subprocess.CalledProcessError:
+                # The atomic transaction was rejected. A lost acknowledgement
+                # (timeout or interruption) instead requires a marker read.
+                if self.read(merged):
+                    raise
+                raise Refusal("refs_changed") from None
             return dict(answer, state="merged", merge_commit=commit)
         return answer
 
@@ -182,4 +215,4 @@ def make_port(repo) -> LandingPort:
         if repo.get("synthetic") is not True:
             raise Refusal("coordinator_synthetic_only")
         return Local(repo)
-    return Broker()
+    return Broker(repo["landing"]["required_checks"])

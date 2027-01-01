@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import fcntl
+import os
+import pwd
+from contextlib import contextmanager
+from dataclasses import dataclass
 import re
 import tempfile
 import time
@@ -14,7 +19,7 @@ from sqlalchemy import select
 
 from . import policy, results
 from .db import AuditEvent, Job, digest
-from .landing_forge import Refusal, make_port, mirror_view
+from .landing_forge import CANDIDATE_ERRORS, Refusal, make_port, mirror_view
 from .repository_sessions import _canonical_json, _git, _run_git
 from .service import PlatformError
 
@@ -123,57 +128,6 @@ def prepare(path, repo, binding, data):
     return current
 
 
-def history(session, job_id):
-    events = session.scalars(select(AuditEvent).where(
-        AuditEvent.target == job_id, AuditEvent.action.in_(("landing.intent", "landing.receipt"))
-    ).order_by(AuditEvent.sequence))
-    return [dict(sequence=e.sequence, time=e.created_at, kind=e.action, **e.detail) for e in events]
-
-
-def replay(events, binding):
-    index, number, pending = 0, None, None
-    for position, event in enumerate(events):
-        require(event["binding"] == binding and index < len(STEPS), "history_invalid")
-        step = event["step"]
-        require(step in (STEPS[index], "abandon"), "history_invalid")
-        if event["kind"] == "landing.intent":
-            require(pending is None, "history_invalid")
-            pending = event
-        else:
-            require(pending and pending["step"] == step and event["intent"] == pending["sequence"],
-                    "history_invalid")
-            pending = None
-            if event["outcome"] == "refused":
-                require(position == len(events) - 1, "history_invalid")
-                return "refused", number, None
-            if event["outcome"] == "succeeded":
-                if step == "abandon":
-                    require(position == len(events) - 1, "history_invalid")
-                    return "abandoned", number, None
-                if step == "pull":
-                    number = event["number"]
-                    require(type(number) is int and number > 0, "history_invalid")
-                index += 1
-            elif step == "merge" and event["outcome"] == "failed":
-                index = STEPS.index("status")
-    return (STEPS[index] if index < len(STEPS) else "merged"), number, pending
-
-
-def exclusive(session, job_id, binding):
-    # Under the audit lock, an unfinished attempt owns this repository across
-    # polls and process restarts. A different job cannot take over its effects.
-    latest = {}
-    for event in session.scalars(select(AuditEvent).where(
-            AuditEvent.action.in_(("landing.intent", "landing.receipt")),
-            AuditEvent.target != job_id).order_by(AuditEvent.sequence)):
-        if event.detail["binding"]["repository"].casefold() == binding["repository"].casefold():
-            latest[event.target] = event.detail
-    for event in latest.values():
-        require(event.get("outcome") == "refused" or
-                (event.get("outcome") == "succeeded" and event["step"] in ("merge", "abandon")),
-                "repository_busy")
-
-
 def review_input(binding):
     return _canonical_json(dict(statement="sovite/fresh-context-approval/v1", binding=binding))
 
@@ -187,127 +141,308 @@ def review(grant, binding, approval):
         raise Refusal("review_invalid") from None
 
 
-def perform(port, step, number, repo, binding, data, approval):
-    with tempfile.TemporaryDirectory(prefix="sovite-land-") as root:
-        path = Path(root) / "git"
-        current = prepare(path, repo, binding, data)
-        if step == "merge":
-            review(repo["landing"], binding, approval)
-        answer = port.execute(step, binding, path, current)
-    if answer["outcome"] != "succeeded":
-        return answer
-    if step != "publish":
-        if not answer.get("number") or (number and answer["number"] != number):
-            return dict(outcome="unknown", reason_code="pull_changed")
-        if answer.get("state") != ("merged" if step == "merge" else "open"):
-            return dict(outcome="unknown", reason_code="unexpected_pull_state")
-    if step == "status":
-        checks = answer.get("checks")
-        if checks != "success":
-            code = {"pending": "checks_pending", "failed": "checks_failed"}.get(checks, "checks_missing")
-            answer.update(outcome="unfinished", reason_code=code)
-        else:
-            try:
-                review(repo["landing"], binding, approval)
-            except Refusal as exc:
-                answer.update(outcome="unfinished", reason_code=str(exc))
-            else:
-                answer.update(approval=approval, reviewer=repo["landing"]["reviewer"])
-    return answer
+TERMINAL = {"merged", "merged_elsewhere", "merged_by_other", "closed", "still_open",
+            "abandoned", "refused"}
+OBSERVATIONS = TERMINAL - {"abandoned", "refused"}
+INTRINSIC = CANDIDATE_ERRORS | {"candidate_invalid", "credential_scan_required",
+                                "candidate_too_large", "path_excluded", "rebase_needed"}
+JOURNAL = ("landing.intent", "landing.invoke", "landing.receipt")
 
 
-def abandon(db, job_id):
-    """Stop locally even after revocation or artifact expiry. Never retry a write."""
-    with db.sessions.begin() as session:
-        db.authority_lock(session)
-        events = history(session, job_id)
-        require(events, "not_started")
-        binding = events[0]["binding"]
-        step, number, pending = replay(events, binding)
-        if step in ("merged", "abandoned", "refused"):
-            return {"state": step, "number": number}
-        if step == "merge" and events[-1]["step"] == "merge":
-            raise Refusal("merge_unresolved", "unknown")
-        if pending:
-            db.audit(session, "operator", "landing.receipt", job_id,
-                     dict(binding=binding, step=step, intent=pending["sequence"],
-                          outcome="unknown", reason_code="interrupted"))
-        intent = db.audit(session, "operator", "landing.intent", job_id,
-                          dict(binding=binding, step="abandon"))
-        db.audit(session, "operator", "landing.receipt", job_id,
-                 dict(binding=binding, step="abandon", intent=intent.sequence, outcome="succeeded"))
-        return {"state": "abandoned", "number": number}
+@dataclass
+class Progress:
+    state: str = "publish"
+    number: int | None = None
+    landing_id: str | None = None
+    pending: dict | None = None
+    invoked: bool = False
+    current: str | None = None
+
+    @property
+    def unresolved(self):
+        return self.state == "unresolved" or (
+            self.invoked and self.pending and self.pending["step"] == "merge")
 
 
-def landing(platform, receipt, action, target="main", *, wait=0, approval=None):
-    require(action in ("run", "abandon", "status", "review-input"), "invalid_action")
+def history(session, job_id):
+    events = session.scalars(select(AuditEvent).where(
+        AuditEvent.target == job_id, AuditEvent.action.in_(JOURNAL)
+    ).order_by(AuditEvent.sequence))
+    return [dict(sequence=e.sequence, time=e.created_at, actor=e.actor, kind=e.action, **e.detail)
+            for e in events]
+
+
+def replay(events, binding):
+    progress = Progress()
+    for event in events:
+        step = event["step"]
+        require(event["binding"] == binding and progress.state not in TERMINAL, "history_invalid")
+        if event["kind"] == "landing.intent":
+            allowed = {
+                "publish": {"publish", "abandon"}, "pull": {"pull", "abandon"},
+                "status": {"status", "abandon"}, "ready": {"status", "merge", "abandon"},
+                "unresolved": {"status", "resolve"}, "operator_required": {"resolve"},
+            }
+            require(not progress.pending and step in allowed[progress.state], "history_invalid")
+            progress.pending = event
+            continue
+        require(progress.pending and progress.pending["step"] == step
+                and event["intent"] == progress.pending["sequence"], "history_invalid")
+        if event["kind"] == "landing.invoke":
+            require(not progress.invoked and step in STEPS, "history_invalid")
+            progress.invoked = True
+            if step == "merge":
+                progress.current = event["current"]
+            continue
+        require(event["invoked"] == progress.invoked, "history_invalid")
+        if step == "publish" and event["outcome"] == "succeeded":
+            progress.landing_id = event.get("landing_id")
+        if step == "pull" and event["outcome"] == "succeeded":
+            progress.number = event["number"]
+            require(type(progress.number) is int and progress.number > 0, "history_invalid")
+        progress.state = event["next"]
+        progress.pending = None
+        progress.invoked = False
+    return progress
+
+
+def exclusive(session, job_id, binding):
+    latest = {}
+    for event in session.scalars(select(AuditEvent).where(
+            AuditEvent.action.in_(JOURNAL), AuditEvent.target != job_id).order_by(AuditEvent.sequence)):
+        if event.detail["binding"]["repository"].casefold() == binding["repository"].casefold():
+            latest[event.target] = event.detail
+    for event in latest.values():
+        require(event.get("next") in TERMINAL, "repository_busy")
+
+
+@contextmanager
+def owner_lock(platform, job_id):
+    # One integration owner. Serialize this attempt across CLI processes, even
+    # during I/O. Kernel releases the lock on exit, including a process crash.
+    root = Path(platform.settings.artifact_path) / ".landing-locks"
+    root.mkdir(exist_ok=True, parents=True)
+    with (root / digest(job_id)).open("a") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("landing_busy", "unfinished") from None
+        yield
+
+
+def receipt(db, session, actor, job_id, intent, invoked, state, outcome, reason=None, **answer):
+    db.audit(session, actor, "landing.receipt", job_id,
+             dict(binding=intent["binding"], step=intent["step"], intent=intent["sequence"],
+                  invoked=invoked, next=state, outcome=outcome, reason_code=reason, **answer))
+
+
+def interrupt(db, session, actor, job_id, progress):
+    if progress.pending:
+        state = "unresolved" if progress.unresolved else progress.state
+        receipt(db, session, actor, job_id, progress.pending, progress.invoked,
+                state, "unknown" if progress.invoked else "unfinished", "interrupted")
+        progress.state = state
+        progress.pending = None
+        progress.invoked = False
+
+
+def decide(progress, step, answer, grant, binding, approval, current):
+    """Return next state, public outcome and reason. Only bound evidence settles a send."""
+    outcome, reason = answer["outcome"], answer.get("reason_code")
+    uncertain = progress.state == "unresolved" or step == "merge"
+    retry = "unresolved" if uncertain else step
+
+    def unknown(code):
+        return retry, "unknown", code
+
+    if step != "publish" and answer.get("landing_id") != progress.landing_id:
+        if "landing_id" in answer or outcome == "succeeded":
+            return unknown("landing_changed")
+    if progress.number and answer.get("number", progress.number) != progress.number:
+        return unknown("pull_changed")
+    if reason == "pull-request-merged-elsewhere" and outcome == "refused":
+        return "merged_by_other", "failed", reason
+    if reason == "merged-into-another-branch" and answer.get("state") == "merged" and (
+            answer.get("number") == progress.number and progress.number):
+        return "merged_elsewhere", "failed", reason
+    if outcome != "succeeded":
+        if uncertain:
+            return unknown(reason or "merge_unresolved")
+        if outcome == "refused":
+            return ("refused", outcome, reason) if reason in INTRINSIC else (retry, "unfinished", reason)
+        return retry, outcome, reason
+    if step != "publish" and not answer.get("number"):
+        return unknown("pull_changed")
+    if (answer.get("checks_match") is False
+            or reason in ("target-moved-at-merge", "merge-base-unverified")
+            or any(k in answer and answer[k] != current for k in ("target_seen", "merged_onto"))):
+        return "operator_required", "failed", reason or "policy_mismatch"
+    state = answer.get("state")
+    if state == "merged":
+        if not answer.get("merge_commit"):
+            return unknown("merge_commit_missing")
+        if uncertain:
+            return "merged", "succeeded", reason
+        return "merged_by_other", "failed", "pull_already_merged"
+    if step == "merge":
+        return unknown("unexpected_pull_state")
+    if state == "closed":
+        return "closed", "failed", "pull_closed"
+    if step == "publish":
+        return "pull", "succeeded", None
+    if state != "open":
+        return unknown("unexpected_pull_state")
+    if uncertain:
+        return "still_open", "failed", "pull_still_open"
+    if step == "pull":
+        return "status", "succeeded", None
+    checks = answer.get("checks")
+    if checks != "success":
+        code = {"pending": "checks_pending", "failed": "checks_failed"}.get(checks, "checks_missing")
+        return "status", "unfinished", code
+    review(grant, binding, approval)
+    return "ready", "succeeded", None
+
+
+def perform(platform, actor, job_id, repo, binding, data, port, progress, intent, approval):
     db = platform.db
-    require(db.verify_audit()["valid"], "history_invalid")
+    step = intent["step"]
+    invoked = False
+    answer = {}
+    recovering = progress.state == "unresolved"
+    try:
+        with tempfile.TemporaryDirectory(prefix="sovite-land-") as root:
+            path = Path(root) / "git"
+            current = progress.current if recovering else prepare(path, repo, binding, data)
+            if step == "merge":
+                review(repo["landing"], binding, approval)
+            with db.sessions.begin() as session:
+                db.authority_lock(session)
+                job = session.get(Job, job_id)
+                require(authority(platform, session, job, binding["target"]) == repo
+                        and job.artifact_sha256 == binding["artifact"], "authority_changed")
+                db.audit(session, actor, "landing.invoke", job_id,
+                         dict(binding=binding, step=step, intent=intent["sequence"], current=current))
+            invoked = True
+            answer = port.execute(step, binding, path, current)
+            state, outcome, reason = decide(progress, step, answer, repo["landing"], binding, approval, current)
+    except Refusal as exc:
+        # Port exceptions of this type guarantee no mutation (e.g. rejected local CAS).
+        reason = str(exc)
+        if recovering:
+            state, outcome = "unresolved", "unknown"
+        elif reason in INTRINSIC:
+            state, outcome = "refused", "refused"
+        else:
+            state, outcome = ("status" if step == "merge" else step), "unfinished"
+    except Exception:
+        state = "unresolved" if recovering or (invoked and step == "merge") else step
+        if state == "merge":
+            state = "status"
+        outcome, reason = "unknown", "landing_unavailable"
+    with db.sessions.begin() as session:
+        receipt(db, session, actor, job_id, intent, invoked, state, outcome, reason or (
+            outcome if outcome != "succeeded" else None), answer=answer,
+            number=answer.get("number"), checks=answer.get("checks"), landing_id=answer.get("landing_id"))
+    return outcome, reason or outcome
+
+
+def operate(platform, actor, job, events, action, target, wait, approval, observed, target_head):
+    db = platform.db
+    binding = events[0]["binding"] if events else None
+    progress = replay(events, binding)
+    with db.sessions.begin() as session:
+        interrupt(db, session, actor, job.id, progress)
+    if action in ("abandon", "resolve"):
+        require(events, "not_started")
+        if progress.state in TERMINAL:
+            return {"state": progress.state, "number": progress.number}
+        if action == "resolve":
+            require(progress.state in ("unresolved", "operator_required"), "resolution_not_needed")
+            require(observed in OBSERVATIONS and re.fullmatch("[0-9a-f]{40}", target_head or ""),
+                    "observation_required")
+        else:
+            if progress.state in ("unresolved", "operator_required"):
+                raise Refusal("merge_unresolved", "unknown")
+            observed, target_head = "abandoned", None
+        with db.sessions.begin() as session:
+            detail = dict(binding=binding, step=action)
+            event = db.audit(session, actor, "landing.intent", job.id, detail)
+            session.flush()
+            receipt(db, session, actor, job.id, dict(detail, sequence=event.sequence), False,
+                    observed, "succeeded", target_head=target_head)
+        return {"state": observed, "number": progress.number}
+
     with db.sessions() as session:
-        job = session.scalar(select(Job).where(Job.receipt == receipt))
-        require(job, "unknown_receipt")
-        events = history(session, job.id)
-        if action == "status":
-            state = "not_started"
-            if events:
-                step, _, pending = replay(events, events[0]["binding"])
-                state = step if not pending else pending["step"] + "_in_progress"
-            return {"state": state, "history": events}
-        if action != "abandon":
-            repo = authority(platform, session, job, target)
-    if action == "abandon":
-        return abandon(db, job.id)
-    data, binding = candidate(platform, job, repo)
+        repo = authority(platform, session, job, target)
+    data, actual = candidate(platform, job, repo)
+    require(not binding or binding == actual, "history_invalid")
+    binding = actual
     if action == "review-input":
         return {"message": review_input(binding).decode()}
     port = make_port(repo)
     deadline = time.monotonic() + wait
+    fresh = False
     while True:
         with db.sessions.begin() as session:
             db.authority_lock(session)
             events = history(session, job.id)
-            step, number, pending = replay(events, binding)
-            if step == "refused":
+            progress = replay(events, binding)
+            if progress.state == "refused":
                 raise Refusal(events[-1]["reason_code"])
-            if step in ("merged", "abandoned"):
-                return {"state": step, "number": number}
+            if progress.state in TERMINAL:
+                return {"state": progress.state, "number": progress.number}
+            if progress.state == "operator_required":
+                raise Refusal("operator_required", "failed")
             if not events:
                 exclusive(session, job.id, binding)
-            if step == "merge":
-                verified = next(e for e in reversed(events) if e["step"] == "status"
-                                and e.get("outcome") == "succeeded")
-                require(verified["checks"] == "success" and verified["number"] == number, "history_invalid")
-                approval = verified["approval"]
-            if pending:
-                step, intent = pending["step"], pending["sequence"]
-            else:
-                intent = db.audit(session, "operator", "landing.intent", job.id,
-                                  {"binding": binding, "step": step}).sequence
-        with db.sessions.begin() as session:
-            db.authority_lock(session)
-            if history(session, job.id)[-1]["sequence"] != intent:
-                continue
-            try:
-                current_job = session.get(Job, job.id)
-                require(authority(platform, session, current_job, target) == repo
-                        and current_job.artifact_sha256 == binding["artifact"], "authority_changed")
-                detail = perform(port, step, number, repo, binding, data, approval)
-                if detail["outcome"] == "succeeded" and step != "publish":
-                    published = next(e for e in events if e["step"] == "publish"
-                                     and e.get("outcome") == "succeeded")
-                    if detail.get("landing_id") != published.get("landing_id"):
-                        detail = dict(outcome="unknown", reason_code="landing_changed")
-            except Refusal as exc:
-                detail = dict(outcome="unfinished", reason_code=str(exc))
-            except Exception:
-                detail = dict(outcome="unknown", reason_code="landing_unavailable")
-            outcome = detail["outcome"]
-            reason = detail.get("reason_code") or outcome
-            if outcome != "succeeded":
-                detail["reason_code"] = reason
-            db.audit(session, "operator", "landing.receipt", job.id,
-                     dict(binding=binding, step=step, intent=intent, **detail))
+            step = progress.state
+            if step == "ready":
+                step = "merge" if fresh else "status"
+            if step == "unresolved":
+                step = "status"
+            detail = dict(binding=binding, step=step, reviewer=repo["landing"]["reviewer"],
+                          required_checks=repo["landing"]["required_checks"], subject=job.caller)
+            event = db.audit(session, actor, "landing.intent", job.id, detail)
+            intent = dict(detail, sequence=event.sequence)
+        outcome, reason = perform(platform, actor, job.id, repo, binding, data, port, progress, intent, approval)
+        fresh = step == "status" and outcome == "succeeded"
         if outcome == "unfinished" and reason == "checks_pending" and time.monotonic() < deadline:
             time.sleep(min(5, max(0, deadline - time.monotonic())))
         elif outcome != "succeeded":
             raise Refusal(reason, outcome)
+
+
+def landing(platform, receipt, action, target="main", *, wait=0, approval=None, observed=None, target_head=None):
+    db = platform.db
+    actor = pwd.getpwuid(os.getuid()).pw_name
+    with db.sessions() as session:
+        job = session.scalar(select(Job).where(Job.receipt == receipt))
+    events = []
+    try:
+        require(db.verify_audit()["valid"], "history_invalid")
+        require(job, "unknown_receipt")
+        require(action in ("run", "abandon", "resolve", "status", "review-input"), "invalid_action")
+        with owner_lock(platform, job.id):
+            with db.sessions() as session:
+                events = history(session, job.id)
+            if action == "status":
+                state = "not_started"
+                if events:
+                    progress = replay(events, events[0]["binding"])
+                    state = progress.pending["step"] + "_in_progress" if progress.pending else progress.state
+                return {"state": state, "history": events}
+            return operate(platform, actor, job, events, action, target, wait, approval, observed, target_head)
+    except Refusal as exc:
+        repo = job.resolved.get("harness", {}).get("repository", {}) if job else {}
+        grant = repo.get("landing", {})
+        binding = events[0]["binding"] if events else {}
+        if events and str(exc) != "history_invalid" and replay(events, binding).unresolved:
+            exc.outcome = "unknown"
+        with db.sessions.begin() as session:
+            db.audit(session, actor, "landing.denied", job.id if job else "unknown",
+                     dict(subject=job.caller if job else actor, repository=grant.get("repository", repo.get("id")),
+                          artifact=job.artifact_sha256 if job else None, head=binding.get("head"),
+                          reviewer=grant.get("reviewer"), required_checks=grant.get("required_checks"),
+                          reason_code=str(exc), outcome=exc.outcome))
+        raise

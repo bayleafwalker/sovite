@@ -41,6 +41,12 @@ class Fake:
         self.checks = "success"
         self.override = {}
         self.verifications = 0
+        self.required_checks = ["ci"]
+        self.capabilities = {"repo.write", "pr.manage", "pr.read", "pr.merge"}
+        self.active = True
+        self.http = 200
+        self.elsewhere = False
+        self.max_commits = 100
 
     @property
     def done(self):
@@ -56,8 +62,19 @@ class Fake:
         answer.update(outcome="succeeded", landing_id="lnd_fixture", repeated=step in self.effects,
                       reason_code=None, message="secret upstream", pull_request=None, state=None,
                       checks=None, merge_commit=None)
+        if self.http != 200 or len(body) > 8 * 1024 * 1024:
+            return (self.http if self.http != 200 else 400), {}
+        if not self.active:
+            return 200, dict(answer, outcome="refused", reason_code="context-no-longer-active")
+        if dict(publish="repo.write", pull="pr.manage", status="pr.read", merge="pr.merge")[step] not in self.capabilities:
+            return 200, dict(answer, outcome="refused", reason_code="delegation-capability-excluded")
         if step == "publish":
             ids = set()
+            commits = [o for o in payload["objects"] if o["type"] == "commit"]
+            if len(commits) > self.max_commits:
+                return 200, dict(answer, outcome="refused", reason_code="candidate-too-large")
+            if any(len(base64.b64decode(c["data"])) > 65536 for c in commits):
+                return 200, dict(answer, outcome="refused", reason_code="commit-too-large")
             for item in answer.pop("objects"):
                 oid = subprocess.check_output(["git", "-C", str(self.remote), "hash-object", "-w",
                                                "-t", item["type"], "--stdin"],
@@ -76,18 +93,28 @@ class Fake:
             if step == "pull" and not self.pr:
                 self.pr = branch, head
                 self.effects.append(step)
-            assert self.pr == (branch, head)
+            if self.pr != (branch, head):
+                return 200, dict(answer, outcome="refused", reason_code="pull-request-missing")
+            answer["required_checks"] = self.required_checks
             if step == "status":
                 self.verifications += 1
                 answer["checks"] = self.checks
             if step == "merge" and not self.done:
-                assert self.checks == "success"
+                if self.checks != "success":
+                    return 200, dict(answer, outcome="refused", reason_code="checks-not-successful")
                 old = git(self.remote, "rev-parse", "main")
                 tree = git(self.remote, "merge-tree", "--write-tree", old, head)
                 self.commit = git(self.remote, "commit-tree", tree, "-p", old, "-p", head, "-m", "merged")
-                git(self.remote, "update-ref", "refs/heads/main", self.commit, old)
+                if self.elsewhere:
+                    git(self.remote, "update-ref", "refs/heads/other", self.commit)
+                    answer.update(outcome="failed", reason_code="merged-into-another-branch")
+                else:
+                    git(self.remote, "update-ref", "refs/heads/main", self.commit, old)
+                    answer.update(target_seen=old, merged_onto=old)
                 self.effects.append(step)
             answer.update(pull_request=12, state="merged" if self.done else "open", merge_commit=self.commit)
+        if self.elsewhere and self.done:
+            answer.update(outcome="failed", reason_code="merged-into-another-branch")
         if self.crash == step:
             self.crash = None
             raise Crash
@@ -174,13 +201,16 @@ def test_resume_after_effect_before_receipt(setup, step):
         landing(platform, receipt, "run")
     status = landing(platform, receipt, "status")
     assert status["state"] == step + "_in_progress"
-    assert status["history"][-1]["kind"] == "landing.intent"
+    assert status["history"][-1]["kind"] == "landing.invoke"
     for _ in range(2):
         assert landing(platform, receipt, "run") == {"state": "merged", "number": 12}
     assert fake.effects == ["publish", "pull", "merge"]
     events = landing(platform, receipt, "status")["history"]
-    assert [e["step"] for e in events] == [s for s in owner.STEPS for _ in range(2)]
-    assert all(r["intent"] == i["sequence"] for i, r in zip(events[::2], events[1::2]))
+    assert [e["step"] for e in events if e["kind"] == "landing.invoke"] == (
+        ["publish", "pull", "status", "merge", "status"] if step == "merge"
+        else list(owner.STEPS[:owner.STEPS.index(step)+1]) + list(owner.STEPS[owner.STEPS.index(step):]))
+    for i, v, r in zip(events[::3], events[1::3], events[2::3]):
+        assert r["invoked"] and r["intent"] == v["intent"] == i["sequence"]
     assert "fake-secret" not in json.dumps(events) and "bundle_base64" not in json.dumps(events)
     assert git(fake.remote, "show", "main:src/base") == "changed"
 
@@ -397,24 +427,14 @@ def test_synthetic_landing(setup, kind):
 
 
 @pytest.mark.parametrize("step", owner.STEPS)
-def test_refusal_final_for_attempt(setup, step, monkeypatch):
+def test_delegation_denial_holds_attempt(setup, step):
     platform, start, fake, _ = setup
     receipt = start()
-
-    def refuse(body):
-        payload = json.loads(body)
-        if payload["operation"] == step:
-            fake.requests.append(payload)
-            return 200, dict(payload, outcome="refused", reason_code="landing-not-granted")
-        return fake.post(body)
-
-    monkeypatch.setattr(ports, "post", refuse)
-    for _ in range(2):
-        with pytest.raises(Refusal, match="landing-not-granted"):
-            landing(platform, receipt, "run")
-    assert len(fake.requests) == owner.STEPS.index(step) + 1
-    status = landing(platform, receipt, "status")
-    assert status["state"] == "refused" and status["history"][-1]["reason_code"] == "landing-not-granted"
+    fake.capabilities.remove(dict(publish="repo.write", pull="pr.manage", status="pr.read", merge="pr.merge")[step])
+    with pytest.raises(Refusal, match="delegation-capability-excluded") as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == ("unknown" if step == "merge" else "unfinished")
+    assert landing(platform, receipt, "status")["state"] == ("unresolved" if step == "merge" else step)
     assert not fake.done
 
 
@@ -488,8 +508,10 @@ def test_broker_cannot_skip_status_or_claim_a_different_pull(setup):
         assert not fake.done
     fake.override.clear()
     fake.override["merge"] = dict(reason_code="target-moved-at-merge")
-    assert landing(platform, receipt, "run")["state"] == "merged"
-    assert landing(platform, receipt, "status")["history"][-1]["reason_code"] == "target-moved-at-merge"
+    with pytest.raises(Refusal, match="target-moved-at-merge") as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == "failed"
+    assert landing(platform, receipt, "status")["state"] == "operator_required"
 
 
 def test_local_lost_ack_and_stale_check(setup, monkeypatch):
@@ -538,12 +560,14 @@ def test_activation_rejects_bad_landing(options):
 def test_local_ignores_mirror_commands_and_rewrites(setup, tmp_path):
     platform, start, fake, _ = setup
     receipt = start(repository="local:org/synthetic")
-    mark_check(platform, receipt, fake.mirror)
     marker = tmp_path / "ran"
     git(fake.mirror, "config", "protocol.ext.allow", "always")
     git(fake.mirror, "config", f"url.ext::touch {marker} %.insteadOf", "/")
     git(fake.mirror, "config", "core.fsmonitor", f"touch {marker}")
     git(fake.mirror, "config", "url.file:///missing.insteadOf", "/tmp/")
+    with pytest.raises(Refusal, match="checks_missing"):
+        landing(platform, receipt, "run")
+    mark_check(platform, receipt, fake.mirror)
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert not marker.exists()
     assert ports._git_env()["GIT_ALLOW_PROTOCOL"] == "file"

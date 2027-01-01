@@ -18,7 +18,7 @@ commit-not-acceptable tree-not-acceptable objects-not-acceptable objects-incompl
 pull-request-missing pull-request-closed pull-request-target-mismatch
 pull-request-merged-elsewhere pull-request-not-open pull-request-draft
 pull-request-not-mergeable checks-missing checks-not-successful forge-merge-refused
-forge-refused provider-not-configured future-refusal
+forge-refused provider-not-configured delegation-capability-excluded delegation-target-excluded provider-credential-refused push-rejected
 """.split()
 
 BINDING = dict(repository="github:org/sample", branch="session/test-1", head="1" * 40)
@@ -27,21 +27,106 @@ BINDING = dict(repository="github:org/sample", branch="session/test-1", head="1"
 @pytest.mark.parametrize("reason", REFUSALS)
 def test_refusals(monkeypatch, reason):
     def post(body):
-        return 200, dict(json.loads(body), outcome="refused", reason_code=reason, message="private")
+        return 200, dict(json.loads(body), outcome="refused", reason_code=reason, message="private",
+                         landing_id="lnd_test", repeated=False)
     monkeypatch.setattr(ports, "post", post)
-    assert ports.Broker().execute("status", BINDING, None, None) == dict(outcome="refused", reason_code=reason)
+    answer = ports.Broker().execute("status", BINDING, None, None)
+    assert (answer["outcome"], answer["reason_code"]) == ("refused", reason)
 
 
 @pytest.mark.parametrize("code,reason", [(400, "request-invalid"), (401, "unauthenticated"),
-                                         (409, "provider-not-configured")])
+                                         (403, "request-denied"), (409, "provider-not-configured")])
 def test_transport_refusals(monkeypatch, code, reason):
     monkeypatch.setattr(ports, "post", lambda _: (code, {}))
-    assert ports.Broker().execute("status", BINDING, None, None) == dict(outcome="refused", reason_code=reason)
+    answer = ports.Broker().execute("status", BINDING, None, None)
+    assert (answer["outcome"], answer["reason_code"]) == ("refused", reason)
 
 
 @pytest.mark.parametrize("field", ["operation", "branch", "head", "repository"])
 def test_foreign_answer(monkeypatch, field):
     def post(body):
-        return 200, dict(json.loads(body), outcome="succeeded", **{field: "different"})
+        return 200, dict(json.loads(body), outcome="succeeded", landing_id="lnd_test", repeated=False, **{field: "different"})
     monkeypatch.setattr(ports, "post", post)
     assert ports.Broker().execute("merge", BINDING, None, None)["outcome"] == "unknown"
+
+
+def test_no_redirects(monkeypatch, tmp_path):
+    import httpx
+    import ssl
+
+    for key in ("CA", "CERT", "KEY", "TOKEN"):
+        monkeypatch.setenv("SOVITE_LANDER_" + key, "fixture")
+    monkeypatch.setenv("SOVITE_LANDER_ORIGIN", "https://fixture.invalid")
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", lambda *args: None)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    monkeypatch.setattr(ssl, "create_default_context", lambda **kwargs: context)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(307, headers={"Location": "https://different.invalid"})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(
+        transport=httpx.MockTransport(respond), **kwargs))
+    assert ports.post(b"{}") == (307, {})
+    assert len(requests) == 1
+    monkeypatch.setenv("SOVITE_LANDER_ORIGIN", "https://fixture.invalid/path")
+    with pytest.raises(ports.Refusal, match="invalid_lander_origin"):
+        ports.post(b"{}")
+
+
+def test_synthetic_required():
+    with pytest.raises(ports.Refusal, match="coordinator_synthetic_only"):
+        ports.make_port(dict(landing=dict(repository="local:org/test"), synthetic=False,
+                             mirror_root="/tmp"))
+
+
+@pytest.fixture
+def local(tmp_path):
+    from test_coordinator_session import git
+    root = tmp_path / "remote"
+    root.mkdir()
+    git(root, "init", "--bare", "-b", "main")
+    import subprocess
+    tree = subprocess.check_output(["git", "-C", str(root), "mktree"], input=b"").decode().strip()
+    base = git(root, "commit-tree", tree, "-m", "base")
+    head = git(root, "commit-tree", tree, "-p", base, "-m", "head")
+    refs = dict(branch="refs/heads/session/test", pull="refs/sovite/pulls/test",
+                check=ports.check_ref("ci"), target="refs/heads/main")
+    for name, ref in refs.items():
+        git(root, "update-ref", ref, base if name == "target" else head)
+    repo = dict(synthetic=True, mirror_root=str(root),
+                landing=dict(repository="local:org/test", required_checks=["ci"]))
+    port = ports.make_port(repo)
+    binding = dict(BINDING, branch="session/test", head=head, attempt="test", base=base)
+    return port, refs, root, (binding, tmp_path / "git", base)
+
+
+@pytest.mark.parametrize("ref,reason", [("branch", "head_changed"), ("pull", "pull_changed"),
+                                        ("check", "checks_missing")])
+def test_local_stale_refs(local, ref, reason):
+    from test_coordinator_session import git
+    port, refs, root, args = local
+    git(root, "update-ref", refs[ref], args[-1])
+    if ref == "check":
+        assert port.execute("status", *args)["checks"] == "missing"
+    with pytest.raises(ports.Refusal, match=reason):
+        port.execute("merge", *args)
+
+
+@pytest.mark.parametrize("ref", ["branch", "pull", "check", "target"])
+def test_local_cas(local, monkeypatch, ref):
+    from test_coordinator_session import git
+    port, refs, root, args = local
+    transaction = port.transaction
+
+    def race(*commands):
+        git(root, "update-ref", refs[ref], args[0]["head"] if ref == "target" else args[-1])
+        transaction(*commands)
+
+    monkeypatch.setattr(port, "transaction", race)
+    with pytest.raises(ports.Refusal, match="refs_changed"):
+        port.execute("merge", *args)
+    assert port.read("refs/sovite/merged/test") is None
+    assert git(root, "rev-parse", "main") == (args[0]["head"] if ref == "target" else args[-1])

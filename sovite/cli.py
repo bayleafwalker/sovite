@@ -194,7 +194,9 @@ def _build_parser():
     commands.add_parser("init", help="Initialize the platform and import its first configuration revision",
                         description="Initialize platform state and import the first configuration revision.")
     land = commands.add_parser("landing", help="Land or inspect a coordinator candidate")
-    land.add_argument("action", choices=("run", "status", "abandon", "review-input"))
+    land.add_argument("action", choices=("run", "status", "abandon", "resolve", "review-input"))
+    land.add_argument("--observed", choices=("merged", "merged_elsewhere", "merged_by_other", "closed", "still_open"))
+    land.add_argument("--target-head")
     land.add_argument("--approval", help="Detached fresh-context Ed25519 signature in hex")
     land.add_argument("receipt")
     land.add_argument("--target", default="main")
@@ -421,13 +423,14 @@ def main():
         if args.command == "landing":
             from .landing import landing, Refusal
             try:
-                emit(landing(platform, args.receipt, args.action, args.target, wait=args.wait, approval=args.approval))
+                emit(landing(platform, args.receipt, args.action, args.target, wait=args.wait, approval=args.approval,
+                             observed=args.observed, target_head=args.target_head))
             except Refusal as exc:
                 emit({exc.outcome: str(exc)})
-                raise SystemExit(1) from None
+                raise SystemExit({"refused": 3, "failed": 4, "unknown": 5, "unfinished": 6}[exc.outcome]) from None
             except Exception:
                 emit({"unknown": "landing_unavailable"})
-                raise SystemExit(1) from None
+                raise SystemExit(5) from None
             return
         if args.command == "serve":
             import uvicorn
