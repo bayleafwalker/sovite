@@ -8,6 +8,8 @@ sovite ops recipes
 sovite ops jobs --limit 20
 sovite ops job JOB_ID
 sovite ops submit --grant GRANT --input 'task text' --idempotency-key stable-key
+sovite ops submit --grant GRANT --input-file task.txt --idempotency-key stable-key
+sovite ops submit --grant GRANT --stdin --idempotency-key stable-key
 sovite ops wait JOB_ID --timeout 300
 sovite ops result JOB_ID --output result.json
 sovite ops route-policies
@@ -22,7 +24,7 @@ All responses are JSON owner projections. Session capabilities, current configur
 
 For preview and mutation actions, supply the exact documented API request as `--request FILE.json`. Use the current owner projection when creating the request. Each action has its own fixed endpoint, and the server applies the same revision and authority checks as the browser.
 
-Ad-hoc jobs use the installed operator grant. `submit` prints the Job ID (or the complete projection with `--json`); reuse the same `--idempotency-key` to recover the original Job without creating another one. `wait` exits 0 for success, 1 for failure or cancellation, 2 when the timeout expires while work is still running, and 3 when the job is blocked or its outcome is uncertain. `result` reads only a completed Job, verifies the downloaded artifact against its recorded SHA-256, and prints it or writes it to `--output`.
+Ad-hoc jobs use the installed operator grant. `submit` reads exactly one of `--input`, `--input-file`, or `--stdin`, prints the Job ID (or the complete projection with `--json`), and reusing the same `--idempotency-key` recovers the original Job without creating another one. `wait` retries failed polls until the deadline. Its exit codes are: 0 completed; 1 failed or cancelled; 2 invalid command-line usage (including a negative, infinite, or NaN timeout); 3 blocked; 4 still running when the timeout expires; and 5 when the job state could not be determined by the deadline. `result` reads only a completed Job, verifies the downloaded artifact against its recorded SHA-256, and prints it or writes it to `--output`. Output files are owner-only, written atomically, and are not overwritten unless `--overwrite` is supplied.
 
 ```sh
 sovite ops recipe-preview --request recipe-preview.json

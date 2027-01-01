@@ -24,6 +24,7 @@ from .qualification import export_qualification, import_qualification, initializ
 from .service import ActivationRefused, Platform
 from .settings import Settings
 from .worker import Worker, healthy_worker_count
+from .control_client import ControlError
 
 
 _COMMAND_GROUPS = (
@@ -300,7 +301,8 @@ def main():
                     print(value["id"])
             elif args.ops_action == "result":
                 if args.output:
-                    args.output.write_bytes(value)
+                    from .operations_cli import write_output
+                    write_output(args.output, value, overwrite=args.overwrite)
                 else:
                     sys.stdout.buffer.write(value)
             else:
@@ -501,6 +503,8 @@ def main():
             print(json.dumps({"code": exc.code, "message": str(exc)}), file=sys.stderr)
         elif isinstance(exc, ActivationRefused):
             print(json.dumps({"code": exc.code, "message": exc.message}), file=sys.stderr)
+        elif args.command == "ops" and isinstance(exc, ControlError):
+            print(str(exc), file=sys.stderr)
         elif isinstance(exc, (ValueError, policy.PolicyError)):
             print(str(exc), file=sys.stderr)
         else:

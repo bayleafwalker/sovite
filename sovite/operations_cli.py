@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +22,8 @@ MAX_RESPONSE = 2 * 1024 * 1024
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}")
 OWNER_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+WAIT_TIMEOUT = 4
+WAIT_UNCERTAIN = 5
 
 
 @dataclass(frozen=True)
@@ -72,16 +76,20 @@ def add_parser(commands):
     actions = command.add_subparsers(dest="ops_action", required=True, metavar="ACTION")
     submit = actions.add_parser("submit", help="Submit an ad-hoc job", description="Submit an ad-hoc job using the operator grant.")
     submit.add_argument("--grant", required=True, metavar="GRANT", help="Installed grant identifier")
-    submit.add_argument("--input", required=True, metavar="TEXT", help="Job input")
+    input_source = submit.add_mutually_exclusive_group(required=True)
+    input_source.add_argument("--input", metavar="TEXT", help="Job input (use - to read standard input)")
+    input_source.add_argument("--input-file", type=Path, metavar="FILE", help="Read job input from FILE")
+    input_source.add_argument("--stdin", action="store_true", help="Read job input from standard input")
     submit.add_argument("--input-class", metavar="CLASS", help="Declared input class")
     submit.add_argument("--idempotency-key", required=True, metavar="KEY", help="Stable key for retry-safe submission")
     submit.add_argument("--json", action="store_true", help="Print the complete job projection")
     wait = actions.add_parser("wait", help="Wait for a job to reach a terminal state", description="Wait for a job to reach a terminal state or until the timeout.")
     wait.add_argument("identity", metavar="ID")
-    wait.add_argument("--timeout", type=float, default=300.0, metavar="SECONDS", help="Maximum wait (default: 300 seconds)")
+    wait.add_argument("--timeout", type=timeout_value, default=300.0, metavar="SECONDS", help="Maximum wait (default: 300 seconds)")
     result = actions.add_parser("result", help="Read and verify a completed job artifact", description="Read a completed job artifact after checking its recorded SHA-256.")
     result.add_argument("identity", metavar="ID")
     result.add_argument("--output", type=Path, metavar="FILE", help="Write the artifact to FILE instead of stdout")
+    result.add_argument("--overwrite", "--force", action="store_true", help="Replace an existing --output file")
     for name, operation in OPERATIONS.items():
         action = actions.add_parser(name, help=operation.description, description=operation.description)
         if "{id}" in operation.path:
@@ -99,17 +107,48 @@ def add_parser(commands):
             action.add_argument("--from-revision", metavar="SHA256")
 
 
-def _request_json(*, method, path, token, target, transport, body=None, status=200):
+def timeout_value(value):
+    try:
+        result = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a finite non-negative number") from None
+    if not (result >= 0 and result != float("inf")):
+        raise argparse.ArgumentTypeError("timeout must be a finite non-negative number")
+    return result
+
+
+def _owner_code(response):
+    try:
+        detail = read_response(response).get("detail")
+        value = detail.get("code") if isinstance(detail, dict) else None
+        if isinstance(value, str) and OWNER_CODE.fullmatch(value):
+            return value
+    except ControlError:
+        pass
+    return None
+
+
+def _send(*, method, path, token, target, transport, body=None, status=200, reader=None, params=None):
+    reader = read_response if reader is None else reader
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "identity"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     try:
         with _client(verify=target.verify, transport=transport) as client:
-            with client.stream(method, target.origin + path, headers=headers, content=body) as response:
+            with client.stream(method, target.origin + path, params=params, headers=headers, content=body) as response:
                 if response.status_code != status:
-                    raise ControlError(f"Owner returned HTTP {response.status_code}")
-                return read_response(response)
+                    code = _owner_code(response)
+                    suffix = f" ({code})" if code else ""
+                    raise ControlError(f"Owner returned HTTP {response.status_code}{suffix}")
+                try:
+                    return reader(response)
+                except ControlError:
+                    if method != "GET":
+                        raise ControlError("Operation response could not be verified. Inspect owner state before repeating the same request.") from None
+                    raise
     except (httpx.HTTPError, OSError):
+        if method != "GET":
+            raise ControlError("Operation outcome is unconfirmed. Inspect owner state before repeating the same request.") from None
         raise ControlError("Owner read did not complete") from None
 
 
@@ -118,11 +157,23 @@ def _submit(args, env, transport):
         raise ControlError("Submit grant must contain between 1 and 96 characters")
     if not 1 <= len(args.idempotency_key) <= 160 or CONTROL.search(args.idempotency_key):
         raise ControlError("Submit idempotency key must contain between 1 and 160 characters")
-    if not 1 <= len(args.input) <= 65536:
+    if args.input == "-" or args.stdin:
+        try:
+            value = sys.stdin.read(65537)
+        except OSError:
+            raise ControlError("Submit input could not be read from standard input") from None
+    elif args.input is not None:
+        value = args.input
+    else:
+        try:
+            value = args.input_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raise ControlError("Submit input file could not be read") from None
+    if not 1 <= len(value) <= 65536:
         raise ControlError("Submit input must contain between 1 and 65536 characters")
     if args.input_class is not None and (not 1 <= len(args.input_class) <= 96 or CONTROL.search(args.input_class)):
         raise ControlError("Submit input class must contain between 1 and 96 characters")
-    body = {"grant_id": args.grant, "task": args.input, "idempotency_key": args.idempotency_key}
+    body = {"grant_id": args.grant, "task": value, "idempotency_key": args.idempotency_key}
     if args.input_class is not None:
         body["input_class"] = args.input_class
     encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
@@ -130,14 +181,14 @@ def _submit(args, env, transport):
         raise ControlError("Submit request exceeds the 256 KiB limit")
     target = target_from_env(env)
     token = role_token(env, "SOVITE_OPERATOR_TOKEN")
-    return _request_json(method="POST", path="/api/jobs", token=token, target=target,
+    return _send(method="POST", path="/api/jobs", token=token, target=target,
                          transport=transport, body=encoded, status=201)
 
 
 def _job(args, env, transport):
     target = target_from_env(env)
     token = role_token(env, "SOVITE_OPERATOR_TOKEN")
-    return _request_json(method="GET", path="/api/jobs/" + identifier(args.identity),
+    return _send(method="GET", path="/api/jobs/" + identifier(args.identity),
                          token=token, target=target, transport=transport)
 
 
@@ -149,23 +200,34 @@ def wait_exit_code(job):
         return 3
     if status in {"failed", "cancelled"}:
         return 1
-    return 2
+    if job.get("status") == "timeout":
+        return WAIT_TIMEOUT
+    if job.get("status") == "indeterminate":
+        return WAIT_UNCERTAIN
+    return WAIT_TIMEOUT
 
 
 def _wait(args, env, transport):
-    if args.timeout < 0:
-        raise ControlError("Timeout must not be negative")
     deadline = time.monotonic() + args.timeout
+    last_error = None
     while True:
-        job = _job(args, env, transport)
-        if job.get("status") in {"completed", "failed", "cancelled", "blocked"}:
+        try:
+            job = _job(args, env, transport)
+            last_error = None
+        except ControlError as error:
+            job = None
+            last_error = error
+        now = time.monotonic()
+        if job is not None and job.get("status") in {"completed", "failed", "cancelled", "blocked"}:
             return job
-        if time.monotonic() >= deadline:
-            return job
-        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        if now >= deadline:
+            if last_error is not None:
+                return {"status": "indeterminate", "error": str(last_error)}
+            return {**job, "status": "timeout"}
+        time.sleep(min(1.0, max(0.0, deadline - now)))
 
 
-def _raw_response(response):
+def _read_bytes(response):
     encoding = (response.headers.get("content-encoding") or "").strip().lower()
     if encoding not in {"", "identity"}:
         raise ControlError("Owner response uses an unsupported content encoding")
@@ -189,15 +251,8 @@ def _result(args, env, transport):
         raise ControlError("The job has no valid recorded artifact SHA-256")
     target = target_from_env(env)
     token = role_token(env, "SOVITE_OPERATOR_TOKEN")
-    headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "identity"}
-    try:
-        with _client(verify=target.verify, transport=transport) as client:
-            with client.stream("GET", target.origin + "/api/jobs/" + identifier(args.identity) + "/artifact", headers=headers) as response:
-                if response.status_code != 200:
-                    raise ControlError(f"Owner returned HTTP {response.status_code}")
-                body = _raw_response(response)
-    except (httpx.HTTPError, OSError):
-        raise ControlError("Owner read did not complete") from None
+    body = _send(method="GET", path="/api/jobs/" + identifier(args.identity) + "/artifact",
+                 token=token, target=target, transport=transport, reader=_read_bytes)
     if hashlib.sha256(body).hexdigest() != expected:
         raise ControlError("Artifact SHA-256 does not match the recorded digest")
     return body
@@ -275,30 +330,40 @@ def execute(args, env=None, transport=None):
     body = request_body(args.request) if operation.request else None
     target = target_from_env(env)
     token = role_token(env, "SOVITE_OPERATOR_TOKEN")
-    headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "identity"}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
+    return _send(method=operation.method, path=path, token=token, target=target,
+                 transport=transport, body=body, status=operation.status, params=params)
+
+
+def write_output(path, body, *, overwrite=False):
+    parent = path.parent
+    if not parent.is_dir():
+        raise ControlError(f"Output directory does not exist: {parent}")
+    temporary = None
     try:
-        with _client(verify=target.verify, transport=transport) as client:
-            with client.stream(operation.method, target.origin + path, params=params, headers=headers, content=body) as response:
-                if response.status_code != operation.status:
-                    code = None
-                    try:
-                        detail = read_response(response).get("detail")
-                        value = detail.get("code") if isinstance(detail, dict) else None
-                        if isinstance(value, str) and OWNER_CODE.fullmatch(value) and value != token:
-                            code = value
-                    except ControlError:
-                        pass
-                    suffix = f" ({code})" if code else ""
-                    raise ControlError(f"Owner returned HTTP {response.status_code}{suffix}")
-                try:
-                    return read_response(response)
-                except ControlError:
-                    if operation.method != "GET":
-                        raise ControlError("Operation response could not be verified. Inspect owner state before repeating the same request.") from None
-                    raise
-    except (httpx.HTTPError, OSError):
-        if operation.method != "GET":
-            raise ControlError("Operation outcome is unconfirmed. Inspect owner state before repeating the same request.") from None
-        raise ControlError("Owner read did not complete") from None
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=parent)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if overwrite:
+            os.replace(temporary, path)
+            temporary = None
+        else:
+            os.link(temporary, path)
+            os.unlink(temporary)
+            temporary = None
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except FileExistsError:
+        raise ControlError(f"Output file already exists: {path} (use --overwrite to replace it)") from None
+    except OSError:
+        raise ControlError(f"Could not write output file: {path}") from None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
