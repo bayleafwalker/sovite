@@ -6,7 +6,7 @@ import hashlib
 import fcntl
 import os
 import pwd
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import re
 import tempfile
@@ -157,6 +157,7 @@ class Progress:
     pending: dict | None = None
     invoked: bool = False
     current: str | None = None
+    merge_sent: bool = False
 
     @property
     def unresolved(self):
@@ -181,7 +182,7 @@ def replay(events, binding):
             allowed = {
                 "publish": {"publish", "abandon"}, "pull": {"pull", "abandon"},
                 "status": {"status", "abandon"}, "ready": {"status", "merge", "abandon"},
-                "unresolved": {"status", "resolve"}, "operator_required": {"resolve"},
+                "unresolved": {"status", "resolve"}, "operator_required": {"resolve"} if progress.merge_sent else {"resolve", "abandon"},
             }
             require(not progress.pending and step in allowed[progress.state], "history_invalid")
             progress.pending = event
@@ -193,6 +194,7 @@ def replay(events, binding):
             progress.invoked = True
             if step == "merge":
                 progress.current = event["current"]
+                progress.merge_sent = True
             continue
         require(event["invoked"] == progress.invoked, "history_invalid")
         if step == "publish" and event["outcome"] == "succeeded":
@@ -260,16 +262,20 @@ def decide(progress, step, answer, grant, binding, approval, current):
             return unknown("landing_changed")
     if progress.number and answer.get("number", progress.number) != progress.number:
         return unknown("pull_changed")
-    if reason == "pull-request-merged-elsewhere" and outcome == "refused":
+    if step != "publish" and reason == "pull-request-merged-elsewhere" and outcome == "refused" and "landing_id" in answer:
         return "merged_by_other", "failed", reason
-    if reason == "merged-into-another-branch" and answer.get("state") == "merged" and (
+    if reason == "merged-into-another-branch" and outcome == "failed" and answer.get("state") == "merged" and (
             answer.get("number") == progress.number and progress.number):
         return "merged_elsewhere", "failed", reason
     if outcome != "succeeded":
+        # A first, bound candidate rejection establishes no effect. A status
+        # refusal can never settle a previous ambiguous send.
+        if outcome == "refused" and reason in INTRINSIC and progress.state != "unresolved":
+            return "refused", outcome, reason
         if uncertain:
             return unknown(reason or "merge_unresolved")
         if outcome == "refused":
-            return ("refused", outcome, reason) if reason in INTRINSIC else (retry, "unfinished", reason)
+            return retry, "unfinished", reason
         return retry, outcome, reason
     if step != "publish" and not answer.get("number"):
         return unknown("pull_changed")
@@ -362,7 +368,7 @@ def operate(platform, actor, job, events, action, target, wait, approval, observ
             require(observed in OBSERVATIONS and re.fullmatch("[0-9a-f]{40}", target_head or ""),
                     "observation_required")
         else:
-            if progress.state in ("unresolved", "operator_required"):
+            if progress.state == "unresolved" or (progress.state == "operator_required" and progress.merge_sent):
                 raise Refusal("merge_unresolved", "unknown")
             observed, target_head = "abandoned", None
         with db.sessions.begin() as session:
@@ -375,7 +381,12 @@ def operate(platform, actor, job, events, action, target, wait, approval, observ
 
     with db.sessions() as session:
         repo = authority(platform, session, job, target)
-    data, actual = candidate(platform, job, repo)
+    try:
+        data, actual = candidate(platform, job, repo)
+    except (KeyError, TypeError, ValueError):
+        raise Refusal("candidate_invalid") from None
+    except PlatformError:
+        raise Refusal("artifact_unavailable", "unfinished") from None
     require(not binding or binding == actual, "history_invalid")
     binding = actual
     if action == "review-input":
@@ -423,26 +434,41 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None, 
         require(db.verify_audit()["valid"], "history_invalid")
         require(job, "unknown_receipt")
         require(action in ("run", "abandon", "resolve", "status", "review-input"), "invalid_action")
-        with owner_lock(platform, job.id):
+        with nullcontext() if action == "status" else owner_lock(platform, job.id):
             with db.sessions() as session:
                 events = history(session, job.id)
+                denials = session.scalars(select(AuditEvent).where(
+                    AuditEvent.target == job.id, AuditEvent.action == "landing.denied"
+                ).order_by(AuditEvent.sequence)).all()
             if action == "status":
-                state = "not_started"
+                state = "refused" if any(e.detail["reason_code"] in INTRINSIC for e in denials) else "not_started"
                 if events:
                     progress = replay(events, events[0]["binding"])
                     state = progress.pending["step"] + "_in_progress" if progress.pending else progress.state
-                return {"state": state, "history": events}
+                return {"state": state, "history": events, "denials": [dict(actor=e.actor, **e.detail) for e in denials]}
             return operate(platform, actor, job, events, action, target, wait, approval, observed, target_head)
     except Refusal as exc:
         repo = job.resolved.get("harness", {}).get("repository", {}) if job else {}
         grant = repo.get("landing", {})
         binding = events[0]["binding"] if events else {}
-        if events and str(exc) != "history_invalid" and replay(events, binding).unresolved:
-            exc.outcome = "unknown"
+        # A local authority failure must not downgrade an outstanding send.
+        if events and exc.outcome == "refused" and str(exc) != "history_invalid":
+            progress = replay(events, binding)
+            if progress.unresolved:
+                exc.outcome = "unknown"
+            elif progress.state == "operator_required":
+                exc.outcome = "failed"
+        head = binding.get("head")
+        if not head and job and job.artifact_sha256:
+            try:
+                tip = results._read(platform, results._artifact(job))["candidate"]["tip_sha"]
+                head = tip if re.fullmatch("[a-f0-9]{40}", tip) else None
+            except (PlatformError, TypeError, KeyError):
+                pass
         with db.sessions.begin() as session:
             db.audit(session, actor, "landing.denied", job.id if job else "unknown",
                      dict(subject=job.caller if job else actor, repository=grant.get("repository", repo.get("id")),
-                          artifact=job.artifact_sha256 if job else None, head=binding.get("head"),
+                          artifact=job.artifact_sha256 if job else None, head=head,
                           reviewer=grant.get("reviewer"), required_checks=grant.get("required_checks"),
                           reason_code=str(exc), outcome=exc.outcome))
         raise

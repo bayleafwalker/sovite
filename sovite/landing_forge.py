@@ -105,7 +105,9 @@ class Broker:
         if outcome not in ("succeeded", "refused", "failed", "unfinished", "unknown"):
             return dict(outcome="unknown", reason_code="invalid-outcome")
         reason = result.get("reason_code")
-        answer = dict(outcome=outcome, reason_code=reason if reason in REASONS else None)
+        if reason is not None and (not isinstance(reason, str) or reason not in REASONS):
+            return dict(outcome="unknown", reason_code="unrecognized-reason")
+        answer = dict(outcome=outcome, reason_code=reason)
         identifier = result.get("landing_id")
         if not (isinstance(identifier, str) and re.fullmatch(r"lnd_[a-zA-Z0-9_-]{1,80}", identifier)
                 and type(result.get("repeated")) is bool):
