@@ -239,6 +239,25 @@ permitted acceptance context in the approved content itself. Source authority
 and the exact transfer are checked again at claim, renewal and finish; revoking
 a source after enqueue can block downstream execution or disclosure.
 
+### When requirements change during a run
+
+The workflow consumer owns supersession. Bind the new requirements reference and
+keep the old binding and its attempts available for audit. Hold only the
+transfers affected by the change; a late completion under the old binding does
+not settle the new one. Before handing a finished result to the work owner,
+compare its requirements and binding with the current owner record. If the owner
+wants to reuse the artifact, record a new decision against the current
+requirements rather than reusing the old decision.
+
+Exercise this boundary with a synthetic two-output run: replace one requirement
+while both attempts are active, then allow the old attempt to finish. Check that
+the unaffected output remains eligible, the stale result is not accepted for the
+replacement requirement, and a duplicate completion does not create another
+acceptance. If a prior attempt may have produced an external effect, reconcile
+it with the destination before retrying. These are checks for the workflow
+consumer and work owner, not guarantees supplied by workflow compilation or
+evidence of a deployed run.
+
 ## API and runtime responsibilities
 
 Set `SOVITE_INSTALLATION_ID` for a standalone installation. Hosted installations
