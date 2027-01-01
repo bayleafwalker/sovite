@@ -20,7 +20,8 @@ import venv
 from installation import private_request, private_write
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL = ROOT / ".state" / "local"
+# ./dev smoke points this at a temporary directory so it never touches a real local installation.
+LOCAL = Path(os.environ.get("SOVITE_LOCAL_STATE") or ROOT / ".state" / "local").resolve()
 
 
 def settings():

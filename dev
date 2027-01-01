@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Development entrypoint. Run ./dev help, or see docs/DEVELOPMENT.md.
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "dev: uv is not on PATH. Install it (https://docs.astral.sh/uv/, or nix profile install nixpkgs#uv) and retry." >&2
+  exit 3
+fi
+if ! python=$(uv python find --no-project --system 3.12 2>/dev/null); then
+  echo "dev: no Python 3.12 found; asking uv to download one (needs network)." >&2
+  if ! uv python install 3.12 >&2 || ! python=$(uv python find --no-project --system 3.12); then
+    echo "dev: Python 3.12 is unavailable. Connect to the network and run 'uv python install 3.12'." >&2
+    exit 3
+  fi
+fi
+exec "$python" "$root/scripts/dev.py" "$@"
