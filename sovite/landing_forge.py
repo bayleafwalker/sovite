@@ -19,6 +19,10 @@ from .repository_sessions import _git, _git_env, _run_git, _safe_path
 class Refusal(Exception):
     """Fixed public reason, never an upstream message."""
 
+    def __init__(self, reason, outcome="refused"):
+        super().__init__(reason)
+        self.outcome = outcome
+
 
 class LandingPort(Protocol):
     def execute(self, operation: str, binding: dict, path: Path, current: str) -> dict: ...
@@ -49,7 +53,11 @@ def post(body):
     headers = {"Authorization": "Bearer " + env["SOVITE_LANDER_TOKEN"], "Content-Type": "application/json"}
     with httpx.Client(verify=context, trust_env=False, follow_redirects=False, timeout=120) as client:
         response = client.post(origin + "/v1/landings", content=body, headers=headers)
-        return response.status_code, response.json()
+        try:
+            document = response.json()
+        except ValueError:
+            document = {}
+        return response.status_code, document if isinstance(document, dict) else {}
 
 
 def reason(value, fallback):
@@ -67,7 +75,8 @@ class Broker:
         if len(body) > 8 * 1024 * 1024:
             raise Refusal("candidate_too_large")
         code, result = post(body)
-        errors = {400: "request-invalid", 401: "unauthenticated", 409: "provider-not-configured"}
+        errors = {400: "request-invalid", 401: "unauthenticated",
+                  403: "request-denied", 409: "provider-not-configured"}
         if code in errors:
             return dict(outcome="refused", reason_code=reason(result.get("reason_code"), errors[code]))
         if code != 200 or any(result.get(k) != v for k, v in request.items()):

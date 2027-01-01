@@ -188,8 +188,6 @@ def review(grant, binding, approval):
 
 
 def perform(port, step, number, repo, binding, data, approval):
-    if step == "abandon":
-        return dict(outcome="succeeded")
     with tempfile.TemporaryDirectory(prefix="sovite-land-") as root:
         path = Path(root) / "git"
         current = prepare(path, repo, binding, data)
@@ -218,6 +216,29 @@ def perform(port, step, number, repo, binding, data, approval):
     return answer
 
 
+def abandon(db, job_id):
+    """Stop locally even after revocation or artifact expiry. Never retry a write."""
+    with db.sessions.begin() as session:
+        db.authority_lock(session)
+        events = history(session, job_id)
+        require(events, "not_started")
+        binding = events[0]["binding"]
+        step, number, pending = replay(events, binding)
+        if step in ("merged", "abandoned", "refused"):
+            return {"state": step, "number": number}
+        if step == "merge" and events[-1]["step"] == "merge":
+            raise Refusal("merge_unresolved", "unknown")
+        if pending:
+            db.audit(session, "operator", "landing.receipt", job_id,
+                     dict(binding=binding, step=step, intent=pending["sequence"],
+                          outcome="unknown", reason_code="interrupted"))
+        intent = db.audit(session, "operator", "landing.intent", job_id,
+                          dict(binding=binding, step="abandon"))
+        db.audit(session, "operator", "landing.receipt", job_id,
+                 dict(binding=binding, step="abandon", intent=intent.sequence, outcome="succeeded"))
+        return {"state": "abandoned", "number": number}
+
+
 def landing(platform, receipt, action, target="main", *, wait=0, approval=None):
     require(action in ("run", "abandon", "status", "review-input"), "invalid_action")
     db = platform.db
@@ -232,7 +253,10 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None):
                 step, _, pending = replay(events, events[0]["binding"])
                 state = step if not pending else pending["step"] + "_in_progress"
             return {"state": state, "history": events}
-        repo = authority(platform, session, job, target)
+        if action != "abandon":
+            repo = authority(platform, session, job, target)
+    if action == "abandon":
+        return abandon(db, job.id)
     data, binding = candidate(platform, job, repo)
     if action == "review-input":
         return {"message": review_input(binding).decode()}
@@ -254,13 +278,9 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None):
                                 and e.get("outcome") == "succeeded")
                 require(verified["checks"] == "success" and verified["number"] == number, "history_invalid")
                 approval = verified["approval"]
-                if action == "abandon" and events[-1]["step"] == "merge":
-                    raise Refusal("merge_unresolved")
             if pending:
                 step, intent = pending["step"], pending["sequence"]
             else:
-                if action == "abandon":
-                    step = "abandon"
                 intent = db.audit(session, "operator", "landing.intent", job.id,
                                   {"binding": binding, "step": step}).sequence
         with db.sessions.begin() as session:
@@ -271,9 +291,12 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None):
                 current_job = session.get(Job, job.id)
                 require(authority(platform, session, current_job, target) == repo
                         and current_job.artifact_sha256 == binding["artifact"], "authority_changed")
-                if action == "abandon" and step != "abandon":
-                    raise Refusal("interrupted")
                 detail = perform(port, step, number, repo, binding, data, approval)
+                if detail["outcome"] == "succeeded" and step != "publish":
+                    published = next(e for e in events if e["step"] == "publish"
+                                     and e.get("outcome") == "succeeded")
+                    if detail.get("landing_id") != published.get("landing_id"):
+                        detail = dict(outcome="unknown", reason_code="landing_changed")
             except Refusal as exc:
                 detail = dict(outcome="unfinished", reason_code=str(exc))
             except Exception:
@@ -286,5 +309,5 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None):
                      dict(binding=binding, step=step, intent=intent, **detail))
         if outcome == "unfinished" and reason == "checks_pending" and time.monotonic() < deadline:
             time.sleep(min(5, max(0, deadline - time.monotonic())))
-        elif outcome != "succeeded" and not (action == "abandon" and reason == "interrupted"):
-            raise Refusal(reason)
+        elif outcome != "succeeded":
+            raise Refusal(reason, outcome)

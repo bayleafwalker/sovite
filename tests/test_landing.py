@@ -131,7 +131,7 @@ def setup(installed, tmp_path, monkeypatch):
         elif omit:
             del repo["landing"][omit]
         configure(platform, bundle, return_contract="class-aware")
-        row = platform.submit("incident-forensics", "edit", "cloud-codex", "land", "C0")
+        row = platform.submit("incident-forensics", "edit", "cloud-codex", "land-" + str(len(fake.requests)), "C0")
         worker = Worker(platform)
         job = worker.claim()
 
@@ -153,7 +153,7 @@ def setup(installed, tmp_path, monkeypatch):
                       workspace_id="development", repository_id=repo["id"], base_sha=row.resolved["coordinator_base"],
                       allowed_areas=repo["allowed_areas"], deadline=datetime.fromtimestamp(
                           2100000000, timezone.utc).isoformat(), generation=row.generation, fence=job.execution_fence)
-        root = tmp_path / "scratch"
+        root = tmp_path / row.id
         root.mkdir()
         result = asyncio.run(coordinator._attempt(root, row.resolved, "edit", packet, 1000000, "fake-secret"))
         if not scan:
@@ -305,7 +305,6 @@ def test_runtime_boundary_even_after_release(setup, monkeypatch, reason):
 def test_recheck_at_merge_and_wait(setup, monkeypatch):
     platform, start, fake, _ = setup
     receipt = start()
-    monkeypatch.setattr(owner.time, "sleep", lambda seconds: None)
     fake.checks = "pending"
     monkeypatch.setattr(owner.time, "sleep", lambda seconds: setattr(fake, "checks", "failed"))
     with pytest.raises(Refusal, match="checks_failed"):
@@ -372,6 +371,7 @@ def test_revoked_authority_blocks_resume_but_preserves_history(setup):
         landing(platform, receipt, "run")
     assert landing(platform, receipt, "status")["history"][-1]["reason_code"] == "review_missing"
     assert not fake.done
+    assert landing(platform, receipt, "abandon")["state"] == "abandoned"
 
 
 def mark_check(platform, receipt, mirror):
@@ -446,3 +446,32 @@ def test_no_checks_and_retryable_broker_failure(setup):
         landing(platform, receipt, "run")
     assert landing(platform, receipt, "status")["history"][-1]["outcome"] == "unfinished"
     assert not fake.done
+
+
+def test_one_owner_until_abandon(setup):
+    platform, start, fake, _ = setup
+    first = start()
+    with pytest.raises(Refusal, match="review_missing"):
+        landing(platform, first, "run", approval=None)
+    second = start()
+    with pytest.raises(Refusal, match="repository_busy"):
+        landing(platform, second, "run")
+    assert len(fake.requests) == 3
+    landing(platform, first, "abandon")
+    fake.pr = None
+    fake.effects.clear()
+    assert landing(platform, second, "run")["state"] == "merged"
+
+
+def test_real_admission_requires_explicit_forge_policy(setup):
+    from sovite import policy
+    platform, start, fake, _ = setup
+    with pytest.raises(policy.PolicyError, match="declared synthetic"):
+        policy.check_coordinator("development", {"repository": {"synthetic": False, "landing": {
+            "repository": "github:org/sample"}}})
+    with pytest.raises(policy.PolicyError, match="declared synthetic"):
+        policy.check_coordinator("development", {"repository": {"synthetic": False, "landing": {
+            "repository": "local:org/sample", "admit_real": True}}})
+    receipt = start(synthetic=False, admit_real=True)
+    assert landing(platform, receipt, "run")["state"] == "merged"
+    assert fake.done

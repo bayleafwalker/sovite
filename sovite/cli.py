@@ -423,10 +423,10 @@ def main():
             try:
                 emit(landing(platform, args.receipt, args.action, args.target, wait=args.wait, approval=args.approval))
             except Refusal as exc:
-                emit({"refused": str(exc)})
+                emit({exc.outcome: str(exc)})
                 raise SystemExit(1) from None
             except Exception:
-                emit({"refused": "landing_unavailable"})
+                emit({"unknown": "landing_unavailable"})
                 raise SystemExit(1) from None
             return
         if args.command == "serve":
