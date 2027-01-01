@@ -335,6 +335,8 @@ def test_verify_refusal_and_resume(setup, error):
     with pytest.raises(Refusal, match=error):
         landing(platform, receipt, "run", **({"approval": None} if error == "review_missing" else {}))
     assert fake.effects == ["publish", "pull"]
+    event = landing(platform, receipt, "status")["history"][-1]
+    assert event["step"] == "status" and event["reason_code"] == error
     fake.checks = "success"
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert fake.verifications == 2
@@ -1132,11 +1134,11 @@ def test_local_declaration_requires_marker_on_main(setup, monkeypatch):
     assert landing(platform, receipt, "resolve", observed="merged", target_head=commit)["confirmed"]
 
 
-@pytest.mark.parametrize("change", [dict(number=None), dict(state=None)])
-def test_missing_pull_evidence(change):
+@pytest.mark.parametrize("field", ["number", "state"])
+def test_missing_pull_evidence(field):
     progress = owner.Progress(state="status", number=4, landing_id="id")
     answer = dict(outcome="succeeded", number=4, state="open", landing_id="id", checks="success")
-    answer.pop(next(iter(change)))
+    del answer[field]
     assert owner.decide(progress, "status", answer, {}, {}, None, None)[:2] == ("status", "unknown")
 
 
@@ -1199,6 +1201,8 @@ def test_reject_early_resolve_and_changed_binding(setup, monkeypatch):
 
     monkeypatch.setattr(owner, "candidate", changed)
     with pytest.raises(Refusal, match="history_invalid"):
+        owner.landing(platform, receipt, "review-input")
+    with pytest.raises(Refusal, match="history_invalid"):
         owner.landing(platform, receipt, "run")
     assert not fake.done
 
@@ -1246,3 +1250,33 @@ def test_replay_guards(tamper):
         events.append(intent(13, "merge"))
     with pytest.raises(Refusal, match="history_invalid"):
         owner.replay(events, binding)
+
+
+@pytest.mark.parametrize("failure", [401, 403, 409, "context-no-longer-active", "future-reason",
+                                     "merge-unverified", "forge-outcome-unknown"])
+def test_merge_uncertainty(setup, monkeypatch, failure):
+    platform, start, fake, _ = setup
+    receipt = start()
+
+    def fail(body):
+        request = json.loads(body)
+        if request["operation"] != "merge":
+            return fake.post(body)
+        if isinstance(failure, int):
+            return failure, {}
+        outcome = "unknown" if failure in ("merge-unverified", "forge-outcome-unknown") else "refused"
+        return 200, dict(request, landing_id="lnd_fixture", repeated=False, outcome=outcome, reason_code=failure)
+
+    monkeypatch.setattr(ports, "post", fail)
+    with pytest.raises(Refusal) as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == "unknown"
+    status = landing(platform, receipt, "status")
+    assert status["state"] == "unresolved" and "future-reason" not in json.dumps(status)
+    if failure == "merge-unverified":
+        assert status["history"][-1]["reason_code"] == failure
+    with pytest.raises(Refusal, match="pull_still_open"):
+        owner.landing(platform, receipt, "run")
+    result = landing(platform, receipt, "resolve", observed="still_open",
+                     target_head=git(fake.remote, "rev-parse", "main"))
+    assert result["declared"] == "still_open" and result["state"] == "operator_declared"
