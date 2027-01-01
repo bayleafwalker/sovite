@@ -750,7 +750,7 @@ def test_lost_merge_then_untrusted_reads(setup, monkeypatch):
     assert sum(r["operation"] == "merge" for r in fake.requests) == 1
 
 
-@pytest.mark.parametrize("state", ["open", "closed"])
+@pytest.mark.parametrize("state", ["open", "closed", "moved"])
 def test_delayed_merge(setup, state, monkeypatch):
     platform, start, fake, _ = setup
     receipt = start()
@@ -765,7 +765,10 @@ def test_delayed_merge(setup, state, monkeypatch):
     monkeypatch.setattr(ports, "post", delay)
     fake.override["status"] = {}
     for attempt in range(2):
-        if attempt:
+        if attempt and state == "moved":
+            tip = git(fake.remote, "commit-tree", "main^{tree}", "-p", "main", "-m", "advance")
+            git(fake.remote, "update-ref", "refs/heads/main", tip)
+        elif attempt:
             fake.override["status"]["state"] = state
         with pytest.raises(Refusal) as error:
             landing(platform, receipt, "run")
@@ -777,7 +780,16 @@ def test_delayed_merge(setup, state, monkeypatch):
         landing(platform, receipt, "abandon")
     fake.override.clear()
     fake.post(held[0])
-    assert owner.landing(platform, receipt, "run")["state"] == "merged"
+    if state == "moved":
+        with pytest.raises(Refusal, match="policy_mismatch"):
+            owner.landing(platform, receipt, "run")
+        status = landing(platform, receipt, "status")
+        assert status["state"] == "operator_required"
+        answer = status["history"][-1]["answer"]
+        assert answer["state"] == "merged" and answer["merged_onto"] == tip
+        assert answer["merge_commit"] == git(fake.remote, "rev-parse", "main")
+    else:
+        assert owner.landing(platform, receipt, "run")["state"] == "merged"
     assert len(held) == 1 and fake.done
 
 

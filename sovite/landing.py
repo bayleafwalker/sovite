@@ -271,11 +271,18 @@ def decide(progress, step, answer, grant, binding, approval, current, *, real=Fa
             return unknown("landing_changed")
     if progress.number and answer.get("number", progress.number) != progress.number:
         return unknown("pull_changed")
+    state = answer.get("state")
+    external_merge = (step != "publish" and reason == "pull-request-merged-elsewhere"
+                      and outcome == "refused" and "landing_id" in answer)
+    # A later read can see different policy or a moving target while the
+    # original request is still in flight. Keep polling until it settles.
+    if progress.state == "unresolved" and state != "merged" and not external_merge:
+        return unknown(reason or ("pull_closed" if state == "closed" else "pull_still_open"))
     if (real and step in ("status", "merge") and (outcome == "succeeded" or answer.get("state") == "merged")
             and (answer.get("checks_match") is not True or not answer.get("target_seen")
                  or (answer.get("state") == "merged" and not answer.get("merged_onto")))):
         return "operator_required", "failed", "policy_mismatch"
-    if step != "publish" and reason == "pull-request-merged-elsewhere" and outcome == "refused" and "landing_id" in answer:
+    if external_merge:
         return "merged_by_other", "failed", reason
     if reason == "merged-into-another-branch" and outcome == "failed" and answer.get("state") == "merged" and (
             answer.get("number") == progress.number and progress.number):
@@ -304,7 +311,6 @@ def decide(progress, step, answer, grant, binding, approval, current, *, real=Fa
             or reason in ("target-moved-at-merge", "merge-base-unverified")
             or any(k in answer and answer[k] != current for k in ("target_seen", "merged_onto"))):
         return "operator_required", "failed", reason or "policy_mismatch"
-    state = answer.get("state")
     if state == "merged":
         if not answer.get("merge_commit"):
             return unknown("merge_commit_missing")
@@ -313,8 +319,6 @@ def decide(progress, step, answer, grant, binding, approval, current, *, real=Fa
         return "merged_by_other", "failed", "pull_already_merged"
     if step == "merge":
         return unknown("unexpected_pull_state")
-    if uncertain:
-        return unknown("pull_closed" if state == "closed" else "pull_still_open")
     if state == "closed":
         return "closed", "failed", "pull_closed"
     if step == "publish":
