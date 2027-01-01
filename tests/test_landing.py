@@ -757,10 +757,10 @@ def test_lost_merge_then_untrusted_reads(setup, monkeypatch):
     assert sum(r["operation"] == "merge" for r in fake.requests) == 1
 
 
-@pytest.mark.parametrize("state", ["open", "closed", "moved"])
-def test_delayed_merge(setup, state, monkeypatch):
+@pytest.mark.parametrize("state,real", [("open", False), ("closed", False), ("moved", False), ("moved", True)])
+def test_delayed_merge(setup, state, real, monkeypatch):
     platform, start, fake, _ = setup
-    receipt = start()
+    receipt = start(synthetic=False, admit_real=True, broker_review="not_required") if real else start()
     held = []
 
     def delay(body):
@@ -1192,8 +1192,10 @@ def test_cannot_declare_unsent_merge(setup):
     assert_attribution(platform, receipt)
 
 
-@pytest.mark.parametrize("agrees", [True, False])
-def test_declaration_status_read(setup, agrees):
+@pytest.mark.parametrize("observed,agrees", [
+    ("merged", True), ("merged", False), ("merged_by_other", True), ("merged_elsewhere", True),
+])
+def test_declaration_status_read(setup, observed, agrees):
     platform, start, fake, _ = setup
     receipt = start()
     fake.crash = "merge"
@@ -1201,10 +1203,11 @@ def test_declaration_status_read(setup, agrees):
         landing(platform, receipt, "run")
     with pytest.raises(Refusal, match="observation_required"):
         landing(platform, receipt, "resolve", observed="merged", target_head="bogus")
-    result = landing(platform, receipt, "resolve", observed="merged",
+    result = landing(platform, receipt, "resolve", observed=observed,
                      target_head=fake.commit if agrees else "a" * 40)
-    assert fake.verifications == 2
-    assert result["confirmed"] is agrees and result["state"] == "operator_declared"
+    assert fake.verifications == (1 if observed == "merged_elsewhere" else 2)
+    assert result["confirmed"] is (agrees and observed != "merged_elsewhere")
+    assert result["declared"] == observed and result["state"] == "operator_declared"
     assert owner.landing(platform, receipt, "run") == result
     assert_attribution(platform, receipt)
 

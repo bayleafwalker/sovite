@@ -431,15 +431,27 @@ approval to resume. Each nonterminal state reserves the repository.
 | `unresolved` | Run to read the bound pull again. No second merge is sent. Open and closed both keep the reservation because the original request can still land. Only evidence of a merge or explicit resolution releases it. |
 | `operator_required` | Inspect policy, mirror and broker receipts. Before any possible merge, abandon and start a corrected attempt. After possible dispatch, use resolve. |
 
-A bound first merge refusal returns to `status` for these preconditions.
-Each stops the broker before it asks the forge to merge.
+Sovite retries a merge from `status` only on a bound answer to that
+merge with matching policy, `repeated: false`, and one of the following
+`refused` reasons. Only `forge-read-failed` also qualifies with outcome
+`failed`. This classification depends on the broker implementation in
+`src/cred_broker/landing.py` and `src/cred_broker/forge_merge.py`.
+Recheck it when upgrading the broker. These gates run before dispatch
+or on Forgejo's second pass after the first POST received HTTP 405,
+which the broker treats as a definite rejection.
 
-* `review-missing` means the independent forge approval gate blocked dispatch.
-* `checks-not-successful` means the last check read blocked dispatch.
-* `pull-request-not-mergeable` means the mergeability gate blocked dispatch.
-* `forge-read-failed` means a prerequisite read failed (also reported as
-  `failed`). After dispatch the broker uses `merge-unverified` or
-  `forge-outcome-unknown` for lost evidence.
+* `review-missing` means the broker checked approval of the exact head
+  and stopped before the next merge request.
+* `checks-not-successful` means a pending or failed head check stopped
+  the broker's readiness check.
+* `pull-request-not-mergeable` means the forge's mergeability result
+  blocked the attempt during the broker's preflight.
+* `forge-read-failed` means a prerequisite forge read failed. When a
+  merge may have been accepted, the broker instead reports missing
+  confirmation as `merge-unverified` or `forge-outcome-unknown`.
+
+A repeated refusal, an unknown outcome or `forge-merge-refused` cannot
+establish no change. The last can follow a merge request to the forge.
 
 Transport failures, HTTP 400/401/403/409, an inactive session and unknown
 merge answers leave a possible send unresolved. A status refusal cannot
@@ -453,16 +465,28 @@ Other terminal states are `merged`, `merged_elsewhere` (another branch),
 All terminal states release the reservation. A merged status alone after
 dispatch establishes the pull state without identifying the merger.
 
-For a possible merge in `unresolved` or `operator_required`, inspect forge
-and broker receipts and establish that no request is still in flight before
-using, for example,
+Before resolving `unresolved` or `operator_required`, stop concurrent
+landing work. In the broker's landing receipts match the repository,
+subject, branch, candidate head and pull number to the merge dispatch.
+Find the answer receipt for that merge after its last `started` receipt.
+A status read, an open or closed pull, or elapsed time cannot establish
+that the request finished. If the answer leaves the forge operation
+uncertain, reconcile the forge's request logs and target history to
+verify completion or rejection. If the receipt is missing or you cannot
+rule out a pending request, keep the reservation and investigate.
+For a local fixture, verify that the owner and its Git subprocesses have
+exited and inspect the merge marker and main.
+
+Record the observation with e.g.
 `sovite landing resolve "$receipt" --observed closed --target-head "$sha"`.
 Use `closed` or `still_open` with the actual target tip, or `merged`,
-`merged_elsewhere` or `merged_by_other` with the merge commit. The local
+`merged_elsewhere` or `merged_by_other` with the merge commit. Only
+`merged` and `merged_by_other` can receive confirmation. It corroborates
+the commit on the target, without identifying who merged it. The local
 route requires the attempt marker at that commit and ancestry on main.
-For the broker route Sovite attempts a fresh authorized status read and
-records whether the merge commit agrees. After revocation or without
-agreement it records an unconfirmed declaration. Even corroborated
+For the broker route Sovite attempts a fresh authorized status read.
+After revocation or without agreement it records an unconfirmed
+declaration. A merge on main cannot confirm `merged_elsewhere`. Even corroborated
 declarations remain separate from automatic success. Neither abandon nor
 resolve undoes a change.
 

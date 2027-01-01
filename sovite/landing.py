@@ -423,7 +423,7 @@ def finish_manually(platform, actor, job, events, progress, action, observed, ta
                 "observation_required")
     elif progress.unresolved or (progress.state == "operator_required" and progress.merge_sent):
         raise Refusal("merge_unresolved", "unknown")
-    verify = resolving and observed.startswith("merged")
+    verify = resolving and observed in ("merged", "merged_by_other")
     detail = dict(binding=binding, step=action, subject=job.caller, reviewer=grant["reviewer"],
                   required_checks=grant["required_checks"])
     with db.sessions.begin() as session:
