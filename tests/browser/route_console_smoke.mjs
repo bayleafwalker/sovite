@@ -37,6 +37,13 @@ try{
   const context=await browser.newContext({viewport:{width:1440,height:1000},timezoneId:"UTC"});
   const page=await context.newPage();
   const errors=[];page.on("pageerror",error=>errors.push(error.message));
+  await page.route("**/api/operator-recipes",async route=>{
+    const response=await route.fetch(),json=await response.json();
+    json.items[0].schedule={at:"09:30",timezone:"Europe/Helsinki"};
+    json.items[0].schedule_error="schedule_timezone_unavailable";
+    json.unauthenticated_refusals={invalid_signature:27,oversized:3};
+    await route.fulfill({response,json});
+  });
   await page.goto(origin+"/#routes");
   await page.getByLabel("Operator token",{exact:true}).fill(token);
   await page.getByRole("button",{name:"Sign in to platform"}).click();
@@ -205,6 +212,9 @@ try{
   await page.getByRole("link",{name:"Recipes",exact:true}).first().click();
   await page.getByRole("heading",{name:"Recipes",exact:true}).waitFor();
   await page.getByRole("link",{name:"Preview route policy",exact:true}).waitFor();
+  await page.getByText("Schedule Timezone Unavailable",{exact:true}).waitFor();
+  await page.getByText(/Unauthenticated event refusals.*Invalid Signature 27.*Oversized 3/).waitFor();
+  await page.unroute("**/api/operator-recipes");
   await page.getByRole("button",{name:"Draft recipe",exact:true}).click();
   await page.getByRole("heading",{name:"Draft a recipe"}).waitFor();
   await page.locator("#draft-recipe-id").fill("browser-draft");await page.locator("#draft-recipe-name").fill("Browser fixture draft");

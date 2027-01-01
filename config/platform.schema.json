@@ -226,8 +226,160 @@
             "type": "string",
             "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\\n)"
           },
+          "schedule": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "at",
+                  "missed"
+                ],
+                "properties": {
+                  "at": {
+                    "type": "string",
+                    "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?!\\n)"
+                  },
+                  "missed": {
+                    "enum": [
+                      "run_once",
+                      "skip"
+                    ]
+                  },
+                  "timezone": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_+/-]+$(?!\\n)"
+                  },
+                  "weekdays": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "minItems": 1,
+                    "maxItems": 7,
+                    "items": {
+                      "enum": [
+                        "mon",
+                        "tue",
+                        "wed",
+                        "thu",
+                        "fri",
+                        "sat",
+                        "sun"
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "interval_minutes",
+                  "missed"
+                ],
+                "properties": {
+                  "interval_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 525600
+                  },
+                  "missed": {
+                    "enum": [
+                      "run_once",
+                      "skip"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          },
           "event_enabled": {
             "type": "boolean"
+          },
+          "event_binding": {
+            "type": "object",
+            "required": [
+              "source",
+              "event"
+            ],
+            "properties": {
+              "source": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+              },
+              "event": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+              },
+              "actions": {
+                "type": "array",
+                "uniqueItems": true,
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+                }
+              },
+              "refs": {
+                "type": "array",
+                "uniqueItems": true,
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                }
+              },
+              "sender_associations": {
+                "type": "array",
+                "uniqueItems": true,
+                "minItems": 1,
+                "items": {
+                  "enum": [
+                    "OWNER",
+                    "MEMBER",
+                    "COLLABORATOR",
+                    "CONTRIBUTOR",
+                    "FIRST_TIMER",
+                    "FIRST_TIME_CONTRIBUTOR",
+                    "MANNEQUIN",
+                    "NONE"
+                  ]
+                }
+              },
+              "repository": {
+                "type": "string",
+                "maxLength": 201
+              },
+              "task_data": {
+                "type": "object",
+                "required": [
+                  "class",
+                  "fields"
+                ],
+                "properties": {
+                  "class": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+                  },
+                  "fields": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "minItems": 1,
+                    "items": {
+                      "enum": [
+                        "repository",
+                        "ref",
+                        "number",
+                        "title"
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
           },
           "owner_dispatch_policy": {
             "type": "string",

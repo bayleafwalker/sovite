@@ -27,6 +27,8 @@ secureCookies: true
 control:
   replicas: 1
   operatorRecipesSchedulerEnabled: false
+  # Existing Secret with a sources.json key, mounted only by control.
+  recipeEventSourcesSecret: ""
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 512Mi}
