@@ -267,7 +267,20 @@ SCHEMA = {
 # can declare local development coordinators.
 BUNDLE_HARNESS = copy.deepcopy(DEFINITIONS["harnesses"])
 BUNDLE_HARNESS["properties"]["kind"]["enum"].extend(COORDINATORS)
+LANDING = obj(["repository", "origin", "target"], {
+    "repository": {"type": "string", "maxLength": 256,
+                   "pattern": r"^(forgejo|github):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\n)"},
+    "origin": {"type": "string", "maxLength": 256,
+               "pattern": r"^https://[a-zA-Z0-9.-]+(:[0-9]+)?$(?!\n)"},
+    "target": ID,
+    "reviewer": {"type": "string", "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$(?!\n)"},
+    "required_checks": {**REFS, "items": REF_TEXT},
+    "excluded_paths": {**REFS, "items": REF_TEXT},
+    "allow_workflows": {"type": "boolean"},
+    "accept_forgejo_release_authority": {"const": "write-repository-spans-files-prs-and-releases"},
+})
 BUNDLE_HARNESS["properties"]["repository"] = obj(["id", "mirror_root", "branch", "allowed_areas"], {
+    "landing": LANDING,
     "id": ID, "mirror_root": REF_TEXT, "branch": REF_TEXT, "synthetic": {"type": "boolean"},
     "allowed_areas": {"type": "array", "items": REF_TEXT, "minItems": 1,
                       "maxItems": 256, "uniqueItems": True},

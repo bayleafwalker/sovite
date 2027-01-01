@@ -304,6 +304,7 @@ async def _attempt(directory, recipe, task, packet_data, limit, credential):
         "repository_id": repo["id"], "base": packet.base_sha, "head": candidate["tip_sha"],
         "branch": branch, "harness": harness["kind"], "model": recipe["model"]["model"],
         "start": start, "stop": stop, "outcome": "completed"}}
+    result["credential_scan"] = candidate["bundle_sha256"]
     _reject_credentials(base64.b64decode(candidate["bundle_base64"]), secrets)
     _reject_credentials(json.dumps(result, ensure_ascii=False).encode(), secrets)
     return result

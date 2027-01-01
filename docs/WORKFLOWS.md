@@ -11,7 +11,10 @@ the delivery loop: decomposing work, starting sessions, collecting evidence,
 counting review failures, maintaining blockers and selecting a candidate. Sovite
 does not yet run an unattended workflow scheduler or automatically create or
 merge pull requests. A declared `completion.route: merge` records an intended
-handoff; it grants no repository authority and causes no merge.
+handoff and grants no repository authority. The 2027-01-01 operator decision
+added a separate [coordinator landing step](repository-runtime.md#coordinator-landing)
+for explicitly granted synthetic repositories in development. A workflow route
+alone still causes no merge.
 
 ## Boundary decision (ADR decision 7)
 

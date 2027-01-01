@@ -117,9 +117,12 @@ cancel, interruption recovery, recovery release, repair, native activation read
 and candidate retention), the currentness guard and the repository-only worker
 mode are unavailable unless `SOVITE_REPOSITORY_RUNTIME_CONFIG` composes a
 protected [repository runtime](docs/repository-runtime.md). The native VM driver
-is source-only. No installed observer, qualified native execution profile,
-automatic provider allocation or merge authority exists. Source or
-configuration does not establish them. See the
+is source-only. These releases provided no installed observer, qualified native
+execution profile, automatic provider allocation or merge authority. On
+2027-01-01 the operator assigned dispatched coordinators responsibility for
+merging to main. Only the separate [landing command](docs/repository-runtime.md#coordinator-landing)
+can exercise this authority, under an explicit grant for a synthetic development
+repository. Model sessions retain no forge access. See the
 [implementation status table](docs/PLATFORM-SPEC.md#implementation-status-2026-11-07),
 the [repository-session workspace decision record](docs/plans/2026-10-25-repository-session-workspace-foundation.md)
 and [the portable-workflow plan](docs/plans/2026-10-24-portable-agent-workflows.md).

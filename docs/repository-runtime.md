@@ -254,7 +254,9 @@ Bubblewrap cannot start. A separate clean checkout receives the commits for
 candidate checks. The CLI must leave a clean tree and linear commits on
 `session/<attempt-id>` within the allowed areas. The intermediate bundle is
 bounded to 4 MiB and the export is subject to the existing request size limit.
-There is no forge credential, push, pull request or merge step.
+The original profile ended here with no forge credential, push, pull request
+or merge authority. The operator decision of 2027-01-01 added a separate
+[coordinator landing step](#coordinator-landing). The model still stops here.
 
 ### Boundary before real work
 
@@ -282,3 +284,118 @@ Verify deadline, cancellation, crash recovery, provider reservation and
 settlement, and the [supervisor and guest boundary](native-recipient-guest-boundary.md)
 including network controls before real dispatch. A sandbox claim or VM still
 needs deployment evidence for those controls. Forge authority is separate.
+
+## Coordinator landing
+
+On 2027-01-01 the operator made dispatched coordinator sessions responsible
+for landing their finished work on main. The coordinator invokes a separate
+owner process after the confined model exits. The worker never starts this
+process. Enforced mode, non-synthetic repositories and ordinary repository
+runs cannot use it. No chart setting enables it.
+
+Before submission, add this example under the coordinator harness's
+`repository` in a trusted development bundle. The operator owns the association
+between the synthetic mirror, remote, CI contexts and reviewer. Use a dedicated
+harness for each grant. Treat the HTTPS origin as a credential recipient.
+
+```yaml
+landing:
+  repository: forgejo:fixtures/sample
+  origin: https://forge.example.invalid
+  target: main
+  required_checks: [unit, integration]
+  reviewer: fixture-reviewer
+  excluded_paths: [src/release, tests/privileged.py]
+  accept_forgejo_release_authority: write-repository-spans-files-prs-and-releases
+```
+
+The target must equal the configured branch and be `main`. Every changed path
+in every commit must be in an allowed area. Exclusions are exact relative
+paths or directory prefixes. The default also excludes workflows in
+`.forgejo/workflows`, `.gitea/workflows` and `.github/workflows`. Setting
+`allow_workflows: true` lifts only that default. It cannot expand provider
+permissions or override explicit exclusions.
+
+List every required CI context or check-run name. At least one is required.
+Use an independent reviewer account controlled separately from the coordinator
+and the forge writer. Its latest decisive review must approve the exact head,
+must remain current and cannot be by the PR author. The repository must
+enforce the checks, review and target protections server-side for this writer,
+including protection against bypass and retargeting. The REST calls pin the
+head. They cannot atomically pin main, review state and statuses together.
+Require trusted CI producers and reserve the `session/` branch namespace.
+
+### Operating and recovering a landing
+
+Use the trusted Sovite operator environment with access to the existing
+database and private artifact store. Pass the original job receipt.
+
+```sh
+sovite landing run "$receipt" --target main --wait 60
+sovite landing status "$receipt"
+sovite landing abandon "$receipt"
+```
+
+Only `run` starts or resumes publication. `status` reads local history without
+contacting the broker or forge. The output shows the next step, any open
+intent, PR number when known, and ordered events with timestamps and fixed
+outcomes. An intent commits before each push, PR open, verification or merge.
+A receipt references that intent and the same attempt, target, refs, artifact
+digest, policy generation and grant digest. The owner checks the audit chain
+and event order. Protect the database and retain external audit checkpoints
+to detect replacement of the entire local history.
+
+The owner reauthorizes the job and matches its release event to the stored
+artifact. The worker's successful credential scan covers uncompressed objects
+including deleted files, bundle bytes and the final result. A release must
+include its scanned bundle digest. Older sessions without that evidence require
+a new session. The owner imports into a fresh bare repository and checks
+ancestry and mergeability against freshly fetched main. A clean advance is
+allowed. For `rebase_needed`, refresh the mirror and run a new session. There
+is no force push, branch rewrite or automatic rebase.
+
+The attempt branch is `session/<job-id>-<attempt-number>`. Resume reuses the
+exact branch and PR and checks for a completed merge before retrying. A
+conflicting ref, mismatched PR or closed unmerged PR stops publication.
+Pending checks poll at five-second intervals within the wait budget. A single
+request may outlast the budget. Missing or failed checks and missing approval
+stop the command. Rerun after CI or review changes. All gates run again before
+merge. Each effect holds the database authority lock through its receipt,
+which can delay other operations on a slow forge. Use a dedicated development
+instance. The lock is released between polls.
+
+Abandonment records a terminal local stop. It never deletes a branch, closes a
+PR or undoes a merge. An interrupted push or PR creation may have succeeded.
+Inspect the recorded branch on the forge before cleanup. An uncertain merge
+must be reconciled against the forge before abandonment can finish. A revoked
+grant blocks further effects. Local history remains readable.
+
+### Broker and first use
+
+Provision Git with `merge-tree --write-tree`, a trusted PATH containing the
+packaged `credctl`, trusted TLS roots and an enrolled identity for exactly
+one registered synthetic repository. The Git HTTPS URL must resolve at the
+broker to the same repository as the canonical API locator. Grant only
+`repo.write`, `pr.manage` and `pr.merge`. The Git helper receives the full
+repository path. REST operations use `credctl exec` with that repository and
+one capability at a time. Leases live only in the Git/helper or isolated
+request process for that operation. No token goes into the job, model,
+journal, command arguments, configuration file or poll loop. Lease expiry
+is broker-controlled. Sovite caches no lease and does not revoke it remotely.
+
+Forgejo's `write:repository` also permits releases. The exact opt-in string
+above acknowledges this gap for synthetic development only. On GitHub use
+`repository: github:OWNER/NAME`, `origin: https://github.com` and omit the
+Forgejo acknowledgement. Only public repositories with anonymously readable
+checks and statuses qualify. Private or inaccessible check data yields
+`github_public_checks_required`. Anonymous API rate limits apply.
+
+The tests use local Git and simulated wire responses. Before relying on the
+path, exercise the enrolled identity, exact remote mapping, permissions,
+status and review payloads, branch protections, races and recovery on a
+disposable synthetic forge repository. Before admitting **any non-synthetic
+repository**, the broker needs narrower Forgejo operations excluding release
+authority or broker-mediated operations, and GitHub check and status read
+permissions (`checks:read` and `statuses:read`). Only the operator can lift
+this precondition. This implementation continues to reject real repositories
+even if broker capabilities change.

@@ -28,7 +28,7 @@ from .worker import Worker, healthy_worker_count
 
 _COMMAND_GROUPS = (
     ("Start here", ("init",)),
-    ("Daily operations", ("serve", "worker", "worker-health", "workflow", "ops")),
+    ("Daily operations", ("serve", "worker", "worker-health", "workflow", "ops", "landing")),
     ("Inspect", ("validate", "provision-plan", "runtime-binding", "assess", "audit", "review-enrollment-intents")),
     ("Change", ("compile", "reload", "activate", "qualify", "recovery-lock")),
     ("Maintain", ("qualification-export", "qualification-import")),
@@ -193,6 +193,11 @@ def _build_parser():
                           help="migrate applies schema changes; check is read-only")
     commands.add_parser("init", help="Initialize the platform and import its first configuration revision",
                         description="Initialize platform state and import the first configuration revision.")
+    land = commands.add_parser("landing", help="Land or inspect a synthetic coordinator candidate")
+    land.add_argument("action", choices=("run", "status", "abandon"))
+    land.add_argument("receipt")
+    land.add_argument("--target", default="main")
+    land.add_argument("--wait", type=int, default=60, help="Seconds to poll pending checks")
     serve = commands.add_parser("serve", help="Run the operator API and console",
                                 description="Run the Sovite operator API and web console.")
     serve.add_argument("--host", default="127.0.0.1", metavar="HOST", help="Bind address (default: 127.0.0.1)")
@@ -412,6 +417,17 @@ def main():
             emit(asyncio.run(assessment(settings, args.output)))
             return
         platform = Platform(settings)
+        if args.command == "landing":
+            from .landing import landing, Refusal
+            try:
+                emit(landing(platform, args.receipt, args.action, args.target, wait=args.wait))
+            except Refusal as exc:
+                emit({"refused": str(exc)})
+                raise SystemExit(1) from None
+            except Exception:
+                emit({"refused": "landing_unavailable"})
+                raise SystemExit(1) from None
+            return
         if args.command == "serve":
             import uvicorn
             from .api import create_app
