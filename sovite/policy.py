@@ -7,6 +7,7 @@ accepting a configuration is deliberately not an assertion that they exist.
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import json
 import re
@@ -302,7 +303,21 @@ SCHEMA = {
 # can declare local development coordinators.
 BUNDLE_HARNESS = copy.deepcopy(DEFINITIONS["harnesses"])
 BUNDLE_HARNESS["properties"]["kind"]["enum"].extend(COORDINATORS)
+LANDING = obj(["repository", "attempt_branches", "target"], {
+    "repository": {"type": "string", "maxLength": 256,
+                   "pattern": r"^(forgejo|github|local):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\n)"},
+    "attempt_branches": {"type": "string", "maxLength": 200},
+    "admit_real": {"type": "boolean"},
+    "broker_review": {"enum": ["required", "not_required"]},
+    "review_key": {"type": "string", "pattern": r"^[0-9a-f]{64}$(?!\n)"},
+    "target": ID,
+    "reviewer": {"type": "string", "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$(?!\n)"},
+    "required_checks": {**REFS, "items": REF_TEXT},
+    "excluded_paths": {**REFS, "items": {**REF_TEXT, "maxLength": 4096}},
+    "allow_workflows": {"type": "boolean"},
+})
 BUNDLE_HARNESS["properties"]["repository"] = obj(["id", "mirror_root", "branch", "allowed_areas"], {
+    "landing": LANDING,
     "id": ID, "mirror_root": REF_TEXT, "branch": REF_TEXT, "synthetic": {"type": "boolean"},
     "allowed_areas": {"type": "array", "items": REF_TEXT, "minItems": 1,
                       "maxItems": 256, "uniqueItems": True},
@@ -386,8 +401,48 @@ def _endpoint(value: str, label: str, *, local: bool) -> None:
 def check_coordinator(mode, harness):
     if mode != "development":
         raise PolicyError("coordinator_development_only", "Coordinator sessions require development mode.")
-    if harness.get("repository", {}).get("synthetic") is not True:
+    repo = harness.get("repository", {})
+    grant = repo.get("landing", {})
+    admitted = (repo.get("synthetic") is False and grant.get("admit_real") is True
+                and grant.get("repository", "").startswith(("github:", "forgejo:")))
+    if admitted and "broker_review" not in grant:
+        _fail("Real landing requires an explicit broker_review policy")
+    if repo.get("synthetic") is not True and not admitted:
         raise PolicyError("coordinator_synthetic_only", "Coordinator sessions require a declared synthetic repository.")
+
+
+def _validate_landing(repo):
+    grant = repo["landing"]
+    if grant["target"] != repo["branch"] or grant["target"] != "main":
+        _fail("Landing target must be the granted main branch")
+    checks = grant.get("required_checks")
+    if not checks or any(c != c.strip() or not c.isprintable() or "*" in c or "?" in c for c in checks):
+        _fail("Landing requires exact check names")
+    if not valid_landing_path(grant["attempt_branches"], attempt=True):
+        _fail("Invalid landing attempt branch pattern")
+    for path in grant.get("excluded_paths", []):
+        if not valid_landing_path(path):
+            _fail("Landing exclusions must be plain relative paths")
+
+
+def valid_landing_path(value, *, attempt=False):
+    parts = value.split("/")
+    if attempt:
+        return (len(parts) > 1 and "*" not in parts[0] and "**" not in value
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/*-]{0,199}", value) is not None
+                and ".." not in value and not value.startswith("refs/")
+                and all(p and not p.startswith(".") and not p.endswith((".", ".lock")) for p in parts))
+    return (re.fullmatch(r"[A-Za-z0-9 ._+@/-]{1,4096}", value) is not None
+            and all(0 < len(p) <= 255 and p.strip() == p and not p.endswith(".")
+                    and p.casefold() != ".git" for p in parts))
+
+
+def allows_attempt(pattern, branch):
+    # Broker stars consume at least one character and never cross a slash.
+    parts, names = pattern.split("/"), branch.split("/")
+    return (valid_landing_path(pattern, attempt=True) and len(parts) == len(names)
+            and all(fnmatch.fnmatchcase(name, part.replace("*", "?*"))
+                    for part, name in zip(parts, names)))
 
 
 def validate_bundle(bundle: dict) -> dict:
@@ -400,6 +455,8 @@ def validate_bundle(bundle: dict) -> dict:
         path = ".".join(map(str, err.absolute_path)) or "bundle"
         _fail(f"{path}: {err.message}")
     for harness in bundle["harnesses"]:
+        if "landing" in harness.get("repository", {}):
+            _validate_landing(harness["repository"])
         if COORDINATORS.keys() & set(harness.get("capabilities", [])):
             _fail("Coordinator sessions require an explicit harness kind")
         if harness["kind"] in COORDINATORS:

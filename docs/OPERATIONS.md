@@ -682,6 +682,15 @@ only to the explicitly supplied `--private-artifact` path. The summary is bounde
 execution evidence; it does not accept Vuoro work or qualify hosted operation.
 
 
+### Coordinator landing decision of 2027-01-01
+
+The earlier releases below had no merge authority. The operator now assigns
+main-branch landing to dispatched coordinators through a separate owner command.
+Development mode and an explicit repository grant are required. See the
+[grant, recovery procedure and first-use requirements](repository-runtime.md#coordinator-landing).
+The repository runtime, workflow handoffs and model sessions retain their
+original limits.
+
 ### Candidate 0.1.22
 
 The fresh 0.1.22 candidate includes the native-harness startup credential guard
