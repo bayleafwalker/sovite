@@ -19,7 +19,7 @@ jobs:
           if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          bwrap --unshare-all --ro-bind / / --size 1048576 --tmpfs /tmp -- /bin/true
+          bwrap --unshare-all --ro-bind / / --size 1048576 --tmpfs /tmp -- true
       - name: Delegate resource controllers to the disposable runner user
         run: |
           uid=$(id -u)
