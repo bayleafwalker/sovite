@@ -95,6 +95,14 @@ An installed `output_contracts` entry names the source ceiling, output class, pe
 
 Approvers perform the configured verification procedure before approval. Digests identify the artifacts considered; pinned evidence records the decision inputs. Neither alone proves the procedure was correctly performed. Source and release authority are checked again when approved content is read or transferred.
 
+## Development coordinator sessions
+
+`GET /api/coordinator-sessions/{receipt}` returns session metadata for the
+submitting caller under a current class-aware grant with output clearance.
+MCP `task_status` returns the verified session and candidate bundle on success.
+See [configuration, record fields and real repository prerequisites](repository-runtime.md#development-coordinator-sessions).
+Only development installations and explicitly synthetic repositories qualify.
+
 ## External native harness contract
 
 The worker sends the following exact body to the configured agent-http service's `POST /run` endpoint:

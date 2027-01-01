@@ -166,7 +166,7 @@ def token_headers(config: dict) -> dict[str, str]:
 def subscription_token(harness: dict) -> str:
     auth = harness.get("authentication", {})
     name = auth.get("credential_env")
-    value = os.environ.get(name, "") if isinstance(name, str) else ""
+    value = os.environ.get(name, "").strip() if isinstance(name, str) else ""
     if auth.get("mode") != "subscription" or not value:
         raise RuntimeFailure("subscription_credential_missing")
     return value
@@ -186,7 +186,7 @@ def _chatgpt_auth(raw: bytes) -> dict:
 
 
 def _credential_bytes(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
@@ -198,8 +198,8 @@ def _credential_bytes(path: Path) -> bytes:
 
 
 @contextlib.contextmanager
-def codex_subscription_auth(harness: dict, native_home: Path):
-    """Use only an explicit file profile and retain refreshes across all outcomes."""
+def codex_subscription_auth(harness: dict, native_home: Path, *, disposable=False):
+    """Persist refreshes only for the answer-only profile."""
     auth = harness.get("authentication", {})
     name = auth.get("credential_file_env")
     value = os.environ.get(name, "") if isinstance(name, str) else ""
@@ -218,6 +218,9 @@ def codex_subscription_auth(harness: dict, native_home: Path):
             raise RuntimeFailure("subscription_profile_busy", True) from None
         original = _credential_bytes(source)
         _chatgpt_auth(original)
+        if disposable:
+            yield original.decode()
+            return
         native_home.mkdir(parents=True, exist_ok=True)
         target = native_home / "auth.json"
         target.write_bytes(original)
@@ -781,6 +784,52 @@ class AdapterRunner:
             raise RuntimeFailure("native_tools_unsupported")
         if recipe.get("mode", "development") == "enforced" and not isolated:
             raise RuntimeFailure("native_process_requires_external_isolation")
+
+    async def launch_coordinator(self, recipe, task, work, prefix, credential):
+        """Run one tool-enabled subscription CLI inside the supplied attempt boundary."""
+        from .policy import COORDINATORS, check_coordinator
+        harness, model = recipe["harness"], recipe["model"]
+        check_coordinator(recipe.get("mode"), harness)
+        kind = COORDINATORS[harness["kind"]]
+        self.native_subscription_guard(recipe, kind.removeprefix("native-") + "-subscription", False)
+        await self.verify_model_identity(model)
+        env = dict(HOME="/home/session", TMPDIR="/tmp", LANG="C.UTF-8",
+                   PATH="/runtime:/usr/local/bin:/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="",
+                   GIT_AUTHOR_NAME="Sovite", GIT_COMMITTER_NAME="Sovite",
+                   GIT_AUTHOR_EMAIL="session@example.invalid", GIT_COMMITTER_EMAIL="session@example.invalid")
+        instructions = (recipe["agent"].get("instructions", "") +
+                        "\nCommit on the current session branch. Do not push or contact a forge. "
+                        "Allowed paths: " + json.dumps(harness["repository"]["allowed_areas"]))
+        env.update(HTTPS_PROXY="http://127.0.0.1:18080", https_proxy="http://127.0.0.1:18080")
+        command = [*prefix, "/runtime/python3", "-IS", "/runtime/proxy.py", "/runtime/cli"]
+        if kind == "native-codex":
+            env["CODEX_HOME"] = "/home/session/.codex"
+            command += ["exec", "--json", "--sandbox", "workspace-write", "--add-dir", "/work/.git",
+                        "--model", model["model"], "-c", 'model_provider="openai"',
+                        "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
+                        "-c", "features.shell_tool=true", "-c", 'web_search="disabled"',
+                        "-c", "features.hooks=false", "-c", "features.apps=false"]
+            effort = model.get("parameters", {}).get("reasoning_effort")
+            if effort is not None:
+                command += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
+            await self.native_process([*command, "-"], cwd=work, env=env,
+                                      prompt=instructions + "\n\n" + task, capture=False)
+            return
+        env.update(CLAUDE_CODE_OAUTH_TOKEN=credential,
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST="1")
+        tools = "Read,Glob,Grep,Edit,Write,Bash"
+        command += ["--print", "--output-format", "json", "--model", model["model"],
+                    "--tools", tools, "--allowedTools", tools, "--permission-mode", "dontAsk",
+                    "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                    "--setting-sources", "", "--no-session-persistence", "--append-system-prompt", instructions]
+        raw = await self.native_process(command, cwd=work, env=env, prompt=task)
+        try:
+            result = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            raise RuntimeFailure("native_protocol_error") from None
+        if not isinstance(result, dict) or result.get("is_error") or result.get("subtype") != "success":
+            raise RuntimeFailure("native_runtime_failed")
 
     async def native_codex_subscription(self, recipe: dict, task: str, job_id: str, *, isolated: bool = False) -> dict:
         self.native_subscription_guard(recipe, "codex-subscription", isolated)

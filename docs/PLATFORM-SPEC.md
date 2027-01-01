@@ -84,7 +84,7 @@ The implementation uses a shared database-backed job queue and transactional sta
 
 ### Execution plane
 
-Ollama provides local model serving. The diagnostic harness implements a bounded tool-calling procedure over configured model endpoints and an explicit tool allowlist. Fixed native services support Codex, Claude Code and OpenCode, with explicit provider and credential bindings, their own small durable execution ledger and no control-plane database, artifact or operator credentials. New subscription and Go launchers produce answers in fresh task directories with native tools denied; they do not yet provide a repository editing session.
+Ollama provides local model serving. The diagnostic harness implements a bounded tool-calling procedure over configured model endpoints and an explicit tool allowlist. Fixed native services support Codex, Claude Code and OpenCode, with explicit provider and credential bindings, their own small durable execution ledger and no control-plane database, artifact or operator credentials. The fixed subscription and Go services produce answers in fresh task directories with native tools denied. Separate [coordinator harnesses](repository-runtime.md#development-coordinator-sessions) allow Claude Code or Codex tools only in development on declared synthetic repositories. [Real repository qualification](repository-runtime.md#boundary-before-real-work) remains required.
 
 The agent's `max_steps` setting bounds iterations in the diagnostic `tool-agent` harness. Native CLIs retain their own internal task loops; Sovite bounds execution with service and job timeouts, lease renewal, bounded output and process-group cancellation. Sovite does not enforce a native CLI turn count.
 
@@ -509,6 +509,7 @@ only.
 | Caller MCP surface, receipts, result readers, attempt lineage | Released | [API contract](API_CONTRACT.md), [Caller discovery](CALLER-DISCOVERY.md) |
 | Signed qualification, export/import, enforced-mode gates | Released | [Security](SECURITY.md) |
 | Local, Compose and Helm installs; explicit offline migration (schema 7) | Released | [Operations](OPERATIONS.md) |
+| Tool-enabled Claude Code and Codex coordinator sessions | Development only, explicitly declared synthetic repositories | [Coordinator sessions](repository-runtime.md#development-coordinator-sessions) |
 | Native answer-only Codex, Claude and OpenCode Go launchers | Released, with synthetic validation only; no live account qualification | [README](../README.md#subscription-models-and-opencode-go) |
 | Vuoro owner catalog adapter (0.1.16); hosted compile/activate over the API (0.1.17) | Released, opt-in | [Vuoro integration](integrations/vuoro-private-workflow.md) |
 | Remote worker execution API (`agent-http-v1`), remote worker CLI | Source-only, disabled (opt-in) | [Worker execution candidate](contracts/worker-execution-v1-candidate.md), [Remote boundary](plans/2026-10-24-worker-remote-boundary.md) |

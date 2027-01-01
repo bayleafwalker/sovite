@@ -47,6 +47,7 @@ DIGEST = {"type": "string", "pattern": r"^sha256:[0-9a-f]{64}$(?!\n)"}
 REFS = {"type": "array", "items": ID, "uniqueItems": True, "maxItems": 100}
 ENV_NAME = {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,95}$"}
 NATIVE_HARNESSES = {"native-codex", "native-claude", "native-opencode"}
+COORDINATORS = {"coordinator-codex": "native-codex", "coordinator-claude": "native-claude"}
 SUBSCRIPTION_HARNESSES = {"codex-subscription": "native-codex", "claude-subscription": "native-claude"}
 SUBSCRIPTION_HOSTS = {"codex-subscription": {"chatgpt.com", "auth.openai.com"},
                       "claude-subscription": {"api.anthropic.com"}}
@@ -262,6 +263,17 @@ SCHEMA = {
 }
 
 
+# The hosting envelope imports DEFINITIONS directly. Only platform bundles
+# can declare local development coordinators.
+BUNDLE_HARNESS = copy.deepcopy(DEFINITIONS["harnesses"])
+BUNDLE_HARNESS["properties"]["kind"]["enum"].extend(COORDINATORS)
+BUNDLE_HARNESS["properties"]["repository"] = obj(["id", "mirror_root", "branch", "allowed_areas"], {
+    "id": ID, "mirror_root": REF_TEXT, "branch": REF_TEXT, "synthetic": {"type": "boolean"},
+    "allowed_areas": {"type": "array", "items": REF_TEXT, "minItems": 1,
+                      "maxItems": 256, "uniqueItems": True},
+})
+SCHEMA["properties"]["harnesses"]["items"] = BUNDLE_HARNESS
+
 SCHEMA_V1ALPHA2 = copy.deepcopy(SCHEMA)
 SCHEMA_V1ALPHA2["$id"] = "urn:sovite:platform-bundle:v1alpha2"
 SCHEMA_V1ALPHA2["required"] += ["restricted_class", "connector_roles"]
@@ -336,6 +348,13 @@ def _endpoint(value: str, label: str, *, local: bool) -> None:
         _fail(f"{label}: cloud endpoints require HTTPS")
 
 
+def check_coordinator(mode, harness):
+    if mode != "development":
+        raise PolicyError("coordinator_development_only", "Coordinator sessions require development mode.")
+    if harness.get("repository", {}).get("synthetic") is not True:
+        raise PolicyError("coordinator_synthetic_only", "Coordinator sessions require a declared synthetic repository.")
+
+
 def validate_bundle(bundle: dict) -> dict:
     """Return an independent validated bundle; reject unresolved/unsafe bindings."""
     v2 = isinstance(bundle, dict) and bundle.get("apiVersion") == "sovite.platform/v1alpha2"
@@ -345,6 +364,15 @@ def validate_bundle(bundle: dict) -> dict:
         err = errors[0]
         path = ".".join(map(str, err.absolute_path)) or "bundle"
         _fail(f"{path}: {err.message}")
+    for harness in bundle["harnesses"]:
+        if COORDINATORS.keys() & set(harness.get("capabilities", [])):
+            _fail("Coordinator sessions require an explicit harness kind")
+        if harness["kind"] in COORDINATORS:
+            check_coordinator(bundle["mode"], harness)
+            if harness.get("idempotent") or "endpoint" in harness or "cancel_endpoint" in harness:
+                _fail("Coordinator sessions are local and cannot be replayed")
+        elif "repository" in harness:
+            _fail("Only coordinator harnesses accept a repository")
     for item in (*bundle["models"], *bundle["harnesses"], *bundle["tools"]):
         auth = item.get("authentication", {})
         if PERMIT_TOKEN in (item.get("api_key_env"), auth.get("credential_env"), auth.get("credential_file_env")):
@@ -550,6 +578,10 @@ def validate_bundle(bundle: dict) -> dict:
         if harness["kind"] == "demo" and agent["tools"]:
             _fail(f"{agent['id']}: synthetic evaluation cannot access real tools")
         native = native_harness_kind(harness)
+        if harness["kind"] in COORDINATORS:
+            native = COORDINATORS[harness["kind"]]
+            if model["adapter"] not in SUBSCRIPTION_HARNESSES:
+                _fail("Coordinator sessions require the matching subscription model")
         if model.get("identity_protocol") == OPERATOR_PEER and harness["kind"] != "tool-agent":
             _fail(f"{agent['id']}: operator-peer identity requires the raw tool-agent chat adapter")
         if model["adapter"] in SUBSCRIPTION_HARNESSES:

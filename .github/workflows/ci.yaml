@@ -4,14 +4,54 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install -r requirements.lock && pip install -e '.[test]'
-      - run: python -m pytest
+      - name: Install coordinator session prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap git dbus-user-session
+          # Permit nested unprivileged user namespaces only on this disposable VM.
+          if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --ro-bind / / --size 1048576 --tmpfs /tmp -- /bin/true
+      - name: Delegate resource controllers to the disposable runner user
+        run: |
+          uid=$(id -u)
+          dropin="/run/systemd/system/user@$uid.service.d"
+          sudo mkdir -p "$dropin"
+          printf '[Service]\nDelegate=cpu memory pids\n' | sudo tee "$dropin/coordinator.conf"
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl restart "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+          systemd-run --user --scope -p MemoryMax=256M -p MemorySwapMax=0 -p TasksMax=64 -p CPUQuota=100% \
+            bash -ec 'dir="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+                      test "$(cat "$dir/memory.max")" = 268435456
+                      test "$(cat "$dir/memory.swap.max")" = 0
+                      test "$(cat "$dir/pids.max")" = 64
+                      grep -Eq "^[0-9]+ " "$dir/cpu.max"'
+      - name: Run unit suite and require coordinator sessions
+        run: |
+          python -m pytest --junitxml="$RUNNER_TEMP/results.xml"
+          python - "$RUNNER_TEMP/results.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          cases = [case for case in ElementTree.parse(sys.argv[1]).iter("testcase")
+                   if case.get("classname", "").split(".")[-1] == "test_coordinator_session"
+                   and case.get("name", "").startswith("test_coordinator_session[")]
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Coordinator end-to-end sessions must run without skips")
+          PY
       - uses: azure/setup-helm@v4.3.0
         with:
           version: v4.3.1
