@@ -61,13 +61,16 @@ def post(body):
 
 
 # Never persist arbitrary strings from the wire, even syntactically valid tokens.
-CANDIDATE_ERRORS = frozenset("""
+# (classification, usual wire outcome) -> public reason codes
+REASON_GROUPS = {
+    ("candidate", "refused"): """
+excluded-path-holds-link landing-history-too-long
 base-not-recent rebase-needed path-excluded submodule-not-allowed candidate-not-linear
 candidate-too-large commit-too-large name-too-long path-too-long tree-too-deep
 too-many-entries too-many-changed-paths empty-directory names-collide ci-skip-marker
 candidate-empty commit-not-acceptable tree-not-acceptable objects-not-acceptable objects-incomplete
-""".split())
-REASONS = CANDIDATE_ERRORS.union("""
+""".split(),
+    ("environment", "refused"): """
 repository-unregistered landing-not-granted project-suspended landing-not-configured
 context-no-longer-active branch-not-an-attempt-branch branch-is-target-or-default
 branch-exists branch-protected landing-owned-by-another not-published head-sha-mismatch
@@ -75,10 +78,15 @@ pull-request-not-opened-here pull-request-changed review-missing provider-creden
 pull-request-missing pull-request-closed pull-request-target-mismatch push-rejected
 pull-request-merged-elsewhere pull-request-not-open pull-request-draft
 pull-request-not-mergeable checks-missing checks-not-successful forge-merge-refused
-forge-refused provider-not-configured forge-read-failed forge-unreachable forge-outcome-unknown
-broker-fault merged-into-another-branch target-moved-at-merge merge-base-unverified
+forge-refused provider-not-configured
 delegation-capability-excluded delegation-target-excluded
-""".split())
+""".split(),
+    ("environment", "failed"): ["forge-read-failed", "forge-unreachable", "merged-into-another-branch"],
+    ("environment", "succeeded"): ["target-moved-at-merge", "merge-base-unverified"],
+    ("unknown", "unknown"): ["broker-fault", "forge-outcome-unknown", "merge-unverified"],
+}
+REASONS = {reason: category for (category, _), group in REASON_GROUPS.items() for reason in group}
+CANDIDATE_ERRORS = {reason for reason, category in REASONS.items() if category == "candidate"}
 
 
 class Broker:
@@ -105,8 +113,11 @@ class Broker:
         if outcome not in ("succeeded", "refused", "failed", "unfinished", "unknown"):
             return dict(outcome="unknown", reason_code="invalid-outcome")
         reason = result.get("reason_code")
-        if reason is not None and (not isinstance(reason, str) or reason not in REASONS):
-            return dict(outcome="unknown", reason_code="unrecognized-reason")
+        unrecognized = reason is not None and (not isinstance(reason, str) or reason not in REASONS)
+        if unrecognized:
+            reason = "unrecognized-reason"
+            if operation != "publish" or outcome != "refused":
+                return dict(outcome="unknown", reason_code=reason)
         state, commit = result.get("state"), result.get("merge_commit")
         number = result.get("pull_request")
         if (state not in (None, "open", "closed", "merged")

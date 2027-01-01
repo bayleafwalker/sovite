@@ -141,6 +141,9 @@ class Fake:
                 return 200, dict(answer, outcome="refused", reason_code="pull-request-missing")
             answer["required_checks"] = self.required_checks
             if step == "status":
+                answer["target_seen"] = git(self.remote, "rev-parse", "main^" if self.done else "main")
+                if self.done:
+                    answer["merged_onto"] = answer["target_seen"]
                 self.verifications += 1
                 answer["checks"] = self.checks
             if step == "merge" and not self.done:
@@ -999,3 +1002,57 @@ def test_pattern_must_cover_actual_attempt(setup):
     with pytest.raises(Refusal, match="branch_denied"):
         landing(platform, start(attempt_branches="other/*"), "run")
     assert not fake.requests
+
+@pytest.mark.parametrize("step,key", [
+    ("status", "required_checks"), ("status", "target_seen"),
+    ("merge", "required_checks"), ("merge", "target_seen"), ("merge", "merged_onto"),
+])
+@pytest.mark.parametrize("real", [True, False])
+def test_policy_evidence(setup, monkeypatch, step, key, real):
+    platform, start, fake, _ = setup
+    receipt = start(synthetic=not real, admit_real=real)
+
+    def omit(body):
+        code, result = fake.post(body)
+        if result["operation"] == step:
+            del result[key]
+        return code, result
+
+    monkeypatch.setattr(ports, "post", omit)
+    if real:
+        with pytest.raises(Refusal, match="policy_mismatch") as error:
+            landing(platform, receipt, "run")
+        assert error.value.outcome == "failed"
+        assert landing(platform, receipt, "status")["state"] == "operator_required"
+        assert fake.done == (step == "merge")
+    else:
+        assert landing(platform, receipt, "run")["state"] == "merged"
+
+
+@pytest.mark.parametrize("reason", ["excluded-path-holds-link", "landing-history-too-long", "future-private"])
+def test_publish_refusal_releases(setup, monkeypatch, reason):
+    platform, start, fake, _ = setup
+    receipt = start()
+    with monkeypatch.context() as patch:
+        patch.setattr(ports, "post", lambda body: (200, dict(json.loads(body), landing_id="lnd_fixture",
+                      repeated=False, outcome="refused", reason_code=reason)))
+        with pytest.raises(Refusal, match=reason if reason in ports.REASONS else "unrecognized-reason"):
+            landing(platform, receipt, "run")
+    assert landing(platform, receipt, "status")["state"] == "refused"
+    assert "future-private" not in json.dumps(landing(platform, receipt, "status"))
+    fake.requests.append({})
+    assert landing(platform, start(), "run")["state"] == "merged"
+
+
+def test_unknown_publish_after_lost_answer(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    fake.crash = "publish"
+    with pytest.raises(Crash):
+        landing(platform, receipt, "run")
+    monkeypatch.setattr(ports, "post", lambda body: (200, dict(json.loads(body), landing_id="lnd_fixture",
+                        repeated=False, outcome="refused", reason_code="future-private")))
+    with pytest.raises(Refusal) as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == "unknown"
+    assert landing(platform, receipt, "status")["state"] == "publish"

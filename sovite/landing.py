@@ -159,6 +159,7 @@ class Progress:
     invoked: bool = False
     current: str | None = None
     merge_sent: bool = False
+    publish_uncertain: bool = False
 
     @property
     def unresolved(self):
@@ -198,6 +199,8 @@ def replay(events, binding):
                 progress.merge_sent = True
             continue
         require(event["invoked"] == progress.invoked, "history_invalid")
+        if step == "publish" and progress.invoked and event["outcome"] == "unknown":
+            progress.publish_uncertain = True
         if step == "publish" and event["outcome"] == "succeeded":
             progress.landing_id = event.get("landing_id")
         if step == "pull" and event["outcome"] == "succeeded":
@@ -251,7 +254,7 @@ def interrupt(db, session, actor, job_id, progress):
         progress.invoked = False
 
 
-def decide(progress, step, answer, grant, binding, approval, current):
+def decide(progress, step, answer, grant, binding, approval, current, *, real=False):
     """Return next state, public outcome and reason. Only bound evidence settles a send."""
     outcome, reason = answer["outcome"], answer.get("reason_code")
     uncertain = progress.state == "unresolved" or step == "merge"
@@ -265,6 +268,10 @@ def decide(progress, step, answer, grant, binding, approval, current):
             return unknown("landing_changed")
     if progress.number and answer.get("number", progress.number) != progress.number:
         return unknown("pull_changed")
+    if (real and step in ("status", "merge") and (outcome == "succeeded" or answer.get("state") == "merged")
+            and (answer.get("checks_match") is not True or not answer.get("target_seen")
+                 or (answer.get("state") == "merged" and not answer.get("merged_onto")))):
+        return "operator_required", "failed", "policy_mismatch"
     if step != "publish" and reason == "pull-request-merged-elsewhere" and outcome == "refused" and "landing_id" in answer:
         return "merged_by_other", "failed", reason
     if reason == "merged-into-another-branch" and outcome == "failed" and answer.get("state") == "merged" and (
@@ -272,9 +279,13 @@ def decide(progress, step, answer, grant, binding, approval, current):
         return "merged_elsewhere", "failed", reason
     if outcome != "succeeded":
         if (step == "merge" and not progress.unresolved and answer.get("landing_id")
-                and not answer.get("repeated") and reason in NO_CHANGE
+                and answer.get("repeated") is False and reason in NO_CHANGE
                 and (outcome == "refused" or (outcome == "failed" and reason == "forge-read-failed"))):
             return "status", "unfinished", reason
+        if step == "publish" and outcome == "refused" and reason == "unrecognized-reason":
+            if progress.publish_uncertain or answer.get("repeated"):
+                return unknown(reason)
+            return "refused", outcome, reason
         # A first, bound candidate rejection establishes no effect. A status
         # refusal can never settle a previous ambiguous send.
         if outcome == "refused" and reason in INTRINSIC and progress.state != "unresolved":
@@ -338,7 +349,8 @@ def perform(platform, actor, job_id, repo, binding, data, port, progress, intent
                          dict(binding=binding, step=step, intent=intent["sequence"], current=current))
             invoked = True
             answer = port.execute(step, binding, path, current)
-            state, outcome, reason = decide(progress, step, answer, repo["landing"], binding, approval, current)
+            state, outcome, reason = decide(
+                progress, step, answer, repo["landing"], binding, approval, current, real=not repo["synthetic"])
     except Refusal as exc:
         # Port exceptions of this type guarantee no mutation (e.g. rejected local CAS).
         reason = str(exc)
