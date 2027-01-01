@@ -146,6 +146,7 @@ TERMINAL = {"merged", "merged_elsewhere", "merged_by_other", "closed", "still_op
 OBSERVATIONS = TERMINAL - {"abandoned", "refused"}
 INTRINSIC = CANDIDATE_ERRORS | {"candidate_invalid", "credential_scan_required",
                                 "candidate_too_large", "path_excluded", "rebase_needed"}
+NO_CHANGE = {"review-missing", "checks-not-successful", "pull-request-not-mergeable", "forge-read-failed"}
 JOURNAL = ("landing.intent", "landing.invoke", "landing.receipt")
 
 
@@ -202,6 +203,8 @@ def replay(events, binding):
         if step == "pull" and event["outcome"] == "succeeded":
             progress.number = event["number"]
             require(type(progress.number) is int and progress.number > 0, "history_invalid")
+        if step == "merge" and event["next"] == "status":
+            progress.merge_sent = False
         progress.state = event["next"]
         progress.pending = None
         progress.invoked = False
@@ -268,6 +271,10 @@ def decide(progress, step, answer, grant, binding, approval, current):
             answer.get("number") == progress.number and progress.number):
         return "merged_elsewhere", "failed", reason
     if outcome != "succeeded":
+        if (step == "merge" and not progress.unresolved and answer.get("landing_id")
+                and not answer.get("repeated") and reason in NO_CHANGE
+                and (outcome == "refused" or (outcome == "failed" and reason == "forge-read-failed"))):
+            return "status", "unfinished", reason
         # A first, bound candidate rejection establishes no effect. A status
         # refusal can never settle a previous ambiguous send.
         if outcome == "refused" and reason in INTRINSIC and progress.state != "unresolved":
@@ -292,14 +299,14 @@ def decide(progress, step, answer, grant, binding, approval, current):
         return "merged_by_other", "failed", "pull_already_merged"
     if step == "merge":
         return unknown("unexpected_pull_state")
+    if uncertain:
+        return unknown("pull_closed" if state == "closed" else "pull_still_open")
     if state == "closed":
         return "closed", "failed", "pull_closed"
     if step == "publish":
         return "pull", "succeeded", None
     if state != "open":
         return unknown("unexpected_pull_state")
-    if uncertain:
-        return "still_open", "failed", "pull_still_open"
     if step == "pull":
         return "status", "succeeded", None
     checks = answer.get("checks")
@@ -447,6 +454,8 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None, 
                 if events:
                     progress = replay(events, events[0]["binding"])
                     state = progress.pending["step"] + "_in_progress" if progress.pending else progress.state
+                    if progress.unresolved:
+                        state = "unresolved"
                 return {"state": state, "history": events, "denials": [dict(actor=e.actor, **e.detail) for e in denials]}
             return operate(platform, actor, job, events, action, target, wait, approval, observed, target_head)
     except Refusal as exc:

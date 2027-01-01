@@ -270,7 +270,7 @@ def test_resume_after_effect_before_receipt(setup, step):
     with pytest.raises(Crash):
         landing(platform, receipt, "run")
     status = landing(platform, receipt, "status")
-    assert status["state"] == step + "_in_progress"
+    assert status["state"] == ("unresolved" if step == "merge" else step + "_in_progress")
     assert status["history"][-1]["kind"] == "landing.invoke"
     for _ in range(2):
         assert landing(platform, receipt, "run") == {"state": "merged", "number": 12}
@@ -718,25 +718,90 @@ def test_lost_merge_then_untrusted_reads(setup, monkeypatch):
     assert sum(r["operation"] == "merge" for r in fake.requests) == 1
 
 
-@pytest.mark.parametrize("result", ["merged_elsewhere", "merged_by_other", "still_open", "closed"])
-def test_distinct_ends(setup, result, monkeypatch):
+@pytest.mark.parametrize("state", ["open", "closed"])
+def test_delayed_merge(setup, state, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    held = []
+
+    def delay(body):
+        if json.loads(body)["operation"] == "merge":
+            held.append(body)
+            raise TimeoutError
+        return fake.post(body)
+
+    monkeypatch.setattr(ports, "post", delay)
+    fake.override["status"] = {}
+    for attempt in range(2):
+        if attempt:
+            fake.override["status"]["state"] = state
+        with pytest.raises(Refusal) as error:
+            landing(platform, receipt, "run")
+        assert error.value.outcome == "unknown"
+        assert landing(platform, receipt, "status")["state"] == "unresolved"
+    with pytest.raises(Refusal, match="repository_busy"):
+        landing(platform, start(), "run")
+    with pytest.raises(Refusal, match="merge_unresolved"):
+        landing(platform, receipt, "abandon")
+    fake.override.clear()
+    fake.post(held[0])
+    assert owner.landing(platform, receipt, "run")["state"] == "merged"
+    assert len(held) == 1 and fake.done
+
+
+@pytest.mark.parametrize("reason,outcome", [
+    ("review-missing", "refused"), ("checks-not-successful", "refused"),
+    ("pull-request-not-mergeable", "refused"), ("forge-read-failed", "refused"),
+    ("forge-read-failed", "failed"),
+])
+def test_precondition_retry(setup, monkeypatch, reason, outcome):
+    platform, start, fake, _ = setup
+    receipt = start()
+
+    def refuse(body):
+        request = json.loads(body)
+        if request["operation"] == "merge":
+            return 200, dict(request, outcome=outcome, reason_code=reason,
+                             landing_id="lnd_fixture", repeated=False)
+        return fake.post(body)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ports, "post", refuse)
+        with pytest.raises(Refusal, match=reason) as error:
+            landing(platform, receipt, "run")
+        assert error.value.outcome == "unfinished"
+    assert landing(platform, receipt, "status")["state"] == "status"
+    assert landing(platform, receipt, "run")["state"] == "merged"
+    assert fake.verifications == 2 and fake.effects.count("merge") == 1
+
+
+def test_killed_before_call(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+
+    def kill(body):
+        if json.loads(body)["operation"] == "merge":
+            raise Crash
+        return fake.post(body)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ports, "post", kill)
+        with pytest.raises(Crash):
+            landing(platform, receipt, "run")
+    assert landing(platform, receipt, "status")["state"] == "unresolved"
+    with pytest.raises(Refusal, match="pull_still_open"):
+        owner.landing(platform, receipt, "run")
+    assert not fake.done
+
+
+@pytest.mark.parametrize("result", ["merged_elsewhere", "merged_by_other"])
+def test_distinct_ends(setup, result):
     platform, start, fake, _ = setup
     receipt = start()
     if result == "merged_elsewhere":
         fake.elsewhere = True
-    elif result == "merged_by_other":
-        fake.override["status"] = dict(state="merged", merge_commit="1" * 40)
     else:
-        def drop_merge(body):
-            if json.loads(body)["operation"] == "merge":
-                raise TimeoutError
-            return fake.post(body)
-        monkeypatch.setattr(ports, "post", drop_merge)
-        with pytest.raises(Refusal) as error:
-            landing(platform, receipt, "run")
-        assert error.value.outcome == "unknown"
-        if result == "closed":
-            fake.override["status"] = dict(state="closed")
+        fake.override["status"] = dict(state="merged", merge_commit="1" * 40)
     with pytest.raises(Refusal) as error:
         landing(platform, receipt, "run")
     assert error.value.outcome == "failed"
