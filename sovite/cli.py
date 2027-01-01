@@ -423,8 +423,11 @@ def main():
         if args.command == "landing":
             from .landing import landing, Refusal
             try:
-                emit(landing(platform, args.receipt, args.action, args.target, wait=args.wait, approval=args.approval,
-                             observed=args.observed, target_head=args.target_head))
+                result = landing(platform, args.receipt, args.action, args.target, wait=args.wait,
+                                 approval=args.approval, observed=args.observed, target_head=args.target_head)
+                emit(result)
+                if result.get("state") == "operator_declared":
+                    raise SystemExit(7)
             except Refusal as exc:
                 emit({exc.outcome: str(exc)})
                 raise SystemExit({"refused": 3, "failed": 4, "unknown": 5, "unfinished": 6}[exc.outcome]) from None

@@ -834,8 +834,15 @@ def test_policy_disagreement_and_resolve(setup, change, monkeypatch, capsys):
     monkeypatch.setattr(cli.Settings, "from_env", lambda: platform.settings)
     monkeypatch.setattr(sys, "argv", ["sovite", "landing", "resolve", receipt, "--observed", "merged",
                                      "--target-head", fake.commit])
-    cli.main()
-    assert json.loads(capsys.readouterr().out)["state"] == "merged"
+    for action in ("resolve", "status", "run"):
+        sys.argv[2] = action
+        with pytest.raises(SystemExit) as exit:
+            cli.main()
+        assert exit.value.code == 7
+        result = json.loads(capsys.readouterr().out)
+        assert result["state"] == "operator_declared" and result["declared"] == "merged"
+        assert result["resolved_by"] == owner.pwd.getpwuid(os.getuid()).pw_name
+        assert not result["confirmed"]
     event = landing(platform, receipt, "status")["history"][-1]
     assert event["actor"] == owner.pwd.getpwuid(os.getuid()).pw_name
     assert event["target_head"] == fake.commit and not event["invoked"]
@@ -1056,3 +1063,65 @@ def test_unknown_publish_after_lost_answer(setup, monkeypatch):
         landing(platform, receipt, "run")
     assert error.value.outcome == "unknown"
     assert landing(platform, receipt, "status")["state"] == "publish"
+
+def assert_attribution(platform, receipt):
+    for event in landing(platform, receipt, "status")["history"]:
+        assert event["subject"] == "cloud-codex"
+        assert event["reviewer"] == "peer" and event["required_checks"] == ["ci"]
+
+
+def test_cannot_declare_unsent_merge(setup):
+    platform, start, fake, _ = setup
+    receipt = start()
+    fake.override["status"] = dict(required_checks=["other"])
+    with pytest.raises(Refusal, match="policy_mismatch"):
+        landing(platform, receipt, "run")
+    with pytest.raises(Refusal, match="resolution_not_needed"):
+        landing(platform, receipt, "resolve", observed="merged", target_head="a" * 40)
+    assert not fake.done
+    assert landing(platform, receipt, "abandon")["state"] == "abandoned"
+    assert_attribution(platform, receipt)
+
+
+@pytest.mark.parametrize("agrees", [True, False])
+def test_declaration_status_read(setup, agrees):
+    platform, start, fake, _ = setup
+    receipt = start()
+    fake.crash = "merge"
+    with pytest.raises(Crash):
+        landing(platform, receipt, "run")
+    with pytest.raises(Refusal, match="observation_required"):
+        landing(platform, receipt, "resolve", observed="merged", target_head="bogus")
+    result = landing(platform, receipt, "resolve", observed="merged",
+                     target_head=fake.commit if agrees else "a" * 40)
+    assert fake.verifications == 2
+    assert result["confirmed"] is agrees and result["state"] == "operator_declared"
+    assert owner.landing(platform, receipt, "run") == result
+    assert_attribution(platform, receipt)
+
+
+def test_local_declaration_requires_marker_on_main(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start(repository="local:org/synthetic")
+    with pytest.raises(Refusal, match="checks_missing"):
+        landing(platform, receipt, "run")
+    mark_check(platform, receipt, fake.mirror)
+    original = ports.Local.transaction
+
+    def interrupt(self, *commands):
+        original(self, *commands)
+        raise subprocess.CalledProcessError(1, "git")
+
+    monkeypatch.setattr(ports.Local, "transaction", interrupt)
+    with pytest.raises(Refusal) as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == "unknown"
+    commit = git(fake.mirror, "rev-parse", "main")
+    base = git(fake.mirror, "rev-parse", "main^")
+    with pytest.raises(Refusal, match="target_unverified"):
+        landing(platform, receipt, "resolve", observed="merged", target_head=base)
+    git(fake.mirror, "update-ref", "refs/heads/main", base)
+    with pytest.raises(Refusal, match="target_unverified"):
+        landing(platform, receipt, "resolve", observed="merged", target_head=commit)
+    git(fake.mirror, "update-ref", "refs/heads/main", commit)
+    assert landing(platform, receipt, "resolve", observed="merged", target_head=commit)["confirmed"]

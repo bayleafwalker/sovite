@@ -141,9 +141,8 @@ def review(grant, binding, approval):
         raise Refusal("review_invalid") from None
 
 
-TERMINAL = {"merged", "merged_elsewhere", "merged_by_other", "closed", "still_open",
-            "abandoned", "refused"}
-OBSERVATIONS = TERMINAL - {"abandoned", "refused"}
+OBSERVATIONS = {"merged", "merged_elsewhere", "merged_by_other", "closed", "still_open"}
+TERMINAL = OBSERVATIONS | {"abandoned", "refused", "operator_declared"}
 INTRINSIC = CANDIDATE_ERRORS | {"candidate_invalid", "credential_scan_required",
                                 "candidate_too_large", "path_excluded", "rebase_needed"}
 NO_CHANGE = {"review-missing", "checks-not-successful", "pull-request-not-mergeable", "forge-read-failed"}
@@ -184,7 +183,7 @@ def replay(events, binding):
             allowed = {
                 "publish": {"publish", "abandon"}, "pull": {"pull", "abandon"},
                 "status": {"status", "abandon"}, "ready": {"status", "merge", "abandon"},
-                "unresolved": {"status", "resolve"}, "operator_required": {"resolve"} if progress.merge_sent else {"resolve", "abandon"},
+                "unresolved": {"status", "resolve"}, "operator_required": {"resolve"} if progress.merge_sent else {"abandon"},
             }
             require(not progress.pending and step in allowed[progress.state], "history_invalid")
             progress.pending = event
@@ -192,7 +191,7 @@ def replay(events, binding):
         require(progress.pending and progress.pending["step"] == step
                 and event["intent"] == progress.pending["sequence"], "history_invalid")
         if event["kind"] == "landing.invoke":
-            require(not progress.invoked and step in STEPS, "history_invalid")
+            require(not progress.invoked and (step in STEPS or step == "resolve"), "history_invalid")
             progress.invoked = True
             if step == "merge":
                 progress.current = event["current"]
@@ -238,10 +237,14 @@ def owner_lock(platform, job_id):
         yield
 
 
+def attribution(intent):
+    return {key: intent.get(key) for key in ("subject", "reviewer", "required_checks")}
+
+
 def receipt(db, session, actor, job_id, intent, invoked, state, outcome, reason=None, **answer):
     db.audit(session, actor, "landing.receipt", job_id,
              dict(binding=intent["binding"], step=intent["step"], intent=intent["sequence"],
-                  invoked=invoked, next=state, outcome=outcome, reason_code=reason, **answer))
+                  invoked=invoked, next=state, outcome=outcome, reason_code=reason, **attribution(intent), **answer))
 
 
 def interrupt(db, session, actor, job_id, progress):
@@ -346,7 +349,7 @@ def perform(platform, actor, job_id, repo, binding, data, port, progress, intent
                 require(authority(platform, session, job, binding["target"]) == repo
                         and job.artifact_sha256 == binding["artifact"], "authority_changed")
                 db.audit(session, actor, "landing.invoke", job_id,
-                         dict(binding=binding, step=step, intent=intent["sequence"], current=current))
+                         dict(binding=binding, step=step, intent=intent["sequence"], current=current, **attribution(intent)))
             invoked = True
             answer = port.execute(step, binding, path, current)
             state, outcome, reason = decide(
@@ -372,31 +375,87 @@ def perform(platform, actor, job_id, repo, binding, data, port, progress, intent
     return outcome, reason or outcome
 
 
+def declaration(event):
+    return {key: event[key] for key in ("resolved_by", "declared", "target_head", "confirmed")}
+
+
+def confirm_merge(repo, binding, progress, target_head):
+    """Corroboration never overrides a policy failure or grants merge authority."""
+    local = binding["repository"].startswith("local:")
+    try:
+        with tempfile.TemporaryDirectory(prefix="sovite-resolve-") as root:
+            path = Path(root) / "git"
+            if local:
+                mirror = mirror_view(repo, path)
+                marker = "refs/sovite/merged/" + binding["attempt"]
+                return (_git("rev-parse", "--verify", marker, cwd=mirror).decode().strip() == target_head
+                        and _run_git("merge-base", "--is-ancestor", target_head,
+                                     "refs/heads/main", cwd=mirror)[0] == 0), {}
+            answer = make_port(repo).execute("status", binding, path, progress.current)
+            state, _, _ = decide(progress, "status", answer, repo["landing"], binding, None,
+                                 progress.current, real=not repo["synthetic"])
+            return (state in ("merged", "merged_by_other") and answer.get("merge_commit") == target_head), answer
+    except Exception:
+        return False, {}
+
+
+def finish_manually(platform, actor, job, events, progress, action, observed, target_head):
+    db = platform.db
+    binding = events[0]["binding"]
+    repo = job.resolved["harness"]["repository"]
+    grant = repo["landing"]
+    resolving = action == "resolve"
+    if resolving:
+        require(progress.merge_sent and progress.state in ("unresolved", "operator_required"),
+                "resolution_not_needed")
+        require(observed in OBSERVATIONS and re.fullmatch("[0-9a-f]{40}", target_head or ""),
+                "observation_required")
+    elif progress.unresolved or (progress.state == "operator_required" and progress.merge_sent):
+        raise Refusal("merge_unresolved", "unknown")
+    verify = resolving and observed.startswith("merged")
+    detail = dict(binding=binding, step=action, subject=job.caller, reviewer=grant["reviewer"],
+                  required_checks=grant["required_checks"])
+    with db.sessions.begin() as session:
+        event = db.audit(session, actor, "landing.intent", job.id, detail)
+        session.flush()
+        intent = dict(detail, sequence=event.sequence)
+        if verify and not binding["repository"].startswith("local:"):
+            try:
+                verify = authority(platform, session, job, binding["target"]) == repo
+            except Refusal:
+                verify = False
+        if verify:
+            db.audit(session, actor, "landing.invoke", job.id,
+                     dict(detail, intent=event.sequence, operation="status"))
+    confirmed, answer = False, {}
+    if verify:
+        confirmed, answer = confirm_merge(repo, binding, progress, target_head)
+    rejected = verify and binding["repository"].startswith("local:") and not confirmed
+    state = "operator_declared" if resolving else "abandoned"
+    fields = dict(resolved_by=actor, declared=observed, target_head=target_head, confirmed=confirmed) if resolving else {}
+    with db.sessions.begin() as session:
+        if rejected:
+            receipt(db, session, actor, job.id, intent, verify, progress.state, "refused", "target_unverified")
+        else:
+            receipt(db, session, actor, job.id, intent, verify, state,
+                    "declared" if resolving else "succeeded", answer=answer, **fields)
+    require(not rejected, "target_unverified")
+    return {"state": state, "number": progress.number, **fields}
+
+
 def operate(platform, actor, job, events, action, target, wait, approval, observed, target_head):
     db = platform.db
     binding = events[0]["binding"] if events else None
     progress = replay(events, binding)
     with db.sessions.begin() as session:
         interrupt(db, session, actor, job.id, progress)
+    if progress.state == "operator_declared" and action != "review-input":
+        return {"state": progress.state, "number": progress.number, **declaration(events[-1])}
     if action in ("abandon", "resolve"):
         require(events, "not_started")
         if progress.state in TERMINAL:
             return {"state": progress.state, "number": progress.number}
-        if action == "resolve":
-            require(progress.state in ("unresolved", "operator_required"), "resolution_not_needed")
-            require(observed in OBSERVATIONS and re.fullmatch("[0-9a-f]{40}", target_head or ""),
-                    "observation_required")
-        else:
-            if progress.state == "unresolved" or (progress.state == "operator_required" and progress.merge_sent):
-                raise Refusal("merge_unresolved", "unknown")
-            observed, target_head = "abandoned", None
-        with db.sessions.begin() as session:
-            detail = dict(binding=binding, step=action)
-            event = db.audit(session, actor, "landing.intent", job.id, detail)
-            session.flush()
-            receipt(db, session, actor, job.id, dict(detail, sequence=event.sequence), False,
-                    observed, "succeeded", target_head=target_head)
-        return {"state": observed, "number": progress.number}
+        return finish_manually(platform, actor, job, events, progress, action, observed, target_head)
 
     with db.sessions() as session:
         repo = authority(platform, session, job, target)
@@ -468,7 +527,8 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None, 
                     state = progress.pending["step"] + "_in_progress" if progress.pending else progress.state
                     if progress.unresolved:
                         state = "unresolved"
-                return {"state": state, "history": events, "denials": [dict(actor=e.actor, **e.detail) for e in denials]}
+                return {"state": state, **(declaration(events[-1]) if state == "operator_declared" else {}),
+                        "history": events, "denials": [dict(actor=e.actor, **e.detail) for e in denials]}
             return operate(platform, actor, job, events, action, target, wait, approval, observed, target_head)
     except Refusal as exc:
         repo = job.resolved.get("harness", {}).get("repository", {}) if job else {}
