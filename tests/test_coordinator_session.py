@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import shutil
+import socket
 import subprocess
 
 import pytest
@@ -10,7 +11,7 @@ from sovite import policy
 from sovite.worker import Worker
 from test_result_access import installed, configure
 from test_subscription_providers import provider_bundle, provision_auth
-from test_workflow_admission import request
+from test_workflow_admission import request as api_request
 
 
 def bundle_for(mirror, cli="codex"):
@@ -49,12 +50,30 @@ def git(path, *args):
 
 @pytest.mark.skipif(not shutil.which("bwrap"), reason="requires Bubblewrap")
 @pytest.mark.parametrize("cli,extra,error", [
-    ("codex", "", None), ("claude", "", None),
+    ("codex", "", None),
+    ("codex", """python3 - <<'PY'
+import os, pathlib
+p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+p.write_text(p.read_text().replace('access"', 'replacement"'))
+PY""", None),
+    ("codex", """python3 - <<'PY'
+import os, pathlib
+p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+p.unlink()
+os.mkfifo(p)
+PY""", None),
+    ("claude", 'echo "$CLAUDE_CODE_OAUTH_TOKEN" > src/change; git commit -qam secret',
+     "coordinator_credential_in_result"),
+    ("codex", 'echo refresh > src/change; git commit -qam secret; git revert --no-edit HEAD',
+     "coordinator_credential_in_result"),
+    ("claude", 'git commit --allow-empty -qm "$CLAUDE_CODE_OAUTH_TOKEN"',
+     "coordinator_credential_in_result"),
+    ("claude", "network", None), ("claude", "", None),
     ("claude", "echo dirty > src/dirty", "coordinator_dirty_candidate"),
     ("codex", "git switch -qc other", "coordinator_branch_changed"),
     ("codex", "echo outside > other; git add other; git commit -qm outside", "coordinator_candidate_ineligible"),
 ])
-def test_coordinator_session(installed, tmp_path, cli, extra, error, monkeypatch):
+def test_coordinator_session(installed, tmp_path, cli, extra, error, monkeypatch, request):
     platform, _ = installed
     src = tmp_path / "source"
     src.mkdir()
@@ -67,10 +86,62 @@ def test_coordinator_session(installed, tmp_path, cli, extra, error, monkeypatch
     mirror = tmp_path / "mirror.git"
     git(src, "clone", "--bare", ".", str(mirror))
     bundle = bundle_for(mirror, cli)
-    executable = tmp_path / cli
+    executable = tmp_path / "lib/node_modules/@fixture" / cli / "bin/cli"
+    executable.parent.mkdir(parents=True)
+    (executable.parent / "support.py").write_text("installed = True")
+    alias = tmp_path / cli
+    alias.symlink_to(executable)
+    monkeypatch.setenv("SOVITE_COORDINATOR_SCRATCH_MIB", "32")
+    if extra == "network":
+        # Stand in for the public TLS peer after the CONNECT allowlist.
+        async def open_provider(host):
+            assert host == "api.anthropic.com"
+            local, peer = socket.socketpair()
+            peer.sendall(b"fixture-peer")
+            peer.close()
+            return await asyncio.open_connection(sock=local)
+
+        monkeypatch.setattr("sovite.coordinator_proxy._public_connection", open_provider)
+        tcp = socket.socket()
+        tcp.bind(("127.0.0.1", 0))
+        request.addfinalizer(tcp.close)
+        tcp.listen()
+        abstract = socket.socket(socket.AF_UNIX)
+        abstract.bind(b"\0")
+        request.addfinalizer(abstract.close)
+        abstract.listen()
+        extra = f"""python3 - <<'PY'
+import socket, errno
+for family, address in [(socket.AF_INET, {tcp.getsockname()!r}), (socket.AF_UNIX, {abstract.getsockname()!r}),
+                        (socket.AF_INET, ('192.168.1.1', 12345)), (socket.AF_INET, ('203.0.113.1', 443))]:
+    with socket.socket(family) as sock:
+        sock.settimeout(1)
+        result = sock.connect_ex(address)
+        if family == socket.AF_INET and address[0] != '127.0.0.1':
+            assert result == errno.ENETUNREACH
+        else:
+            assert result == errno.ECONNREFUSED
+with socket.create_connection(('127.0.0.1', 18080), 2) as sock:
+    sock.sendall(b'CONNECT api.anthropic.com:443 HTTP/1.1\\r\\n\\r\\n')
+    assert sock.makefile('rb').read() == b'HTTP/1.1 200 Connection established\\r\\n\\r\\nfixture-peer'
+for target in ('127.0.0.1:443', 'example.com:443', 'api.anthropic.com:80', 'chatgpt.com:443'):
+    with socket.create_connection(('127.0.0.1', 18080), 2) as sock:
+        sock.sendall(('CONNECT ' + target + ' HTTP/1.1\\r\\n\\r\\n').encode())
+        assert b'403' in sock.recv(256)
+PY"""
     executable.write_text(f"""#!/bin/sh
 set -eu
 test "$PWD" = /work
+python3 -c 'from pathlib import Path; assert Path("/runtime/cli").resolve().with_name("support.py").is_file()'
+python3 - <<'PY'
+import os
+for path in ('/work', '/tmp', '/home/session'):
+    fs = os.statvfs(path)
+    assert fs.f_blocks * fs.f_frsize == 32 << 20
+PY
+test "$(git config --local protocol.allow)" = never
+if (echo escaped > /escaped); then exit 1; fi
+case "$*" in *--bare*) exit 3 ;; esac
 test ! -e '{mirror}'
 test -z "$(git remote)"
 test -z "${{FJ_TOKEN:-}}"
@@ -88,8 +159,10 @@ git commit -qm changed
 echo '{{"subtype":"success","result":"ok"}}'
 """)
     executable.chmod(0o700)
-    bundle["harnesses"][0]["executable"] = str(executable)
-    provision_auth(monkeypatch, tmp_path)
+    bundle["harnesses"][0]["executable"] = str(alias)
+    source = provision_auth(monkeypatch, tmp_path)
+    source.write_bytes(source.read_bytes().replace(b'"id"', b'"unique-id-token"'))
+    original = source.read_bytes()
     monkeypatch.setenv("TEST_CLAUDE_TOKEN", "test-token")
     monkeypatch.setenv("FJ_TOKEN", "must-not-inherit")
     configure(platform, bundle, return_contract="class-aware")
@@ -99,13 +172,22 @@ echo '{{"subtype":"success","result":"ok"}}'
     git(mirror, "fetch", str(src), "main:main")
     refs = git(mirror, "show-ref")
     worker = Worker(platform)
-    asyncio.run(worker.execute(worker.claim()))
+    job = worker.claim()
+
+    # No clone or verification Git process may block the lease loop.
+    def forbid_sync_git(*args, **kwargs):
+        pytest.fail("worker invoked synchronous Git")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("sovite.repository_sessions._run_git", forbid_sync_git)
+        asyncio.run(asyncio.wait_for(worker.execute(job), 20))
+    assert source.read_bytes() == original
     job = platform.get_job(row.id)
     assert git(mirror, "show-ref") == refs
     assert not (tmp_path / "escaped").exists()
     url = "/api/coordinator-sessions/" + row.receipt
-    assert request(platform, "GET", url, token=platform.settings.caller_tokens["stranger"]).status_code == 404
-    record = request(platform, "GET", url, token=platform.settings.caller_tokens["cloud-codex"]).json()
+    assert api_request(platform, "GET", url, token=platform.settings.caller_tokens["stranger"]).status_code == 404
+    record = api_request(platform, "GET", url, token=platform.settings.caller_tokens["cloud-codex"]).json()
     if error:
         assert job.status == record["outcome"] == "failed"
         assert job.error_code == error and not job.artifact_key
@@ -113,7 +195,7 @@ echo '{{"subtype":"success","result":"ok"}}'
         assert record["start"] <= record["stop"]
         return
     assert job.status == "completed", job.error_code
-    response = request(platform, "POST", "/mcp", token=platform.settings.caller_tokens["cloud-codex"],
+    response = api_request(platform, "POST", "/mcp", token=platform.settings.caller_tokens["cloud-codex"],
         json={"jsonrpc":"2.0", "id":1, "method":"tools/call",
               "params":{"name":"task_status", "arguments":{"receipt": row.receipt}}})
     result = response.json()["result"]["structuredContent"]["result"]
@@ -133,6 +215,17 @@ echo '{{"subtype":"success","result":"ok"}}'
     git(src, "fetch", str(path), "refs/heads/" + session["branch"])
     assert git(src, "rev-parse", "FETCH_HEAD^") == base
     assert git(src, "show", "FETCH_HEAD:src/change") == "changed"
+
+    if cli == "claude" and not extra:
+        # A token present only in the result envelope must also block release.
+        monkeypatch.setenv("TEST_CLAUDE_TOKEN", "coordinator-session")
+        script = executable.read_text().replace("test-token", "coordinator-session")
+        executable.write_text(script.replace(base, git(mirror, "rev-parse", "main")))
+        row = platform.submit("incident-forensics", "edit", "cloud-codex", "result-token", "C0")
+        asyncio.run(worker.execute(worker.claim()))
+        refused = platform.get_job(row.id)
+        assert refused.error_code == "coordinator_credential_in_result"
+        assert not refused.artifact_key
 
 
 def test_coordinator_requires_explicit_selection():

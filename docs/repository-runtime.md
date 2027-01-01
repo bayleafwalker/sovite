@@ -160,8 +160,36 @@ kind explicitly. A broad model selector cannot opt into tools.
 Enforced mode fails with `coordinator_development_only`.
 An absent or false synthetic declaration fails with `coordinator_synthetic_only`.
 
-Install Git, Bubblewrap with working user and PID namespaces, and the CLI on
-the development worker. Use a canonical local bare SHA-1 mirror available to
+The model destination must declare `allowed_hosts: [chatgpt.com, auth.openai.com]`
+for Codex or `allowed_hosts: [api.anthropic.com]` for Claude. Extra entries
+do not expand access. The CLI and tools have a private network namespace.
+The worker supplies an HTTPS proxy on session loopback through a single
+Unix socket. It accepts CONNECT only to those fixed provider names on port
+443, resolves them outside the session and connects to a checked public IPv4
+address. Tools can also use this path. The proxy does not inspect TLS content.
+
+Install Git, Bubblewrap with nested user, network and PID namespaces and
+`--size`, and the CLI on the development worker. The worker uses cgroup v2
+and a systemd user manager with delegated memory, pids and CPU controllers.
+The following worker environment settings must be positive integers.
+
+| Variable | Default | Scope |
+| --- | ---: | --- |
+| `SOVITE_COORDINATOR_MEMORY_MIB` | 2048 | Memory including tmpfs |
+| `SOVITE_COORDINATOR_PROCESSES` | 256 | Tasks including threads |
+| `SOVITE_COORDINATOR_CPUS` | 2 | CPU quota in cores |
+| `SOVITE_COORDINATOR_SCRATCH_MIB` | 512 | Shared scratch tmpfs including both clones, home, temporary files and verification |
+
+For the optional Dockerfile target `coordinator-session`, follow the
+[Claude supply procedure](OPERATIONS.md#optional-native-claude-and-opencode-tool-images)
+with that target. It adds the pinned Codex package, Git and Bubblewrap.
+Use a dedicated worker container with nested namespaces permitted and set
+its cgroup limits explicitly (for example `--memory=2g --pids-limit=256 --cpus=2`).
+The image sets `SOVITE_COORDINATOR_CONTAINER=1` to use that existing cgroup
+instead of creating a user scope. The container budget includes the worker.
+In either case missing or looser limits prevent startup of the attempt.
+
+Use a canonical local bare SHA-1 mirror available to
 both admission and execution. Keep the fixture and private state outside
 system runtime directories. Use only disposable data approved for the
 configured provider. The operator owns the synthetic declaration. Sovite
@@ -190,8 +218,14 @@ There is no forge credential, push, pull request or merge step.
 
 ### Boundary before real work
 
-The development worker shares network access with the CLI. Its existing
-subscription credential is accessible to the CLI and potentially its tools.
+**Trust every caller of this profile with the provider credential.** The CLI
+and its tools can read the supplied token or disposable Codex profile.
+The worker discards Codex refreshes. Use a dedicated test subscription and
+reprovision it outside the session if necessary. The worker refuses literal
+credential values in new Git objects (including intermediate history), the
+export bundle and result. This check does not catch an encoded copy, such
+as base64 in a committed file. A later outcome must establish a real
+credential boundary before use with untrusted callers or real work.
 There is no per-call spend guarantee. Keep real repositories out of this
 profile. The [repository run contract](../sovite/execution_contract/repository-run-v1/README.md#mutable-executor-qualification)
 requires current independent qualification of per-attempt isolation and

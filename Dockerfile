@@ -45,6 +45,19 @@ FROM node:24-bookworm-slim AS codex-package
 ARG CODEX_VERSION=0.163.0
 RUN npm install --global --ignore-scripts @openai/codex@${CODEX_VERSION}
 
+# Dedicated, cgroup-limited development worker. Supply the same immutable
+# Claude tool image and version as for native-claude.
+FROM native-claude AS coordinator-session
+USER root
+RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates git bubblewrap libstdc++6 libatomic1 && rm -rf /var/lib/apt/lists/*
+COPY --from=codex-package /usr/local/bin/node /usr/local/bin/node
+COPY --from=codex-package /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
+RUN ln -s /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex
+ENV SOVITE_COORDINATOR_CONTAINER=1
+USER 10001:10001
+RUN --network=none git --version && bwrap --help | grep -q -- --size && codex --version && claude --version
+CMD ["worker"]
+
 FROM runtime AS native-codex
 USER root
 RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates git bubblewrap libstdc++6 libatomic1 && rm -rf /var/lib/apt/lists/*

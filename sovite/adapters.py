@@ -186,7 +186,7 @@ def _chatgpt_auth(raw: bytes) -> dict:
 
 
 def _credential_bytes(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
@@ -198,8 +198,8 @@ def _credential_bytes(path: Path) -> bytes:
 
 
 @contextlib.contextmanager
-def codex_subscription_auth(harness: dict, native_home: Path):
-    """Use only an explicit file profile and retain refreshes across all outcomes."""
+def codex_subscription_auth(harness: dict, native_home: Path, *, disposable=False):
+    """Persist refreshes only for the answer-only profile."""
     auth = harness.get("authentication", {})
     name = auth.get("credential_file_env")
     value = os.environ.get(name, "") if isinstance(name, str) else ""
@@ -218,6 +218,9 @@ def codex_subscription_auth(harness: dict, native_home: Path):
             raise RuntimeFailure("subscription_profile_busy", True) from None
         original = _credential_bytes(source)
         _chatgpt_auth(original)
+        if disposable:
+            yield original.decode()
+            return
         native_home.mkdir(parents=True, exist_ok=True)
         target = native_home / "auth.json"
         target.write_bytes(original)
@@ -782,7 +785,7 @@ class AdapterRunner:
         if recipe.get("mode", "development") == "enforced" and not isolated:
             raise RuntimeFailure("native_process_requires_external_isolation")
 
-    async def launch_coordinator(self, recipe, task, work, codex_home, prefix):
+    async def launch_coordinator(self, recipe, task, work, prefix, credential):
         """Run one tool-enabled subscription CLI inside the supplied attempt boundary."""
         from .policy import COORDINATORS, check_coordinator
         harness, model = recipe["harness"], recipe["model"]
@@ -798,7 +801,8 @@ class AdapterRunner:
         instructions = (recipe["agent"].get("instructions", "") +
                         "\nCommit on the current session branch. Do not push or contact a forge. "
                         "Allowed paths: " + json.dumps(harness["repository"]["allowed_areas"]))
-        command = [*prefix, "/runtime/cli"]
+        env.update(HTTPS_PROXY="http://127.0.0.1:18080", https_proxy="http://127.0.0.1:18080")
+        command = [*prefix, "/runtime/python3", "-IS", "/runtime/proxy.py", "/runtime/cli"]
         if kind == "native-codex":
             env["CODEX_HOME"] = "/home/session/.codex"
             command += ["exec", "--json", "--sandbox", "workspace-write", "--add-dir", "/work/.git",
@@ -809,14 +813,13 @@ class AdapterRunner:
             effort = model.get("parameters", {}).get("reasoning_effort")
             if effort is not None:
                 command += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
-            with codex_subscription_auth(harness, codex_home):
-                await self.native_process([*command, "-"], cwd=work, env=env,
-                                          prompt=instructions + "\n\n" + task, capture=False)
+            await self.native_process([*command, "-"], cwd=work, env=env,
+                                      prompt=instructions + "\n\n" + task, capture=False)
             return
-        env.update(CLAUDE_CODE_OAUTH_TOKEN=subscription_token(harness),
+        env.update(CLAUDE_CODE_OAUTH_TOKEN=credential,
                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST="1")
         tools = "Read,Glob,Grep,Edit,Write,Bash"
-        command += ["--print", "--bare", "--output-format", "json", "--model", model["model"],
+        command += ["--print", "--output-format", "json", "--model", model["model"],
                     "--tools", tools, "--allowedTools", tools, "--permission-mode", "dontAsk",
                     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                     "--setting-sources", "", "--no-session-persistence", "--append-system-prompt", instructions]
