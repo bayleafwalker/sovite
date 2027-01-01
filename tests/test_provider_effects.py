@@ -70,6 +70,8 @@ def set_gate(db, mode):
     ({"harness": {"kind": "native-codex"}}, "native-subprocess"),
     ({"harness": {"kind": "native-claude"}}, "native-subprocess"),
     ({"harness": {"kind": "native-opencode"}}, "native-subprocess"),
+    ({"harness": {"kind": "coordinator-codex"}}, "native-subprocess"),
+    ({"harness": {"kind": "coordinator-claude"}}, "native-subprocess"),
     ({"harness": {"kind": "demo"}, "model": {"adapter": "demo"}}, "synthetic"),
     ({"harness": {"kind": "demo"}, "model": {"adapter": "ollama"}}, "unclassified"),
     ({"harness": {"kind": "future"}}, "unclassified"), ({"harness": []}, "unclassified"),
@@ -92,6 +94,7 @@ EFFECT_MODULES = {
     # Job provider routes, refused through route_allowed or the run budget.
     "adapters.py", "model_gateway_client.py", "repository_native_isolation.py", "repository_native_isolation_child.py",
     "repository_native_vm.py",
+    "coordinator_proxy.py",  # Development CLI and CONNECT relay under the inhibited native-subprocess route.
     # The helper engine, reached only with a permit for a running lease.
     "connector/helper.py",
     # A separate operator tool; it runs no Job and needs a deployment fence.
@@ -140,6 +143,11 @@ def test_gate_modes_control_routes(owner, mode):
         assert route_allowed(session, synthetic, starting=True)
         assert request_allowed(session, synthetic)
         assert not request_allowed(session, native) and not request_allowed(session, chat) and not request_allowed(session, None)
+        for kind in ("coordinator-codex", "coordinator-claude"):
+            recipe = {"harness": {"kind": kind}}
+            assert not route_allowed(session, recipe, starting=True)
+            assert not route_allowed(session, recipe)
+            assert not request_allowed(session, recipe)
 
 
 @pytest.mark.parametrize("mode", ["census", "active", "inhibited"])
