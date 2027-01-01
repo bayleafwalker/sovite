@@ -816,6 +816,63 @@
                 "minItems": 1,
                 "maxItems": 256,
                 "uniqueItems": true
+              },
+              "landing": {
+                "type": "object",
+                "required": [
+                  "repository",
+                  "origin",
+                  "target"
+                ],
+                "properties": {
+                  "repository": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": "^(forgejo|github):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\\n)"
+                  },
+                  "origin": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": "^https://[a-zA-Z0-9.-]+(:[0-9]+)?$(?!\\n)"
+                  },
+                  "target": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+                  },
+                  "reviewer": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+                  },
+                  "required_checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
+                      "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$(?!\\n)"
+                    },
+                    "uniqueItems": true,
+                    "maxItems": 100
+                  },
+                  "excluded_paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
+                      "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$(?!\\n)"
+                    },
+                    "uniqueItems": true,
+                    "maxItems": 100
+                  },
+                  "allow_workflows": {
+                    "type": "boolean"
+                  },
+                  "accept_forgejo_release_authority": {
+                    "const": "write-repository-spans-files-prs-and-releases"
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "additionalProperties": false

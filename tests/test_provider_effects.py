@@ -95,6 +95,7 @@ EFFECT_MODULES = {
     "adapters.py", "model_gateway_client.py", "repository_native_isolation.py", "repository_native_isolation_child.py",
     "repository_native_vm.py",
     "coordinator_proxy.py",  # Development CLI and CONNECT relay under the inhibited native-subprocess route.
+    "landing_forge.py",  # Post-session owner Git and forge operations only. No model request.
     # The helper engine, reached only with a permit for a running lease.
     "connector/helper.py",
     # A separate operator tool; it runs no Job and needs a deployment fence.
