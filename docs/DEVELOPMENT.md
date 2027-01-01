@@ -29,8 +29,8 @@ The work-projection job runs under CI's supervisor, which discards pytest output
 a failure leaves its diagnostics directory in `/tmp` and prints the failing tests.
 
 Ctrl-C, SIGTERM and SIGHUP stop the tests and remove the database. A run ended
-with SIGKILL leaves a `sovite-dev-pg-*` container, which the next `./dev pg`
-removes.
+with SIGKILL cannot clean up: its test process and `sovite-dev-pg-*` container
+stay behind. The next `./dev pg` removes the container.
 
 ## What `./dev test` skips
 
