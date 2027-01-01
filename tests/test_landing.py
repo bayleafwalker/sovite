@@ -1,5 +1,9 @@
 """A real coordinator export, released artifact, audit database and bare remote."""
 import asyncio
+import os
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import base64
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sovite import landing_forge as ports
@@ -10,7 +14,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 
 from sovite import cli, coordinator_session as coordinator, landing as owner
 from sovite.db import AuditEvent
@@ -52,6 +56,44 @@ class Fake:
     def done(self):
         return bool(self.commit)
 
+    def limits(self, base, head):
+        # Count paths per commit, including changes reverted later. Only the
+        # directories along a changed path need comparison on each side.
+        names = comparisons = entries = paths = 0
+        seen = set()
+        for commit in git(self.remote, "rev-list", base + ".." + head).splitlines():
+            changed = git(self.remote, "diff", "-z", "--no-renames", "--name-only",
+                          commit + "^", commit).split("\0")
+            directories = set()
+            for path in filter(None, changed):
+                parts = path.split("/")
+                if any(len(part.encode()) > 255 for part in parts):
+                    return "name-too-long"
+                if len(path.encode()) > 4096:
+                    return "path-too-long"
+                if len(parts) > 65:
+                    return "tree-too-deep"
+                directories.update("/".join(parts[:i]) for i in range(len(parts)))
+                names += len(path.encode())
+                paths += 1
+            if paths > 5000 or names > 512 * 1024:
+                return "too-many-changed-paths"
+            comparisons += len(directories)
+            if comparisons > 5000:
+                return "candidate-too-large"
+            for revision in (commit, commit + "^"):
+                for line in git(self.remote, "ls-tree", "-rtd", revision).splitlines() + [
+                        "040000 tree " + git(self.remote, "rev-parse", revision + "^{tree}") + "\t"]:
+                    meta, name = line.split("\t", 1)
+                    tree = meta.split()[-1]
+                    if name in directories and tree not in seen:
+                        seen.add(tree)
+                        count = len(git(self.remote, "ls-tree", tree).splitlines())
+                        entries += count
+                        if count > 10000 or entries > 100000:
+                            return "too-many-entries"
+        return None
+
     def post(self, body):
         payload = json.loads(body)
         self.requests.append(payload)
@@ -83,6 +125,8 @@ class Fake:
             base = answer.pop("base")
             assert ids == set(git(self.remote, "rev-list", "--objects", "--no-object-names",
                                   base + ".." + head).splitlines())
+            if reason := self.limits(base, head):
+                return 200, dict(answer, outcome="refused", reason_code=reason)
             if step not in self.effects:
                 git(self.remote, "update-ref", "refs/heads/" + branch, head, "0" * 40)
                 self.effects.append(step)
@@ -122,8 +166,32 @@ class Fake:
 
 
 @pytest.fixture
-def setup(installed, tmp_path, monkeypatch):
+def setup(installed, tmp_path, monkeypatch, request):
     platform, _ = installed
+    if getattr(request, "param", None) == "postgresql":
+        from sovite.service import Platform
+        url = os.environ.get("SOVITE_TEST_POSTGRES_URL")
+        if not url:
+            if os.environ.get("SOVITE_RESOURCE_REQUIRE_PG") == "1":
+                pytest.fail("Landing needs PostgreSQL in resource-targets")
+            pytest.skip("No disposable PostgreSQL supplied")
+        admin = create_engine(url)
+        schema = "landing_" + uuid.uuid4().hex
+        with admin.begin() as conn:
+            conn.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+        def cleanup():
+            platform.db.engine.dispose()
+            with admin.begin() as conn:
+                conn.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            admin.dispose()
+
+        request.addfinalizer(cleanup)
+        platform.settings.database_url = url
+        platform.settings.database_schema = schema
+        platform = Platform(platform.settings)
+        platform.db.migrate()
+        platform.initialize()
     source, remote = tmp_path / "source", tmp_path / "remote.git"
     source.mkdir()
     git(source, "init", "-b", "main")
@@ -186,6 +254,8 @@ def setup(installed, tmp_path, monkeypatch):
         result = asyncio.run(coordinator._attempt(root, row.resolved, "edit", packet, 1000000, "fake-secret"))
         if not scan:
             del result["credential_scan"]
+        elif scan == "other":
+            result["credential_scan"] = "0" * 64
         worker.finish(row.id, artifact=platform.store.put(row.id, result), fence=job.execution_fence)
         return row.receipt
 
@@ -221,6 +291,7 @@ def test_resume_after_effect_before_receipt(setup, step):
     ({"omit": "reviewer"}, "review_condition_missing"),
     ({"excluded_paths": ["src/base"]}, "path_excluded"),
     ({"scan": False}, "credential_scan_required"),
+    ({"scan": "other"}, "credential_scan_required"),
     *[({"change": f"{p}/workflows/run.yml", "restore": True}, "path_excluded")
       for p in (".github", ".gitea", ".forgejo")],
 ])
@@ -230,6 +301,13 @@ def test_refuse_before_push(setup, options, code):
     with pytest.raises(Refusal, match=code):
         landing(platform, receipt, "run")
     assert not fake.effects
+    status = landing(platform, receipt, "status")
+    denial = status["denials"][-1]
+    assert denial["reason_code"] == code and denial["subject"] == "cloud-codex"
+    assert denial["actor"] == owner.pwd.getpwuid(os.getuid()).pw_name
+    assert denial["repository"] and len(denial["head"]) == 40
+    if code in owner.INTRINSIC:
+        assert status["state"] == "refused"
 
 
 def test_explicit_workflow_grant_and_target(setup):
@@ -571,3 +649,260 @@ def test_local_ignores_mirror_commands_and_rewrites(setup, tmp_path):
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert not marker.exists()
     assert ports._git_env()["GIT_ALLOW_PROTOCOL"] == "file"
+
+
+@pytest.mark.parametrize("setup", ["sqlite", "postgresql"], indirect=True)
+def test_audit_writer_during_port(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    blocked, release = Event(), Event()
+
+    def post(body):
+        if json.loads(body)["operation"] == "publish":
+            blocked.set()
+            assert release.wait(30)
+        return fake.post(body)
+
+    def write():
+        with platform.db.sessions.begin() as session:
+            platform.db.audit(session, "other", "concurrent", "fixture")
+
+    monkeypatch.setattr(ports, "post", post)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(landing, platform, receipt, "run")
+        try:
+            assert blocked.wait(30)
+            pool.submit(write).result(timeout=10)
+            with pytest.raises(Refusal, match="landing_busy"):
+                owner.landing(platform, receipt, "abandon")
+        finally:
+            release.set()
+        assert running.result()["state"] == "merged"
+    assert platform.db.verify_audit()["valid"]
+
+
+def test_lost_merge_then_untrusted_reads(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    fake.crash = "merge"
+    with pytest.raises(Crash):
+        landing(platform, receipt, "run")
+    assert fake.done
+
+    def unresolved():
+        with pytest.raises(Refusal) as error:
+            owner.landing(platform, receipt, "run")
+        assert error.value.outcome == "unknown"
+        assert landing(platform, receipt, "status")["state"] == "unresolved"
+        with pytest.raises(Refusal, match="merge_unresolved"):
+            landing(platform, receipt, "abandon")
+
+    for fake.http in (401, 403, 409):
+        unresolved()
+    fake.http, fake.active = 200, False
+    unresolved()
+    fake.active = True
+    for change in (dict(head="0" * 40), dict(landing_id="lnd_other"), dict(pull_request=99),
+                   dict(repeated=None), dict(outcome="unknown", reason_code="token_secret")):
+        fake.override["status"] = change
+        unresolved()
+    fake.override.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(ports, "post", lambda body: (_ for _ in ()).throw(TimeoutError()))
+        unresolved()
+    assert "token_secret" not in json.dumps(landing(platform, receipt, "status"))
+    second = start()
+    with pytest.raises(Refusal, match="repository_busy"):
+        landing(platform, second, "run")
+    assert owner.landing(platform, receipt, "run")["state"] == "merged"
+    assert sum(r["operation"] == "merge" for r in fake.requests) == 1
+
+
+@pytest.mark.parametrize("result", ["merged_elsewhere", "merged_by_other", "still_open", "closed"])
+def test_distinct_ends(setup, result, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    if result == "merged_elsewhere":
+        fake.elsewhere = True
+    elif result == "merged_by_other":
+        fake.override["status"] = dict(state="merged", merge_commit="1" * 40)
+    else:
+        def drop_merge(body):
+            if json.loads(body)["operation"] == "merge":
+                raise TimeoutError
+            return fake.post(body)
+        monkeypatch.setattr(ports, "post", drop_merge)
+        with pytest.raises(Refusal) as error:
+            landing(platform, receipt, "run")
+        assert error.value.outcome == "unknown"
+        if result == "closed":
+            fake.override["status"] = dict(state="closed")
+    with pytest.raises(Refusal) as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == "failed"
+    assert landing(platform, receipt, "status")["state"] == result
+    assert landing(platform, receipt, "abandon")["state"] == result
+
+
+@pytest.mark.parametrize("change", ["target_seen", "merged_onto", "required_checks"])
+def test_policy_disagreement_and_resolve(setup, change, monkeypatch, capsys):
+    platform, start, fake, _ = setup
+    receipt = start()
+    fake.override["merge"] = {change: ["other"] if change == "required_checks" else "0" * 40}
+    with pytest.raises(Refusal) as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == "failed" and fake.done
+    assert landing(platform, receipt, "status")["state"] == "operator_required"
+    with pytest.raises(Refusal, match="merge_unresolved"):
+        landing(platform, receipt, "abandon")
+    platform.inhibit("incident-forensics", "fixture")
+    monkeypatch.setattr(cli.Settings, "from_env", lambda: platform.settings)
+    monkeypatch.setattr(sys, "argv", ["sovite", "landing", "resolve", receipt, "--observed", "merged",
+                                     "--target-head", fake.commit])
+    cli.main()
+    assert json.loads(capsys.readouterr().out)["state"] == "merged"
+    event = landing(platform, receipt, "status")["history"][-1]
+    assert event["actor"] == owner.pwd.getpwuid(os.getuid()).pw_name
+    assert event["target_head"] == fake.commit and not event["invoked"]
+
+
+@pytest.mark.parametrize("event", ["failed_checks", "revoked", "conflict", "intent_crash"])
+def test_before_merge_dispatch(setup, event, monkeypatch):
+    platform, start, fake, source = setup
+    receipt = start()
+    original = owner.perform
+
+    def perform(*args):
+        step = args[-2]["step"]
+        if step == "merge":
+            if event == "intent_crash":
+                raise Crash
+            if event == "revoked":
+                platform.inhibit("incident-forensics", "revoked just before send")
+            if event == "conflict":
+                (source / "src/base").write_text("conflict")
+                git(source, "commit", "-am", "move")
+                git(fake.mirror, "fetch", str(source), "main:main")
+        result = original(*args)
+        if step == "status" and event == "failed_checks":
+            raise Crash
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "perform", perform)
+        if event in ("failed_checks", "intent_crash"):
+            with pytest.raises(Crash):
+                landing(platform, receipt, "run")
+        else:
+            with pytest.raises(Refusal, match="authority_revoked" if event == "revoked" else "rebase_needed"):
+                landing(platform, receipt, "run")
+    if event == "failed_checks":
+        fake.checks = "failed"
+        with pytest.raises(Refusal, match="checks_failed"):
+            landing(platform, receipt, "run")
+        assert fake.verifications == 2
+    assert not any(r["operation"] == "merge" for r in fake.requests)
+    assert landing(platform, receipt, "abandon")["state"] == ("refused" if event == "conflict" else "abandoned")
+    history = landing(platform, receipt, "status")["history"]
+    assert all(not e["invoked"] for e in history if e["step"] == "merge" and e["kind"] == "landing.receipt")
+
+
+def test_limit_frees_repository(setup):
+    platform, start, fake, _ = setup
+    first = start()
+    fake.max_commits = 0
+    with pytest.raises(Refusal, match="candidate-too-large") as error:
+        landing(platform, first, "run")
+    assert error.value.outcome == "refused"
+    assert landing(platform, first, "status")["state"] == "refused"
+    fake.max_commits = 100
+    assert landing(platform, start(), "run")["state"] == "merged"
+
+
+def test_local_cas_loss_can_abandon(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start(repository="local:org/synthetic")
+    with pytest.raises(Refusal, match="checks_missing"):
+        landing(platform, receipt, "run")
+    mark_check(platform, receipt, fake.mirror)
+    transaction = ports.Local.transaction
+
+    def race(self, *commands):
+        git(fake.mirror, "update-ref", "refs/heads/main", self.read(ports.check_ref("ci")))
+        transaction(self, *commands)
+
+    monkeypatch.setattr(ports.Local, "transaction", race)
+    with pytest.raises(Refusal, match="refs_changed"):
+        landing(platform, receipt, "run")
+    assert landing(platform, receipt, "abandon")["state"] == "abandoned"
+
+
+@pytest.mark.parametrize("invalid", ["head", "linear"])
+def test_bundle_exact_history(tmp_path, invalid):
+    work = tmp_path / "source"
+    work.mkdir()
+    git(work, "init", "-b", "main")
+    git(work, "commit", "--allow-empty", "-m", "base")
+    base = git(work, "rev-parse", "HEAD")
+    mirror = tmp_path / "remote.git"
+    git(work, "clone", "--bare", ".", str(mirror))
+    git(work, "checkout", "-b", "session/test")
+    git(work, "commit", "--allow-empty", "-m", "change")
+    if invalid == "linear":
+        other = git(work, "commit-tree", "HEAD^{tree}", "-p", base, "-m", "other")
+        git(work, "merge", "--no-ff", other, "-m", "merge")
+    head = git(work, "rev-parse", "HEAD")
+    data = subprocess.check_output(["git", "-C", str(work), "bundle", "create", "-", "session/test", "^"+base])
+    binding = dict(base=base, head=head, branch="session/test")
+    # Use another reachable, linear head so the ancestry gate cannot mask the exact-head assertion.
+    if invalid == "head":
+        git(work, "commit", "--allow-empty", "-m", "second")
+        data = subprocess.check_output(["git", "-C", str(work), "bundle", "create", "-", "session/test", "^"+base])
+    with pytest.raises(Refusal, match="candidate_invalid"):
+        owner.prepare(tmp_path / "git", dict(mirror_root=str(mirror), landing={}, allowed_areas=["src"]),
+                      binding, data)
+
+
+@pytest.mark.parametrize("outcome,code", [("refused", 3), ("failed", 4), ("unknown", 5), ("unfinished", 6)])
+def test_cli_outcomes(monkeypatch, capsys, tmp_path, outcome, code):
+    def refuse(*args, **kwargs):
+        raise Refusal("fixture", outcome)
+    monkeypatch.setattr(owner, "landing", refuse)
+    monkeypatch.setattr(sys, "argv", ["sovite", "landing", "run", "fixture"])
+    settings = cli.Settings(database_url=f"sqlite:///{tmp_path}/fixture.db", artifact_path=str(tmp_path))
+    monkeypatch.setattr(cli.Settings, "from_env", lambda: settings)
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == code
+    assert json.loads(capsys.readouterr().out) == {outcome: "fixture"}
+
+
+def test_review_again_at_dispatch(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start()
+    original = owner.perform
+
+    def change(*args):
+        if args[-2]["step"] == "merge":
+            return original(*args[:-1], "00" * 64)
+        return original(*args)
+
+    monkeypatch.setattr(owner, "perform", change)
+    with pytest.raises(Refusal, match="review_invalid"):
+        landing(platform, receipt, "run")
+    assert all(r["operation"] != "merge" for r in fake.requests)
+    assert landing(platform, receipt, "status")["history"][-1]["invoked"] is False
+
+
+@pytest.mark.parametrize("reason,state", [
+    ("pull-request-merged-elsewhere", "merged_by_other"),
+    ("merged-into-another-branch", "merged_elsewhere"),
+    ("context-no-longer-active", "unresolved"),
+    ("path-excluded", "unresolved"),
+])
+def test_reconcile_by_reason(reason, state):
+    progress = owner.Progress(state="unresolved", number=4, landing_id="id")
+    answer = dict(landing_id="id", outcome="refused", reason_code=reason)
+    if reason == "merged-into-another-branch":
+        answer.update(outcome="failed", state="merged", number=4)
+    assert owner.decide(progress, "status", answer, {}, {}, None, None)[0] == state

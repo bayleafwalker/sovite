@@ -78,7 +78,7 @@ def test_no_redirects(monkeypatch, tmp_path):
 
 def test_synthetic_required():
     with pytest.raises(ports.Refusal, match="coordinator_synthetic_only"):
-        ports.make_port(dict(landing=dict(repository="local:org/test"), synthetic=False,
+        ports.make_port(dict(landing=dict(repository="local:org/test", required_checks=["ci"]), synthetic=False,
                              mirror_root="/tmp"))
 
 
