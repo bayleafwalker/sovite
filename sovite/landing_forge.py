@@ -1,269 +1,161 @@
-"""Owner-only forge operations. No leases in the coordinator or landing journal."""
+"""Owner landing port. Only the broker speaks to a forge."""
 from __future__ import annotations
 
-from datetime import datetime
-import http.client
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import ssl
 import subprocess
-import sys
 from typing import Protocol
-from urllib.parse import urlencode
+
+import httpx
+
+from .repository_sessions import _git, _git_env, _run_git, _safe_path
 
 
 class Refusal(Exception):
     """Fixed public reason, never an upstream message."""
 
 
-class Forge(Protocol):
-    def fetch(self, path: Path, target: str) -> str: ...
-    def push(self, path: Path, branch: str, head: str) -> None: ...
-    def pull(self, branch: str, head: str, target: str, *, create: bool) -> int: ...
-    def merged(self, number: int, head: str) -> bool: ...
-    def verify(self, number: int, head: str, target: str, checks: list[str], reviewer: str) -> None: ...
-    def merge(self, number: int, head: str) -> None: ...
+class LandingPort(Protocol):
+    def execute(self, operation: str, binding: dict, path: Path, current: str) -> dict: ...
 
 
-def _environment():
-    # Keep enrolled broker configuration. In particular no ambient Git helpers,
-    # trace files, proxy, provider tokens or authentication fallbacks.
-    allowed = {"HOME", "PATH", "XDG_CONFIG_HOME", "CRED_BROKER_IDENTITY_DIR",
-               "CRED_BROKER_API_HOST", "CRED_BROKER_API_PORT", "CRED_BROKER_API_ADDRESS",
-               "CRED_BROKER_CLIENT_CERTIFICATE", "CRED_BROKER_CLIENT_KEY",
-               "CRED_BROKER_SERVER_CA", "CRED_BROKER_SESSION"}
-    return {k: v for k, v in os.environ.items() if k in allowed}
+def objects(path, base, head):
+    ids = _git("rev-list", "--objects", "--no-object-names", f"{base}..{head}", "--", cwd=path)
+    items = []
+    size = 0
+    for oid in ids.decode().splitlines():
+        kind = _git("cat-file", "-t", oid, cwd=path).decode().strip()
+        data = _git("cat-file", kind, oid, cwd=path)
+        size += len(data)
+        if size > 6 * 1024 * 1024:
+            raise Refusal("candidate_too_large")
+        items.append(dict(type=kind, data=base64.b64encode(data).decode()))
+    return items
 
 
-def _run(command, *, data=b"", cwd=None, **extra):
-    try:
-        return subprocess.run(command, cwd=cwd, input=data, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, env={**_environment(), **extra},
-                              check=True, timeout=90).stdout
-    except (OSError, subprocess.SubprocessError):
-        raise Refusal("forge_unavailable") from None
+def post(body):
+    # Transport configuration belongs to the owner, never to the job or grant.
+    env = os.environ
+    origin = env["SOVITE_LANDER_ORIGIN"]
+    if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?", origin):
+        raise Refusal("invalid_lander_origin")
+    context = ssl.create_default_context(cafile=env["SOVITE_LANDER_CA"])
+    context.load_cert_chain(env["SOVITE_LANDER_CERT"], env["SOVITE_LANDER_KEY"])
+    headers = {"Authorization": "Bearer " + env["SOVITE_LANDER_TOKEN"], "Content-Type": "application/json"}
+    with httpx.Client(verify=context, trust_env=False, follow_redirects=False, timeout=120) as client:
+        response = client.post(origin + "/v1/landings", content=body, headers=headers)
+        return response.status_code, response.json()
 
 
-def _exchange(host, path, method, payload, token_name):
-    # This file also runs as a standalone, isolated stdlib child of credctl
-    # exec. Only the child receives the lease. HTTPSConnection never redirects.
-    headers = {"Accept": "application/json", "User-Agent": "sovite-landing"}
-    token = os.environ.pop(token_name) if token_name else None
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    body = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        body = json.dumps(payload)
-    connection = http.client.HTTPSConnection(host, timeout=30)
-    try:
-        connection.request(method, path, body=body, headers=headers)
-        response = connection.getresponse()
-        raw = response.read(8 * 1024 * 1024)
-        if response.status not in (200, 201, 204):
-            return response.status, None
-        if token and token.encode() in raw:
-            raise ValueError
-        return response.status, json.loads(raw) if raw else None
-    finally:
-        connection.close()
+def reason(value, fallback):
+    return value if isinstance(value, str) and re.fullmatch("[a-z][a-z0-9_-]{0,95}", value) else fallback
 
 
-if __name__ == "__main__":
-    try:
-        print(json.dumps(_exchange(*json.load(sys.stdin))))
-    except Exception:
-        sys.exit(1)
-    sys.exit(0)
+class Broker:
+    def execute(self, operation, binding, path, current):
+        request = {key: binding[key] for key in ("repository", "branch", "head")}
+        request["operation"] = operation
+        payload = dict(request)
+        if operation == "publish":
+            payload.update(base=binding["base"], objects=objects(path, binding["base"], binding["head"]))
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        if len(body) > 8 * 1024 * 1024:
+            raise Refusal("candidate_too_large")
+        code, result = post(body)
+        errors = {400: "request-invalid", 401: "unauthenticated", 409: "provider-not-configured"}
+        if code in errors:
+            return dict(outcome="refused", reason_code=reason(result.get("reason_code"), errors[code]))
+        if code != 200 or any(result.get(k) != v for k, v in request.items()):
+            return dict(outcome="unknown", reason_code="unbound-answer")
+        outcome = result["outcome"]
+        if outcome not in ("succeeded", "refused", "failed", "unfinished", "unknown"):
+            return dict(outcome="unknown", reason_code="invalid-outcome")
+        answer = dict(outcome=outcome, reason_code=reason(result.get("reason_code"), None))
+        if re.fullmatch(r"lnd_[a-zA-Z0-9_-]{1,80}", str(result.get("landing_id"))):
+            answer["landing_id"] = result["landing_id"]
+        if type(result.get("repeated")) is bool:
+            answer["repeated"] = result["repeated"]
+        if outcome != "succeeded":
+            return answer
+        if not {"landing_id", "repeated"} <= answer.keys():
+            return dict(outcome="unknown", reason_code="invalid-answer")
+        if type(result.get("pull_request")) is int and result["pull_request"] > 0:
+            answer["number"] = result["pull_request"]
+        if result.get("state") in ("open", "closed", "merged"):
+            answer["state"] = result["state"]
+        if result.get("checks") in ("success", "none-possible", "pending", "failed", "missing"):
+            answer["checks"] = result["checks"]
+        if re.fullmatch("[0-9a-f]{40}", str(result.get("merge_commit"))):
+            answer["merge_commit"] = result["merge_commit"]
+        return answer
 
 
-class _Rest:
-    token_name = "FJ_TOKEN"
-    page_size = "limit"
+def check_ref(name):
+    return "refs/sovite/checks/" + hashlib.sha256(name.encode()).hexdigest()
 
-    def __init__(self, grant):
-        self.repository = grant["repository"]
-        self.name = self.repository.split(":")[1]
-        self.target = grant["target"]
-        self.remote = f'{grant["origin"]}/{self.name}.git'
-        self.host = grant["origin"].removeprefix("https://")
-        self.prefix = f"/api/v1/repos/{self.name}"
 
-    def _api(self, suffix, method="GET", body=None, capability="pr.manage", **query):
-        path = self.prefix + suffix
-        if query:
-            path += "?" + urlencode(query)
-        public = self.token_name == "GH_TOKEN" and method == "GET"
-        command = [] if public else [
-            "credctl", "exec", capability, "--repository", self.repository, "--"]
-        command.extend([sys.executable, "-I", "-S", str(Path(__file__).resolve())])
-        request = [self.host, path, method, body, None if public else self.token_name]
-        try:
-            status, result = json.loads(_run(command, data=json.dumps(request).encode()))
-        except ValueError:
-            raise Refusal("forge_unavailable") from None
-        if public and status in (403, 404):
-            raise Refusal("github_public_checks_required")
-        if status not in (200, 201, 204):
-            raise Refusal("forge_refused")
-        return result
+class Local:
+    """Synthetic bare mirror. Ref transactions stand in for forge operations."""
+    def __init__(self, repo):
+        self.root = _safe_path(repo["mirror_root"], "mirror")
+        self.checks = repo["landing"]["required_checks"]
 
-    def _list(self, suffix, **query):
-        # Even if the server clamps the requested page size, do not miss a
-        # subsequent rejection, closed PR, or dismissal.
-        for page in range(1, 41):
-            rows = self._api(suffix, page=page, **{self.page_size: 50}, **query)
-            if rows == []:
-                return
-            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-                raise Refusal("forge_unavailable")
-            yield from rows
-        raise Refusal("forge_incomplete")
+    def read(self, ref):
+        code, value = _run_git("rev-parse", "--verify", ref, cwd=self.root)
+        return None if code else value.decode().strip()
 
-    @staticmethod
-    def _git(path, *args):
-        # Preserve the broker's identity lookup while keeping libcurl away
-        # from a workstation .netrc that could bypass the helper.
-        config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-        return _run([
-            "git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
-            "-c", "credential.helper=!credctl git-credential --capability repo.write",
-            "-c", "credential.useHttpPath=true", "-c", "http.followRedirects=false",
-            "-c", "fetch.fsckObjects=true", *args,
-        ], cwd=path, HOME=os.devnull, XDG_CONFIG_HOME=config,
-            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-            GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https")
+    def transaction(self, *commands):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "--stdin"],
+                       cwd=self.root, env=_git_env(), input=("\n".join(commands) + "\n").encode(),
+                       capture_output=True, check=True, timeout=30)
 
-    def fetch(self, path, target):
-        self._git(path, "fetch", "--no-tags", self.remote, "refs/heads/" + target)
-        return self._git(path, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
-
-    def push(self, path, branch, head):
-        ref = "refs/heads/" + branch
-        found = self._git(path, "ls-remote", "--refs", self.remote, ref)
-        if not found:
-            self._git(path, "push", self.remote, f"{head}:{ref}")
-        elif found != f"{head}\t{ref}\n".encode():
-            raise Refusal("branch_conflict")
-
-    def pull(self, branch, head, target, *, create):
-        self.branch = branch
-        matches = [p for p in self._list("/pulls", state="all")
-                   if p["head"]["ref"] == branch and
-                   (p["head"].get("repo") or {}).get("full_name") == self.name]
-        if len(matches) > 1:
-            raise Refusal("pull_conflict")
-        if not matches:
-            if not create:
-                raise Refusal("pull_missing")
-            matches.append(self._api("/pulls", "POST", {
-                "head": branch, "base": target, "title": f"Coordinator {branch}"}))
-        number = matches[0]["number"]
-        if type(number) is not int or number < 1:
-            raise Refusal("pull_conflict")
-        self._read(number, head)
-        return number
-
-    def _read(self, number, head):
-        pr = self._api(f"/pulls/{number}")
-        if (pr["number"] != number or pr["head"]["sha"] != head
-                or pr["head"]["ref"] != self.branch
-                or pr["head"]["repo"]["full_name"] != self.name
-                or pr["base"]["repo"]["full_name"] != self.name
-                or pr["base"]["ref"] != self.target):
-            raise Refusal("pull_conflict")
-        if pr["merged"] is not True and pr["state"] != "open":
-            raise Refusal("pull_closed")
-        return pr
-
-    def merged(self, number, head):
-        return self._read(number, head)["merged"] is True
-
-    def _statuses(self, head):
-        combined = self._api(f"/commits/{head}/status", **{self.page_size: 50})
-        statuses = combined["statuses"] or []
-        if combined["sha"] != head or len(statuses) != combined["total_count"]:
-            raise Refusal("checks_missing")
-        for status in statuses:
-            yield status["context"], status.get("state", status.get("status"))
-
-    def verify(self, number, head, target, checks, reviewer):
-        pr = self._read(number, head)
-        if pr["merged"] is not False or pr.get("draft") or target != self.target:
-            raise Refusal("pull_conflict")
-        if pr["mergeable"] is False:
-            raise Refusal("rebase_needed")
-        if pr["mergeable"] is not True:
-            raise Refusal("checks_pending")
-        statuses = list(self._statuses(head))
-        for check in checks:
-            states = [state for name, state in statuses if name == check]
-            if not states:
+    def execute(self, operation, binding, path, current):
+        head, attempt = binding["head"], binding["attempt"]
+        branch = "refs/heads/" + binding["branch"]
+        pull = "refs/sovite/pulls/" + attempt
+        merged = "refs/sovite/merged/" + attempt
+        number = int(hashlib.sha256(attempt.encode()).hexdigest()[:12], 16) + 1
+        if operation == "publish" and not self.read(branch):
+            _git("fetch", "--no-tags", "--no-write-fetch-head", str(path), head, cwd=self.root)
+            self.transaction(f"create {branch} {head}")
+        if self.read(branch) != head:
+            raise Refusal("head_changed")
+        if operation == "publish":
+            return dict(outcome="succeeded")
+        if operation == "pull" and not self.read(pull):
+            self.transaction(f"verify {branch} {head}", f"create {pull} {head}")
+        if self.read(pull) != head:
+            raise Refusal("pull_changed")
+        answer = dict(outcome="succeeded", number=number, state="open")
+        previous = self.read(merged)
+        if previous:
+            return dict(answer, state="merged", merge_commit=previous)
+        refs = [check_ref(name) for name in self.checks]
+        passed = all(self.read(ref) == head for ref in refs)
+        if operation == "status":
+            return dict(answer, checks="success" if passed else "missing")
+        if operation == "merge":
+            if not passed:
                 raise Refusal("checks_missing")
-            if any(state not in ("pending", "success") for state in states):
-                raise Refusal("checks_failed")
-            if "pending" in states:
-                raise Refusal("checks_pending")
-
-        login = reviewer.casefold()
-        reviews = [r for r in self._list(f"/pulls/{number}/reviews")
-                   if r["user"]["login"].casefold() == login
-                   and r["state"].upper() not in ("COMMENT", "COMMENTED", "PENDING")]
-        latest = max(reviews, key=lambda r: (datetime.fromisoformat(r["submitted_at"]), int(r["id"])),
-                     default=None)
-        if (not latest or login == pr["user"]["login"].casefold()
-                or latest["state"].upper() != "APPROVED" or latest["commit_id"] != head
-                or latest.get("dismissed") or latest.get("stale")):
-            raise Refusal("review_missing")
+            tree = _git("merge-tree", "--write-tree", current, head, cwd=self.root).decode().strip()
+            commit = _git("-c", "user.name=Sovite", "-c", "user.email=local@example.invalid",
+                          "commit-tree", tree, "-p", current, "-p", head, "-m", attempt,
+                          cwd=self.root).decode().strip()
+            self.transaction(f"verify {branch} {head}", f"verify {pull} {head}",
+                             *(f"verify {ref} {head}" for ref in refs),
+                             f"update refs/heads/main {commit} {current}", f"create {merged} {commit}")
+            return dict(answer, state="merged", merge_commit=commit)
+        return answer
 
 
-class Forgejo(_Rest):
-    def merge(self, number, head):
-        self._api(f"/pulls/{number}/merge", "POST",
-                  {"Do": "merge", "head_commit_id": head, "delete_branch_after_merge": False},
-                  capability="pr.merge")
-
-
-class GitHub(_Rest):
-    token_name = "GH_TOKEN"
-    page_size = "per_page"
-
-    def __init__(self, grant):
-        super().__init__(grant)
-        self.host = "api.github.com"
-        self.prefix = f"/repos/{self.name}"
-
-    def fetch(self, path, target):
-        repo = self._api("")
-        if repo.get("private") is not False or repo.get("visibility") != "public":
-            raise Refusal("github_public_checks_required")
-        return super().fetch(path, target)
-
-    def _statuses(self, head):
-        yield from super()._statuses(head)
-        result = self._api(f"/commits/{head}/check-runs", per_page=100, filter="latest")
-        if len(result["check_runs"]) != result["total_count"]:
-            raise Refusal("checks_missing")
-        for run in result["check_runs"]:
-            if run["head_sha"] != head:
-                raise Refusal("checks_missing")
-            yield run["name"], run["conclusion"] if run["status"] == "completed" else "pending"
-
-    def merge(self, number, head):
-        result = self._api(f"/pulls/{number}/merge", "PUT",
-                           {"merge_method": "merge", "sha": head}, capability="pr.merge")
-        if result["merged"] is not True:
-            raise Refusal("forge_refused")
-
-
-def make_forge(grant: dict) -> Forge:
-    repository, origin = grant["repository"], grant["origin"]
-    if not re.fullmatch(r"(github|forgejo):[\w-][\w.-]*/[\w-][\w.-]*", repository, re.ASCII):
-        raise Refusal("invalid_repository")
-    if repository.startswith("github:") and origin == "https://github.com":
-        return GitHub(grant)
-    if (repository.startswith("forgejo:") and re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?", origin)
-            and origin[8:].split(":")[0].lower().rstrip(".") != "github.com"):
-        return Forgejo(grant)
-    raise Refusal("invalid_origin")
+def make_port(repo) -> LandingPort:
+    if repo["landing"]["repository"].startswith("local:"):
+        if repo.get("synthetic") is not True:
+            raise Refusal("coordinator_synthetic_only")
+        return Local(repo)
+    return Broker()
