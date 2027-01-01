@@ -292,7 +292,22 @@ def main():
     try:
         if args.command == "ops":
             from .operations_cli import execute
-            emit(execute(args))
+            value = execute(args)
+            if args.ops_action == "submit":
+                if args.json:
+                    emit(value)
+                else:
+                    print(value["id"])
+            elif args.ops_action == "result":
+                if args.output:
+                    args.output.write_bytes(value)
+                else:
+                    sys.stdout.buffer.write(value)
+            else:
+                emit(value)
+                if args.ops_action == "wait":
+                    from .operations_cli import wait_exit_code
+                    raise SystemExit(wait_exit_code(value))
             return
         if args.command == "provision-plan":
             from .provisioning import plan_bundle

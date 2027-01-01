@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +19,7 @@ MAX_BODY = 256 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}")
 OWNER_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,18 @@ def add_parser(commands):
     command = commands.add_parser("ops", help="Operate a remote HTTPS owner console",
                                   description="Read or change the same authorized owner state as the web console.")
     actions = command.add_subparsers(dest="ops_action", required=True, metavar="ACTION")
+    submit = actions.add_parser("submit", help="Submit an ad-hoc job", description="Submit an ad-hoc job using the operator grant.")
+    submit.add_argument("--grant", required=True, metavar="GRANT", help="Installed grant identifier")
+    submit.add_argument("--input", required=True, metavar="TEXT", help="Job input")
+    submit.add_argument("--input-class", metavar="CLASS", help="Declared input class")
+    submit.add_argument("--idempotency-key", required=True, metavar="KEY", help="Stable key for retry-safe submission")
+    submit.add_argument("--json", action="store_true", help="Print the complete job projection")
+    wait = actions.add_parser("wait", help="Wait for a job to reach a terminal state", description="Wait for a job to reach a terminal state or until the timeout.")
+    wait.add_argument("identity", metavar="ID")
+    wait.add_argument("--timeout", type=float, default=300.0, metavar="SECONDS", help="Maximum wait (default: 300 seconds)")
+    result = actions.add_parser("result", help="Read and verify a completed job artifact", description="Read a completed job artifact after checking its recorded SHA-256.")
+    result.add_argument("identity", metavar="ID")
+    result.add_argument("--output", type=Path, metavar="FILE", help="Write the artifact to FILE instead of stdout")
     for name, operation in OPERATIONS.items():
         action = actions.add_parser(name, help=operation.description, description=operation.description)
         if "{id}" in operation.path:
@@ -82,6 +97,110 @@ def add_parser(commands):
             action.add_argument("--after", metavar="ID")
         if name == "route-policy-history":
             action.add_argument("--from-revision", metavar="SHA256")
+
+
+def _request_json(*, method, path, token, target, transport, body=None, status=200):
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "identity"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        with _client(verify=target.verify, transport=transport) as client:
+            with client.stream(method, target.origin + path, headers=headers, content=body) as response:
+                if response.status_code != status:
+                    raise ControlError(f"Owner returned HTTP {response.status_code}")
+                return read_response(response)
+    except (httpx.HTTPError, OSError):
+        raise ControlError("Owner read did not complete") from None
+
+
+def _submit(args, env, transport):
+    if not 1 <= len(args.grant) <= 96 or CONTROL.search(args.grant):
+        raise ControlError("Submit grant must contain between 1 and 96 characters")
+    if not 1 <= len(args.idempotency_key) <= 160 or CONTROL.search(args.idempotency_key):
+        raise ControlError("Submit idempotency key must contain between 1 and 160 characters")
+    if not 1 <= len(args.input) <= 65536:
+        raise ControlError("Submit input must contain between 1 and 65536 characters")
+    if args.input_class is not None and (not 1 <= len(args.input_class) <= 96 or CONTROL.search(args.input_class)):
+        raise ControlError("Submit input class must contain between 1 and 96 characters")
+    body = {"grant_id": args.grant, "task": args.input, "idempotency_key": args.idempotency_key}
+    if args.input_class is not None:
+        body["input_class"] = args.input_class
+    encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    if len(encoded) > MAX_BODY:
+        raise ControlError("Submit request exceeds the 256 KiB limit")
+    target = target_from_env(env)
+    token = role_token(env, "SOVITE_OPERATOR_TOKEN")
+    return _request_json(method="POST", path="/api/jobs", token=token, target=target,
+                         transport=transport, body=encoded, status=201)
+
+
+def _job(args, env, transport):
+    target = target_from_env(env)
+    token = role_token(env, "SOVITE_OPERATOR_TOKEN")
+    return _request_json(method="GET", path="/api/jobs/" + identifier(args.identity),
+                         token=token, target=target, transport=transport)
+
+
+def wait_exit_code(job):
+    status = job.get("status")
+    if status == "completed":
+        return 0
+    if status == "blocked" or (status == "failed" and "uncertain" in (job.get("error_code") or "").lower()):
+        return 3
+    if status in {"failed", "cancelled"}:
+        return 1
+    return 2
+
+
+def _wait(args, env, transport):
+    if args.timeout < 0:
+        raise ControlError("Timeout must not be negative")
+    deadline = time.monotonic() + args.timeout
+    while True:
+        job = _job(args, env, transport)
+        if job.get("status") in {"completed", "failed", "cancelled", "blocked"}:
+            return job
+        if time.monotonic() >= deadline:
+            return job
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+
+def _raw_response(response):
+    encoding = (response.headers.get("content-encoding") or "").strip().lower()
+    if encoding not in {"", "identity"}:
+        raise ControlError("Owner response uses an unsupported content encoding")
+    declared = response.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_RESPONSE:
+        raise ControlError("Owner response exceeds the 2 MiB limit")
+    data = bytearray()
+    for chunk in response.iter_bytes():
+        data.extend(chunk)
+        if len(data) > MAX_RESPONSE:
+            raise ControlError("Owner response exceeds the 2 MiB limit")
+    return bytes(data)
+
+
+def _result(args, env, transport):
+    job = _job(args, env, transport)
+    if job.get("status") != "completed" or not job.get("artifact_available"):
+        raise ControlError("The job has no completed artifact")
+    expected = job.get("artifact_sha256")
+    if not isinstance(expected, str) or re.fullmatch(r"[a-f0-9]{64}", expected) is None:
+        raise ControlError("The job has no valid recorded artifact SHA-256")
+    target = target_from_env(env)
+    token = role_token(env, "SOVITE_OPERATOR_TOKEN")
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "identity"}
+    try:
+        with _client(verify=target.verify, transport=transport) as client:
+            with client.stream("GET", target.origin + "/api/jobs/" + identifier(args.identity) + "/artifact", headers=headers) as response:
+                if response.status_code != 200:
+                    raise ControlError(f"Owner returned HTTP {response.status_code}")
+                body = _raw_response(response)
+    except (httpx.HTTPError, OSError):
+        raise ControlError("Owner read did not complete") from None
+    if hashlib.sha256(body).hexdigest() != expected:
+        raise ControlError("Artifact SHA-256 does not match the recorded digest")
+    return body
 
 
 def identifier(value):
@@ -130,6 +249,12 @@ def read_response(response):
 
 def execute(args, env=None, transport=None):
     env = os.environ if env is None else env
+    if args.ops_action == "submit":
+        return _submit(args, env, transport)
+    if args.ops_action == "wait":
+        return _wait(args, env, transport)
+    if args.ops_action == "result":
+        return _result(args, env, transport)
     operation = OPERATIONS[args.ops_action]
     path = operation.path
     if "{id}" in path:

@@ -7,6 +7,9 @@ sovite ops overview
 sovite ops recipes
 sovite ops jobs --limit 20
 sovite ops job JOB_ID
+sovite ops submit --grant GRANT --input 'task text' --idempotency-key stable-key
+sovite ops wait JOB_ID --timeout 300
+sovite ops result JOB_ID --output result.json
 sovite ops route-policies
 sovite ops route-policy primary
 sovite ops route-policy-history primary --limit 10
@@ -18,6 +21,8 @@ sovite ops session SESSION_ID
 All responses are JSON owner projections. Session capabilities, current configuration generation, policy revisions, Job IDs, receipt states and refusal codes have the same meaning as in the GUI. A capability unavailable at an installed owner is reported as unavailable. Cross-host native session presence also remains available through the independent AgentOps Workbench fleet controls.
 
 For preview and mutation actions, supply the exact documented API request as `--request FILE.json`. Use the current owner projection when creating the request. Each action has its own fixed endpoint, and the server applies the same revision and authority checks as the browser.
+
+Ad-hoc jobs use the installed operator grant. `submit` prints the Job ID (or the complete projection with `--json`); reuse the same `--idempotency-key` to recover the original Job without creating another one. `wait` exits 0 for success, 1 for failure or cancellation, 2 when the timeout expires while work is still running, and 3 when the job is blocked or its outcome is uncertain. `result` reads only a completed Job, verifies the downloaded artifact against its recorded SHA-256, and prints it or writes it to `--output`.
 
 ```sh
 sovite ops recipe-preview --request recipe-preview.json

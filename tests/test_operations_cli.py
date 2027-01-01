@@ -1,5 +1,6 @@
 """The remote operator CLI uses exact owner operations with no local database authority."""
 import json
+import hashlib
 import sys
 
 import httpx
@@ -152,3 +153,63 @@ def test_mutating_request_never_retried_or_redirected(tmp_path, failure):
     assert "sensitive" not in str(error.value)
     if failure == "refusal":
         assert "stale_revision" in str(error.value)
+
+
+def test_submit_posts_operator_job_and_reuses_idempotency_key():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        assert request.method == "POST"
+        assert request.url.path == "/api/jobs"
+        assert request.headers["authorization"] == "Bearer " + TOKEN
+        assert json.loads(request.content) == {"grant_id": "grant-a", "task": "do it", "input_class": "C2", "idempotency_key": "same-key"}
+        return httpx.Response(201, json={"id": "job-1", "status": "queued"})
+
+    transport = httpx.MockTransport(handler)
+    first = operations_cli.execute(args("submit", "--grant", "grant-a", "--input", "do it", "--input-class", "C2", "--idempotency-key", "same-key"), env=ENV, transport=transport)
+    again = operations_cli.execute(args("submit", "--grant", "grant-a", "--input", "do it", "--input-class", "C2", "--idempotency-key", "same-key"), env=ENV, transport=transport)
+    assert first["id"] == again["id"] == "job-1"
+    assert len(calls) == 2
+
+
+def test_wait_timeout_and_failed_job_exit_codes():
+    def queued(request):
+        return httpx.Response(200, json={"id": "job-1", "status": "running"})
+
+    timed_out = operations_cli.execute(args("wait", "job-1", "--timeout", "0"), env=ENV, transport=httpx.MockTransport(queued))
+    assert timed_out["status"] == "running"
+    assert operations_cli.wait_exit_code(timed_out) == 2
+
+    failed = operations_cli.execute(
+        args("wait", "job-1", "--timeout", "1"), env=ENV,
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"id": "job-1", "status": "failed", "error_code": "execution_failed"})),
+    )
+    assert operations_cli.wait_exit_code(failed) == 1
+
+
+def test_result_verifies_recorded_sha256_and_refuses_mismatch():
+    artifact = b'{"answer":"ok"}'
+    digest = hashlib.sha256(artifact).hexdigest()
+
+    def handler(request):
+        if request.url.path == "/api/jobs/job-1":
+            return httpx.Response(200, json={"id": "job-1", "status": "completed", "artifact_available": True, "artifact_sha256": digest})
+        return httpx.Response(200, content=artifact, headers={"content-type": "application/json"})
+
+    assert operations_cli.execute(args("result", "job-1"), env=ENV, transport=httpx.MockTransport(handler)) == artifact
+
+    def mismatch(request):
+        if request.url.path == "/api/jobs/job-1":
+            return httpx.Response(200, json={"id": "job-1", "status": "completed", "artifact_available": True, "artifact_sha256": "0" * 64})
+        return httpx.Response(200, content=artifact)
+
+    with pytest.raises(ControlError, match="does not match"):
+        operations_cli.execute(args("result", "job-1"), env=ENV, transport=httpx.MockTransport(mismatch))
+
+
+def test_new_commands_require_operator_token_before_network():
+    for words in (("submit", "--grant", "grant-a", "--input", "task", "--idempotency-key", "same-key"), ("wait", "job-1"), ("result", "job-1")):
+        with pytest.raises(ControlError, match="SOVITE_OPERATOR_TOKEN"):
+            operations_cli.execute(args(*words), env={"SOVITE_CONTROL_URL": ENV["SOVITE_CONTROL_URL"]},
+                                   transport=httpx.MockTransport(lambda request: pytest.fail("unexpected request")))
