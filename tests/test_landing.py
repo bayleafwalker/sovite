@@ -571,6 +571,24 @@ def test_one_owner_until_abandon(setup):
     assert landing(platform, second, "run")["state"] == "merged"
 
 
+@pytest.mark.parametrize("state", ["operator_required", "unresolved"])
+def test_merge_holds_repository(setup, state):
+    platform, start, fake, _ = setup
+    first = start()
+    if state == "operator_required":
+        fake.override["merge"] = dict(merged_onto="0" * 40)
+    else:
+        fake.override["merge"] = dict(outcome="unknown", reason_code="merge-unverified",
+                                      state=None, merge_commit=None)
+    with pytest.raises(Refusal):
+        landing(platform, first, "run")
+    assert landing(platform, first, "status")["state"] == state
+    count = len(fake.requests)
+    with pytest.raises(Refusal, match="repository_busy"):
+        landing(platform, start(), "run")
+    assert len(fake.requests) == count
+
+
 def test_real_admission_requires_explicit_forge_policy(setup):
     from sovite import policy
     platform, start, fake, _ = setup
@@ -787,6 +805,17 @@ def test_precondition_retry(setup, monkeypatch, reason, outcome):
     assert landing(platform, receipt, "status")["state"] == "status"
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert fake.verifications == 2 and fake.effects.count("merge") == 1
+
+
+@pytest.mark.parametrize("reason,outcome,repeated", [
+    ("review-missing", "unknown", False),
+    ("review-missing", "refused", True),
+    ("forge-merge-refused", "refused", False),
+])
+def test_merge_refusal_not_retryable(reason, outcome, repeated):
+    progress = owner.Progress(state="ready", number=4, landing_id="id")
+    answer = dict(landing_id="id", number=4, outcome=outcome, reason_code=reason, repeated=repeated)
+    assert owner.decide(progress, "merge", answer, {}, {}, None, None) == ("unresolved", "unknown", reason)
 
 
 def test_killed_before_call(setup, monkeypatch):

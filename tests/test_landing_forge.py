@@ -40,6 +40,33 @@ def test_foreign_answer(monkeypatch, field):
     assert ports.Broker().execute("merge", BINDING, None, None)["outcome"] == "unknown"
 
 
+@pytest.mark.parametrize("code", [500, 503])
+def test_server_error_with_bound_body(monkeypatch, code):
+    def post(body):
+        return code, dict(json.loads(body), outcome="succeeded", landing_id="lnd_test", repeated=False,
+                          state="merged", pull_request=12, merge_commit="1" * 40)
+
+    monkeypatch.setattr(ports, "post", post)
+    assert ports.Broker().execute("merge", BINDING, None, None) == dict(
+        outcome="unknown", reason_code="unbound-answer")
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "unfinished", "unknown", "refused"])
+def test_unrecognized_publish_reason(monkeypatch, outcome):
+    def post(body):
+        return 200, dict(json.loads(body), outcome=outcome, landing_id="lnd_test", repeated=False,
+                         reason_code="future-private")
+
+    monkeypatch.setattr(ports, "objects", lambda *args: [])
+    monkeypatch.setattr(ports, "post", post)
+    answer = ports.Broker().execute("publish", dict(BINDING, base="0" * 40), None, None)
+    assert answer["reason_code"] == "unrecognized-reason"
+    if outcome == "refused":
+        assert answer["outcome"] == "refused" and answer["landing_id"] and answer["repeated"] is False
+    else:
+        assert answer == dict(outcome="unknown", reason_code="unrecognized-reason")
+
+
 def test_no_redirects(monkeypatch, tmp_path):
     import httpx
     import ssl
