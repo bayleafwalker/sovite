@@ -47,6 +47,49 @@ def _receipt_bytes(path):
         os.close(fd)
 
 
+def compose_candidate(manager, packet, worktree, mirror, receipt, receipt_sha256, limit,
+                      *, ref="refs/heads/candidate"):
+    """Build bounded candidate bytes from a verified owner-side snapshot."""
+    # A linear sequence prevents an unrelated merge parent bringing its history into the bundle.
+    status, parents = _run_git("-C", str(worktree), "rev-list", "--parents", f"{packet.base_sha}..HEAD", max_bytes=256 * 1024)
+    _need(status == 0 and isinstance(parents, bytes))
+    lines = parents.decode("ascii").splitlines()
+    _need(lines and all(len(line.split()) == 2 for line in lines)
+          and lines[0].split()[0] == receipt["tip_sha"] and lines[-1].split()[1] == packet.base_sha)
+    # A private temporary bare repo names the approved commit explicitly;
+    # never let a candidate-controlled worktree HEAD select exported bytes.
+    objects = str(Path(mirror) / "objects")
+    _need("\n" not in objects and "\r" not in objects)
+    export_limit = min(limit, _MAX_EXPORT_BYTES)
+    _need(type(export_limit) is int and export_limit > 0)
+    with tempfile.TemporaryDirectory(prefix="sovite-candidate-export-") as tmp:
+        status, _ = _run_git("init", "--bare", "--object-format=sha1", tmp, max_bytes=8192)
+        _need(status == 0)
+        (Path(tmp) / "objects" / "info" / "alternates").write_text(objects + "\n")
+        status, _ = _run_git(f"--git-dir={tmp}", "update-ref", ref, receipt["tip_sha"], max_bytes=8192)
+        _need(status == 0)
+        status, bundle = _run_git(f"--git-dir={tmp}", "bundle", "create", "-", ref, f"^{packet.base_sha}",
+                                  max_bytes=export_limit)
+        _need(status == 0 and isinstance(bundle, bytes) and bundle)
+    after = manager._candidate_snapshot(packet, worktree, Path(mirror))
+    _need(manager._candidate_core(after) == manager._candidate_core(receipt))
+    # The stored owner receipt contains a live fence. Export every other
+    # receipt field as a separately hashed projection, never that token.
+    receipt_projection = manager._candidate_core(receipt)
+    del receipt_projection["fence"]
+    projection_sha256 = hashlib.sha256(_canonical_json(receipt_projection)).hexdigest()
+    payload = {"schema_version":"sovite-repository-candidate-export/v1", "run_id":packet.job_id,
+               "attempt_id":packet.attempt_id, "workspace_id":packet.workspace_id, "repository_id":packet.repository_id,
+               "base_sha":packet.base_sha, "tip_sha":receipt["tip_sha"],
+               "patch_sha256":receipt["patch_sha256"], "receipt_sha256":receipt_sha256,
+               "receipt_projection":receipt_projection, "receipt_projection_sha256":projection_sha256,
+               "bundle_sha256":hashlib.sha256(bundle).hexdigest(),
+               "bundle_base64":base64.b64encode(bundle).decode("ascii")}
+    content = _canonical_json(payload).decode("utf-8")
+    _need(len(content.encode("utf-8")) <= export_limit)
+    return content
+
+
 class CandidateExportOwner:
     def __init__(self, platform: Any, resolver: Any, execution: Any):
         if execution.platform is not platform or execution.resolver is not resolver:
@@ -122,44 +165,8 @@ class CandidateExportOwner:
                   and receipt.get("packet_sha256") == attempt["packet_sha256"])
             snapshot = manager._candidate_snapshot(packet, worktree, Path(mirror))
             _need(manager._candidate_core(snapshot) == manager._candidate_core(receipt))
-            # A linear sequence prevents an unrelated merge parent bringing its history into the bundle.
-            status, parents = _run_git("-C", str(worktree), "rev-list", "--parents", f"{packet.base_sha}..HEAD", max_bytes=256 * 1024)
-            _need(status == 0 and isinstance(parents, bytes))
-            lines = parents.decode("ascii").splitlines()
-            _need(lines and all(len(line.split()) == 2 for line in lines)
-                  and lines[0].split()[0] == receipt["tip_sha"] and lines[-1].split()[1] == packet.base_sha)
-            # A private temporary bare repo names the approved commit explicitly;
-            # never let a candidate-controlled worktree HEAD select exported bytes.
-            objects = str(Path(mirror) / "objects")
-            _need("\n" not in objects and "\r" not in objects)
-            export_limit = min(self.platform.settings.max_request_bytes, _MAX_EXPORT_BYTES)
-            _need(type(export_limit) is int and export_limit > 0)
-            with tempfile.TemporaryDirectory(prefix="sovite-candidate-export-") as tmp:
-                status, _ = _run_git("init", "--bare", "--object-format=sha1", tmp, max_bytes=8192)
-                _need(status == 0)
-                (Path(tmp) / "objects" / "info" / "alternates").write_text(objects + "\n")
-                status, _ = _run_git(f"--git-dir={tmp}", "update-ref", "refs/heads/candidate", receipt["tip_sha"], max_bytes=8192)
-                _need(status == 0)
-                status, bundle = _run_git(f"--git-dir={tmp}", "bundle", "create", "-", "refs/heads/candidate", f"^{packet.base_sha}",
-                                          max_bytes=export_limit)
-                _need(status == 0 and isinstance(bundle, bytes) and bundle)
-            after = manager._candidate_snapshot(packet, worktree, Path(mirror))
-            _need(manager._candidate_core(after) == manager._candidate_core(receipt))
-            # The stored owner receipt contains a live fence. Export every other
-            # receipt field as a separately hashed projection, never that token.
-            receipt_projection = manager._candidate_core(receipt)
-            del receipt_projection["fence"]
-            projection_sha256 = hashlib.sha256(_canonical_json(receipt_projection)).hexdigest()
-            payload = {"schema_version":"sovite-repository-candidate-export/v1", "run_id":job.id,
-                       "attempt_id":attempt_id, "workspace_id":run["workspace_id"], "repository_id":run["repository_id"],
-                       "base_sha":packet.base_sha, "tip_sha":receipt["tip_sha"],
-                       "patch_sha256":receipt["patch_sha256"], "receipt_sha256":evidence[0]["sha256"],
-                       "receipt_projection":receipt_projection, "receipt_projection_sha256":projection_sha256,
-                       "bundle_sha256":hashlib.sha256(bundle).hexdigest(),
-                       "bundle_base64":base64.b64encode(bundle).decode("ascii")}
-            content = _canonical_json(payload).decode("utf-8")
-            _need(len(content.encode("utf-8")) <= export_limit)
-            return content
+            return compose_candidate(manager, packet, worktree, mirror, receipt, evidence[0]["sha256"],
+                                     self.platform.settings.max_request_bytes)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             os.close(lock)

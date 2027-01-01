@@ -12,7 +12,7 @@ import re
 import time
 
 from .flow import FlowError, destination_boundary, resolve_input_class
-from .policy import NATIVE_HARNESSES, native_harness_kind
+from .policy import COORDINATORS, NATIVE_HARNESSES, native_harness_kind
 from .service import PlatformError
 
 VERSION = "sovite.route-policy/v1"
@@ -120,7 +120,7 @@ def _validate_routes(routes):
             if key in route:
                 _need(_identifier(route[key]), f"Invalid {key}")
         for key, choices in (
-                ("harness_kind", {"demo", "tool-agent", "agent-http", *NATIVE_HARNESSES}),
+                ("harness_kind", {"demo", "tool-agent", "agent-http", *NATIVE_HARNESSES, *COORDINATORS}),
                 ("native_harness_kind", NATIVE_HARNESSES),
                 ("model_boundary", {"private", "public"})):
             if key in route:
@@ -213,6 +213,9 @@ def _matches_selection(route, grant_id, model, harness):
 
 def installed_binding_exclusion(route, model, harness, destinations):
     """Apply the same installed binding restrictions in preview and admission."""
+    if (harness["kind"] in COORDINATORS and not route.get("grant_ids")
+            and not route.get("selector", {}).get("harness_ids") and "harness_kind" not in route):
+        return "coordinator_requires_explicit_selection"
     if set(route.get("required_harness_capabilities", [])) - set(harness.get("capabilities", [])):
         return "harness_capability_mismatch"
     if route.get("model_id", model["id"]) != model["id"]:

@@ -23,7 +23,7 @@ from .native_permit import fenced_harness
 from .model_peer import PROTOCOL as OPERATOR_PEER
 from .provider_effects import route_allowed
 from .service import Platform, PlatformError, TERMINAL
-from .policy import native_codex_responses_external
+from .policy import COORDINATORS, native_codex_responses_external
 
 
 class _HandBackOwnerUnavailable(RuntimeError):
@@ -106,7 +106,7 @@ def replay_safe(resolved: dict) -> bool:
     if resolved.get("repository_run") is not None or "direct_c0" in resolved or "dispatch_occurrence" in resolved:
         return False
     harness = resolved["harness"]
-    if native_codex_responses_external(resolved) or fenced_native(resolved):
+    if harness.get("kind") in COORDINATORS or native_codex_responses_external(resolved) or fenced_native(resolved):
         return False  # Native dispatch can have effects; generic idempotent is not evidence.
     return harness["kind"] in {"demo", "tool-agent"} and all(t.get("read_only", t["kind"] == "kubernetes-read") for t in resolved.get("tools", [])) or harness.get("idempotent", False)
 
@@ -119,7 +119,7 @@ def _recovery_replay_safe(resolved: dict) -> bool:
     tools = resolved.get("tools", [])
     if type(harness) is not dict or type(tools) is not list:
         raise _HandBackOwnerUnavailable()
-    if harness.get("kind") not in {"demo", "tool-agent", "native-codex", "native-claude", "native-opencode", "agent-http"}:
+    if harness.get("kind") not in {"demo", "tool-agent", "native-codex", "native-claude", "native-opencode", "agent-http", *COORDINATORS}:
         raise _HandBackOwnerUnavailable()
     if "idempotent" in harness and type(harness["idempotent"]) is not bool:
         raise _HandBackOwnerUnavailable()
@@ -145,7 +145,7 @@ def _validate_recovery_retry_recipe(resolved: dict) -> None:
             or any(resolved.get(key) is not None and type(resolved[key]) is not dict
                    for key in ("previous_attempt", "workflow_binding"))):
         raise _HandBackOwnerUnavailable()
-    if (harness["kind"] not in {"demo", "tool-agent", "native-codex", "native-claude", "native-opencode", "agent-http"}
+    if (harness["kind"] not in {"demo", "tool-agent", "native-codex", "native-claude", "native-opencode", "agent-http", *COORDINATORS}
             or ("idempotent" in harness and type(harness["idempotent"]) is not bool)
             or any(type(tool.get("kind")) is not str or tool["kind"] not in {"http-json", "kubernetes-read"}
                    or ("read_only" in tool and type(tool["read_only"]) is not bool)
@@ -456,6 +456,10 @@ class LeaseService:
             if not math.isfinite(deadline) or deadline <= now:
                 _fail("repository_run_deadline", 409, "Repository-run deadline has expired")
         recipe = self.platform.authorize_existing_job(session, job)
+        if (recipe["harness"]["kind"] in COORDINATORS
+                or job.resolved.get("harness", {}).get("kind") in COORDINATORS):
+            if any(job.resolved.get(key) != value for key, value in recipe.items()):
+                _fail("authorization_revoked", 403, "Coordinator binding is no longer current")
         if self.direct_job_id is not None:
             from .direct_c0 import check_recipe, profile_for
             check_recipe(profile_for(self.platform), recipe)
