@@ -760,7 +760,8 @@ def test_lost_merge_then_untrusted_reads(setup, monkeypatch):
 @pytest.mark.parametrize("state,real", [("open", False), ("closed", False), ("moved", False), ("moved", True)])
 def test_delayed_merge(setup, state, real, monkeypatch):
     platform, start, fake, _ = setup
-    receipt = start(synthetic=False, admit_real=True, broker_review="not_required") if real else start()
+    options = dict(synthetic=False, admit_real=True, broker_review="not_required") if real else {}
+    receipt = start(**options)
     held = []
 
     def delay(body):
@@ -782,7 +783,7 @@ def test_delayed_merge(setup, state, real, monkeypatch):
         assert error.value.outcome == "unknown"
         assert landing(platform, receipt, "status")["state"] == "unresolved"
     with pytest.raises(Refusal, match="repository_busy"):
-        landing(platform, start(), "run")
+        landing(platform, start(**options), "run")
     with pytest.raises(Refusal, match="merge_unresolved"):
         landing(platform, receipt, "abandon")
     fake.override.clear()
