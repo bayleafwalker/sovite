@@ -24,7 +24,24 @@ All responses are JSON owner projections. Session capabilities, current configur
 
 For preview and mutation actions, supply the exact documented API request as `--request FILE.json`. Use the current owner projection when creating the request. Each action has its own fixed endpoint, and the server applies the same revision and authority checks as the browser.
 
-Ad-hoc jobs use the installed operator grant. `submit` reads exactly one of `--input`, `--input-file`, or `--stdin`, prints the Job ID (or the complete projection with `--json`), and reusing the same `--idempotency-key` recovers the original Job without creating another one. `wait` retries failed polls until the deadline. Its exit codes are: 0 completed; 1 failed or cancelled; 2 invalid command-line usage (including a negative, infinite, or NaN timeout); 3 blocked; 4 still running when the timeout expires; and 5 when the job state could not be determined by the deadline. `result` reads only a completed Job, verifies the downloaded artifact against its recorded SHA-256, and prints it or writes it to `--output`. Output files are owner-only, written atomically, and are not overwritten unless `--overwrite` is supplied.
+Ad-hoc jobs use the installed operator grant.
+
+- `submit` reads exactly one of `--input`, `--input-file`, or `--stdin` (`--input -` also reads standard input). It prints the Job ID, or the complete projection with `--json`. Repeating a request with the same `--idempotency-key` returns the original Job without creating another one. Declare the class of the task data with `--input-class CLASS`. If it is omitted, the owner assumes the most restrictive class and refuses (`class_denied`) a grant that is not cleared for it.
+- `wait` polls until the Job is terminal or `--timeout` seconds pass (default 300), retrying failed polls until that deadline. It prints the last projection, with `status` replaced by `timeout` if the Job is still unfinished, or `indeterminate` and an `error` if the last poll failed. Invalid local configuration (URL, token or Job ID) is refused at once.
+- `result` reads only a completed Job, checks the downloaded artifact against its recorded SHA-256 and refuses on a mismatch, then prints it or writes it to `--output FILE`. The output file is owner-only and written atomically. An existing file is not replaced unless `--overwrite` is given. The directory must exist.
+
+Exit codes of `wait`:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Completed |
+| 1 | Failed or cancelled |
+| 2 | Invalid command-line usage, including a negative, infinite or NaN timeout |
+| 3 | Blocked, or failed with an uncertain outcome; needs an operator decision |
+| 4 | Still unfinished (queued, waiting to retry or running) when the timeout expired |
+| 5 | Job state could not be determined, including invalid local configuration |
+
+`submit` and `result` exit 0 on success, 1 on a refusal or failure and 2 on invalid usage.
 
 ```sh
 sovite ops recipe-preview --request recipe-preview.json

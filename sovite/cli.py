@@ -24,7 +24,6 @@ from .qualification import export_qualification, import_qualification, initializ
 from .service import ActivationRefused, Platform
 from .settings import Settings
 from .worker import Worker, healthy_worker_count
-from .control_client import ControlError
 
 
 _COMMAND_GROUPS = (
@@ -503,12 +502,14 @@ def main():
             print(json.dumps({"code": exc.code, "message": str(exc)}), file=sys.stderr)
         elif isinstance(exc, ActivationRefused):
             print(json.dumps({"code": exc.code, "message": exc.message}), file=sys.stderr)
-        elif args.command == "ops" and isinstance(exc, ControlError):
-            print(str(exc), file=sys.stderr)
         elif isinstance(exc, (ValueError, policy.PolicyError)):
             print(str(exc), file=sys.stderr)
         else:
             print(f"Operation failed ({type(exc).__name__}); inspect private operational state.", file=sys.stderr)
+        if args.command == "ops" and args.ops_action == "wait":
+            # Exit 1 means the job failed; a wait that could not run must not say that.
+            from .operations_cli import WAIT_UNCERTAIN
+            raise SystemExit(WAIT_UNCERTAIN) from None
         raise SystemExit(1) from None
 
 

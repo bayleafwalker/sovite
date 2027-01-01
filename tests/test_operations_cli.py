@@ -1,6 +1,8 @@
 """The remote operator CLI uses exact owner operations with no local database authority."""
-import json
+import asyncio
 import hashlib
+import io
+import json
 import sys
 
 import httpx
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 from sovite import cli, operations_cli
 from sovite.api import create_app
 from sovite.control_client import ControlError
+from sovite.worker import Worker
 from test_hosting import control_transport
 from test_operator_recipes import TOKEN, CALLER, binding, installed  # noqa: F401
 from test_direct_c0 import direct, start_body  # noqa: F401
@@ -205,122 +208,213 @@ def test_wait_timeout_and_failed_job_exit_codes():
     assert operations_cli.wait_exit_code(failed) == 1
 
 
+SUBMIT = ("submit", "--grant", "change-assessment", "--input-class", "C2")
+
+
+def submit_job(api, key):
+    return invoke(api, *SUBMIT, "--input", key, "--idempotency-key", key)
+
+
+def route(monkeypatch, api, intercept):
+    """Drive the real application, letting a test observe or alter individual exchanges."""
+    base = control_transport(api).handle_request
+    monkeypatch.setattr(operations_cli, "_client", lambda **kw: httpx.Client(
+        transport=httpx.MockTransport(lambda request: intercept(request, base))))
+
+
+def run_main(monkeypatch, capsys, *words):
+    monkeypatch.setattr(sys, "argv", ["sovite", "ops", *words])
+    monkeypatch.setenv("SOVITE_CONTROL_URL", ENV["SOVITE_CONTROL_URL"])
+    monkeypatch.setenv("SOVITE_OPERATOR_TOKEN", TOKEN)
+    try:
+        cli.main()
+    except SystemExit as error:
+        code = error.code
+    else:
+        code = 0
+    return code, capsys.readouterr()
+
+
+def run_worker(platform):
+    assert asyncio.run(Worker(platform).run_once())
+
+
 def test_real_app_submit_prints_id_and_json_and_idempotency_creates_one_job(installed, monkeypatch, capsys):
     platform, _, _ = installed
     with TestClient(create_app(platform.settings, platform)) as api:
-        code, output = main_invoke(monkeypatch, capsys, api, "submit", "--grant", "change-assessment",
-                                   "--input", "real app task", "--idempotency-key", "repair-round-1")
+        words = (*SUBMIT, "--input", "real app task", "--idempotency-key", "repair-round-1")
+        code, output = main_invoke(monkeypatch, capsys, api, *words)
         assert code == 0
         job_id = output.out.strip()
-        assert job_id
-        code, output = main_invoke(monkeypatch, capsys, api, "submit", "--grant", "change-assessment",
-                                   "--input", "real app task", "--idempotency-key", "repair-round-1", "--json")
+        assert output.out == job_id + "\n" and job_id
+        code, output = main_invoke(monkeypatch, capsys, api, *words, "--json")
         assert code == 0
-        assert json.loads(output.out)["id"] == job_id
-        assert len(invoke(api, "jobs")["items"]) == 1
+        projection = json.loads(output.out)
+        assert projection["id"] == job_id and projection["task"] == "real app task"
+        assert [item["id"] for item in invoke(api, "jobs")["items"]] == [job_id]
 
 
-def test_real_app_wait_codes_and_transient_poll_recovery(installed, monkeypatch, capsys):
+def test_real_app_wait_terminal_exit_codes(installed, monkeypatch, capsys):
     platform, _, _ = installed
     with TestClient(create_app(platform.settings, platform)) as api:
-        job = invoke(api, "submit", "--grant", "change-assessment", "--input", "wait task",
-                     "--idempotency-key", "wait-code")
-        code, _ = main_invoke(monkeypatch, capsys, api, "wait", job["id"], "--timeout", "0")
-        assert code == 4
-        platform.cancel(job["id"])
-        code, _ = main_invoke(monkeypatch, capsys, api, "wait", job["id"], "--timeout", "0")
-        assert code == 1
-        completed = invoke(api, "submit", "--grant", "change-assessment", "--input", "completed task",
-                           "--idempotency-key", "wait-completed")
-        from sovite.worker import Worker
-        assert __import__("asyncio").run(Worker(platform).run_once())
-        code, _ = main_invoke(monkeypatch, capsys, api, "wait", completed["id"], "--timeout", "0")
-        assert code == 0
-        blocked = {"id": job["id"], "status": "blocked", "artifact_available": False}
-        base = control_transport(api)
-        def blocked_handler(request):
-            if request.url.path == "/api/jobs/" + job["id"]:
-                return httpx.Response(200, json=blocked)
-            return base(request)
-        monkeypatch.setattr(operations_cli, "_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(blocked_handler)))
-        monkeypatch.setattr(sys, "argv", ["sovite", "ops", "wait", job["id"], "--timeout", "0"])
-        with pytest.raises(SystemExit) as error:
-            cli.main()
-        assert error.value.code == 3
+        def wait(job, timeout="0"):
+            code, output = main_invoke(monkeypatch, capsys, api, "wait", job["id"], "--timeout", timeout)
+            return code, json.loads(output.out)["status"]
 
-        def unavailable_handler(request):
-            if request.url.path == "/api/jobs/" + job["id"]:
-                return httpx.Response(404, json={"detail": {"code": "not_found"}})
-            return base(request)
-        monkeypatch.setattr(operations_cli, "_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(unavailable_handler)))
-        monkeypatch.setattr(sys, "argv", ["sovite", "ops", "wait", job["id"], "--timeout", "0"])
-        with pytest.raises(SystemExit) as error:
-            cli.main()
-        assert error.value.code == 5
+        queued = submit_job(api, "still-queued")
+        assert wait(queued) == (4, "timeout")
+        platform.cancel(queued["id"])
+        assert wait(queued) == (1, "cancelled")
 
-        calls = 0
-        def recovering_handler(request):
-            nonlocal calls
-            if request.url.path == "/api/jobs/" + job["id"] and calls == 0:
-                calls += 1
+        completed = submit_job(api, "completes")
+        run_worker(platform)
+        assert wait(completed) == (0, "completed")
+
+        # The synthetic adapter cannot fail on demand, so record the owner state directly.
+        for key, error_code, expected in (("fails", "execution_failed", 1),
+                                          ("uncertain", "external_execution_uncertain", 3)):
+            job = submit_job(api, key)
+            with platform.db.sessions.begin() as session:
+                row = platform.get_job(job["id"], session)
+                row.status, row.error_code = "failed", error_code
+            assert wait(job) == (expected, "failed")
+
+        blocked = submit_job(api, "blocked")
+        platform.inhibit("change-assessment", "test inhibit")
+        assert wait(blocked) == (3, "blocked")
+
+
+def test_real_app_wait_retries_failed_polls_and_polls_until_terminal(installed, monkeypatch, capsys):
+    platform, _, _ = installed
+    with TestClient(create_app(platform.settings, platform)) as api:
+        job = submit_job(api, "transient")
+        polls = []
+
+        def transient(request, base):
+            polls.append(request)
+            if len(polls) == 1:
                 return httpx.Response(502, json={"detail": {"code": "owner_unavailable"}})
+            if len(polls) == 2:
+                raise httpx.ReadTimeout("transient", request=request)
+            if len(polls) == 4:
+                platform.cancel(job["id"])
             return base(request)
-        monkeypatch.setattr(operations_cli, "_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(recovering_handler)))
-        monkeypatch.setattr(sys, "argv", ["sovite", "ops", "wait", job["id"], "--timeout", "0.01"])
-        with pytest.raises(SystemExit) as error:
-            cli.main()
-        assert error.value.code == 1
-        assert calls == 1
+
+        route(monkeypatch, api, transient)
+        code, output = run_main(monkeypatch, capsys, "wait", job["id"], "--timeout", "30")
+        assert code == 1 and json.loads(output.out)["status"] == "cancelled"
+        assert len(polls) == 4
+
+
+def test_real_app_wait_reports_undetermined_state(installed, monkeypatch, capsys):
+    platform, _, _ = installed
+    with TestClient(create_app(platform.settings, platform)) as api:
+        code, output = main_invoke(monkeypatch, capsys, api, "wait", "no-such-job", "--timeout", "0")
+        assert code == 5
+        report = json.loads(output.out)
+        assert report["status"] == "indeterminate" and "not_found" in report["error"]
+        # Local configuration errors are refused at once, not retried until the deadline.
+        monkeypatch.setattr(operations_cli.time, "sleep", lambda seconds: pytest.fail("configuration error was retried"))
+        code, output = main_invoke(monkeypatch, capsys, api, "wait", "../private", "--timeout", "30")
+        assert code == 5 and "identifier" in output.err
 
 
 def test_real_app_result_stdout_output_hash_mismatch_and_output_safety(installed, monkeypatch, capsys, tmp_path):
     platform, _, _ = installed
     with TestClient(create_app(platform.settings, platform)) as api:
-        job = invoke(api, "submit", "--grant", "change-assessment", "--input", "result task",
-                     "--idempotency-key", "result-code")
-        from sovite.worker import Worker
-        assert __import__("asyncio").run(Worker(platform).run_once())
+        job = submit_job(api, "result-code")
+        run_worker(platform)
+        artifact = api.get(f"/api/jobs/{job['id']}/artifact", headers={"Authorization": "Bearer " + TOKEN}).content
         code, output = main_invoke(monkeypatch, capsys, api, "result", job["id"])
-        assert code == 0 and output.out
-        artifact = output.out.encode()
-        destination = tmp_path / "result.json"
-        code, output = main_invoke(monkeypatch, capsys, api, "result", job["id"], "--output", str(destination))
-        assert code == 0 and destination.read_bytes() == artifact and destination.stat().st_mode & 0o077 == 0
-        code, output = main_invoke(monkeypatch, capsys, api, "result", job["id"], "--output", str(destination))
-        assert code == 1 and "already exists" in output.err
-        code, _ = main_invoke(monkeypatch, capsys, api, "result", job["id"], "--output", str(destination), "--overwrite")
-        assert code == 0
-        base = control_transport(api)
-        def mismatch(request):
+        assert code == 0 and artifact and output.out.encode() == artifact
+
+        folder = tmp_path / "out"
+        folder.mkdir()
+        destination = folder / "result.json"
+        words = ("result", job["id"], "--output", str(destination))
+        code, output = main_invoke(monkeypatch, capsys, api, *words)
+        assert code == 0 and output.out == "" and destination.read_bytes() == artifact
+        assert destination.stat().st_mode & 0o777 == 0o600
+
+        destination.write_bytes(b"previous")
+        code, output = main_invoke(monkeypatch, capsys, api, *words)
+        assert code == 1 and "already exists" in output.err and destination.read_bytes() == b"previous"
+
+        def broken(*unused):
+            raise OSError("injected")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(operations_cli.os, "replace", broken)
+            code, output = main_invoke(patch, capsys, api, *words, "--overwrite")
+        assert code == 1 and destination.read_bytes() == b"previous"
+        assert list(folder.iterdir()) == [destination]
+        code, _ = main_invoke(monkeypatch, capsys, api, *words, "--overwrite")
+        assert code == 0 and destination.read_bytes() == artifact
+        assert list(folder.iterdir()) == [destination]
+
+        code, output = main_invoke(monkeypatch, capsys, api, "result", job["id"], "--output",
+                                   str(tmp_path / "absent" / "result.json"))
+        assert code == 1 and "Output directory does not exist" in output.err
+
+        def tampered(request, base):
             response = base(request)
             if request.url.path.endswith("/artifact"):
-                return httpx.Response(response.status_code, headers=list(response.headers.items()), content=b"tampered")
+                return httpx.Response(200, content=b"tampered")
             return response
-        monkeypatch.setattr(operations_cli, "_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(mismatch)))
-        monkeypatch.setattr(sys, "argv", ["sovite", "ops", "result", job["id"]])
-        with pytest.raises(SystemExit) as error:
-            cli.main()
-        assert error.value.code == 1
-        assert "SHA-256" in capsys.readouterr().err
+
+        route(monkeypatch, api, tampered)
+        refused = folder / "tampered.json"
+        for extra in ((), ("--output", str(refused))):
+            code, output = run_main(monkeypatch, capsys, "result", job["id"], *extra)
+            assert code == 1 and "SHA-256 does not match" in output.err and output.out == ""
+        assert not refused.exists()
 
 
-def test_real_app_submit_sources_and_missing_token(installed, monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("source", ["--input", "--input-file", "--stdin", "--input -"])
+def test_real_app_submit_sources(installed, monkeypatch, capsys, tmp_path, source):
     platform, _, _ = installed
-    source = tmp_path / "task.txt"
-    source.write_text("file input")
+    path = tmp_path / "task.txt"
+    path.write_text("task from file")
+    words, expected = {
+        "--input": (("--input", "task from argument"), "task from argument"),
+        "--input-file": (("--input-file", str(path)), "task from file"),
+        "--stdin": (("--stdin",), "task from stdin"),
+        "--input -": (("--input", "-"), "task from stdin"),
+    }[source]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("task from stdin"))
     with TestClient(create_app(platform.settings, platform)) as api:
-        code, output = main_invoke(monkeypatch, capsys, api, "submit", "--grant", "change-assessment",
-                                   "--input-file", str(source), "--idempotency-key", "file-key")
-        assert code == 0 and output.out.strip()
-        assert invoke(api, "job", output.out.strip())["task"] == "file input"
-        monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("stdin input"))
-        code, output = main_invoke(monkeypatch, capsys, api, "submit", "--grant", "change-assessment",
-                                   "--stdin", "--idempotency-key", "stdin-key")
-        assert code == 0 and output.out.strip()
-        assert invoke(api, "job", output.out.strip())["task"] == "stdin input"
-        code, output = main_invoke(monkeypatch, capsys, api, "submit", "--grant", "change-assessment",
-                                   "--input", "missing-token", "--idempotency-key", "missing-token", env={"SOVITE_CONTROL_URL": ENV["SOVITE_CONTROL_URL"]})
-        assert code == 1 and "Operation failed" in output.err
+        code, output = main_invoke(monkeypatch, capsys, api, *SUBMIT, *words, "--idempotency-key", "source-key")
+        assert code == 0
+        assert invoke(api, "job", output.out.strip())["task"] == expected
+
+
+@pytest.mark.parametrize("words,expected", [
+    ((*SUBMIT, "--input", "task", "--idempotency-key", "missing-token"), 1),
+    (("wait", "job-1", "--timeout", "30"), 5),
+    (("result", "job-1"), 1),
+])
+def test_real_app_missing_token_is_refused_at_once(installed, monkeypatch, capsys, words, expected):
+    platform, _, _ = installed
+    monkeypatch.setattr(operations_cli.time, "sleep", lambda seconds: pytest.fail("configuration error was retried"))
+    with TestClient(create_app(platform.settings, platform)) as api:
+        code, output = main_invoke(monkeypatch, capsys, api, *words,
+                                   env={"SOVITE_CONTROL_URL": ENV["SOVITE_CONTROL_URL"]})
+        assert code == expected and "SOVITE_OPERATOR_TOKEN" in output.err
+        assert invoke(api, "jobs")["items"] == []
+
+
+def test_real_app_submit_lost_response_is_unconfirmed(installed, monkeypatch, capsys):
+    platform, _, _ = installed
+    with TestClient(create_app(platform.settings, platform)) as api:
+        def lose_response(request, base):
+            base(request)
+            raise httpx.ReadTimeout("private upstream detail", request=request)
+
+        route(monkeypatch, api, lose_response)
+        code, output = run_main(monkeypatch, capsys, *SUBMIT, "--input", "task", "--idempotency-key", "lost")
+        assert code == 1 and "unconfirmed" in output.err and "Inspect owner state" in output.err
+        assert "private" not in output.err
+        assert len(api.get("/api/jobs", headers={"Authorization": "Bearer " + TOKEN}).json()["items"]) == 1
 
 
 def test_wait_timeout_parser_and_submit_refusals_keep_codes(monkeypatch, capsys):

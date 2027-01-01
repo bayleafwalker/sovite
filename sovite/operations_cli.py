@@ -160,7 +160,7 @@ def _submit(args, env, transport):
     if args.input == "-" or args.stdin:
         try:
             value = sys.stdin.read(65537)
-        except OSError:
+        except (OSError, UnicodeError):
             raise ControlError("Submit input could not be read from standard input") from None
     elif args.input is not None:
         value = args.input
@@ -185,11 +185,17 @@ def _submit(args, env, transport):
                          transport=transport, body=encoded, status=201)
 
 
-def _job(args, env, transport):
+def _job_reader(args, env, transport):
+    """Check local configuration once and return a GET bound to one exact job."""
+    path = "/api/jobs/" + identifier(args.identity)
     target = target_from_env(env)
     token = role_token(env, "SOVITE_OPERATOR_TOKEN")
-    return _send(method="GET", path="/api/jobs/" + identifier(args.identity),
-                         token=token, target=target, transport=transport)
+
+    def read(suffix="", reader=None):
+        return _send(method="GET", path=path + suffix, token=token, target=target,
+                     transport=transport, reader=reader)
+
+    return read
 
 
 def wait_exit_code(job):
@@ -200,19 +206,19 @@ def wait_exit_code(job):
         return 3
     if status in {"failed", "cancelled"}:
         return 1
-    if job.get("status") == "timeout":
-        return WAIT_TIMEOUT
-    if job.get("status") == "indeterminate":
+    if status == "indeterminate":
         return WAIT_UNCERTAIN
     return WAIT_TIMEOUT
 
 
 def _wait(args, env, transport):
+    # Invalid local configuration cannot recover, so it is refused before polling.
+    read = _job_reader(args, env, transport)
     deadline = time.monotonic() + args.timeout
     last_error = None
     while True:
         try:
-            job = _job(args, env, transport)
+            job = read()
             last_error = None
         except ControlError as error:
             job = None
@@ -227,32 +233,15 @@ def _wait(args, env, transport):
         time.sleep(min(1.0, max(0.0, deadline - now)))
 
 
-def _read_bytes(response):
-    encoding = (response.headers.get("content-encoding") or "").strip().lower()
-    if encoding not in {"", "identity"}:
-        raise ControlError("Owner response uses an unsupported content encoding")
-    declared = response.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_RESPONSE:
-        raise ControlError("Owner response exceeds the 2 MiB limit")
-    data = bytearray()
-    for chunk in response.iter_bytes():
-        data.extend(chunk)
-        if len(data) > MAX_RESPONSE:
-            raise ControlError("Owner response exceeds the 2 MiB limit")
-    return bytes(data)
-
-
 def _result(args, env, transport):
-    job = _job(args, env, transport)
+    read = _job_reader(args, env, transport)
+    job = read()
     if job.get("status") != "completed" or not job.get("artifact_available"):
         raise ControlError("The job has no completed artifact")
     expected = job.get("artifact_sha256")
     if not isinstance(expected, str) or re.fullmatch(r"[a-f0-9]{64}", expected) is None:
         raise ControlError("The job has no valid recorded artifact SHA-256")
-    target = target_from_env(env)
-    token = role_token(env, "SOVITE_OPERATOR_TOKEN")
-    body = _send(method="GET", path="/api/jobs/" + identifier(args.identity) + "/artifact",
-                 token=token, target=target, transport=transport, reader=_read_bytes)
+    body = read("/artifact", reader=read_bytes)
     if hashlib.sha256(body).hexdigest() != expected:
         raise ControlError("Artifact SHA-256 does not match the recorded digest")
     return body
@@ -278,7 +267,7 @@ def request_body(path):
         raise ControlError("Request must be a readable, bounded JSON object with unique keys") from None
 
 
-def read_response(response):
+def read_bytes(response):
     encoding = (response.headers.get("content-encoding") or "").strip().lower()
     if encoding not in {"", "identity"}:
         raise ControlError("Owner response uses an unsupported content encoding")
@@ -290,8 +279,13 @@ def read_response(response):
         data.extend(chunk)
         if len(data) > MAX_RESPONSE:
             raise ControlError("Owner response exceeds the 2 MiB limit")
+    return bytes(data)
+
+
+def read_response(response):
+    data = read_bytes(response)
     try:
-        value = bounded_json(bytes(data), MAX_RESPONSE)
+        value = bounded_json(data, MAX_RESPONSE)
         if (not isinstance(value, dict)
                 or (response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json")):
             raise ValueError("response shape")
