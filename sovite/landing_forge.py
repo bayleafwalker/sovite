@@ -107,6 +107,16 @@ class Broker:
         reason = result.get("reason_code")
         if reason is not None and (not isinstance(reason, str) or reason not in REASONS):
             return dict(outcome="unknown", reason_code="unrecognized-reason")
+        state, commit = result.get("state"), result.get("merge_commit")
+        number = result.get("pull_request")
+        if (state not in (None, "open", "closed", "merged")
+                or (number is not None and (type(number) is not int or number < 1))
+                or (commit is not None and (state != "merged" or not isinstance(commit, str)
+                                            or not re.fullmatch("[0-9a-f]{40}", commit)))
+                or (outcome == "refused" and state == "merged")
+                or (outcome == "succeeded" and reason not in
+                    (None, "target-moved-at-merge", "merge-base-unverified"))):
+            return dict(outcome="unknown", reason_code="invalid-answer")
         answer = dict(outcome=outcome, reason_code=reason)
         identifier = result.get("landing_id")
         if not (isinstance(identifier, str) and re.fullmatch(r"lnd_[a-zA-Z0-9_-]{1,80}", identifier)
@@ -121,14 +131,14 @@ class Broker:
             if key in result:
                 value = result[key]
                 answer[key] = value if isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) else None
-        if type(result.get("pull_request")) is int and result["pull_request"] > 0:
-            answer["number"] = result["pull_request"]
-        if result.get("state") in ("open", "closed", "merged"):
-            answer["state"] = result["state"]
+        if number is not None:
+            answer["number"] = number
+        if state is not None:
+            answer["state"] = state
         if result.get("checks") in ("success", "none-possible", "pending", "failed", "missing"):
             answer["checks"] = result["checks"]
-        if re.fullmatch("[0-9a-f]{40}", str(result.get("merge_commit"))):
-            answer["merge_commit"] = result["merge_commit"]
+        if commit is not None:
+            answer["merge_commit"] = commit
         return answer
 
 

@@ -130,3 +130,18 @@ def test_local_cas(local, monkeypatch, ref):
         port.execute("merge", *args)
     assert port.read("refs/sovite/merged/test") is None
     assert git(root, "rev-parse", "main") == (args[0]["head"] if ref == "target" else args[-1])
+
+
+@pytest.mark.parametrize("change", [
+    dict(state="open"), dict(state="closed"), dict(pull_request=True),
+    dict(reason_code="context-no-longer-active"), dict(outcome="refused", reason_code="path-excluded"),
+    dict(merge_commit="token_like"), dict(reason_code="token_like"),
+])
+def test_contradictory_evidence(monkeypatch, change):
+    def post(body):
+        document = dict(json.loads(body), outcome="succeeded", landing_id="lnd_test", repeated=False,
+                        state="merged", pull_request=12, merge_commit="1" * 40)
+        return 200, dict(document, **change)
+    monkeypatch.setattr(ports, "post", post)
+    answer = ports.Broker().execute("status", BINDING, None, None)
+    assert answer["outcome"] == "unknown" and "token_like" not in json.dumps(answer)

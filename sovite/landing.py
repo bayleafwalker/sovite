@@ -401,6 +401,8 @@ def operate(platform, actor, job, events, action, target, wait, approval, observ
             progress = replay(events, binding)
             if progress.state == "refused":
                 raise Refusal(events[-1]["reason_code"])
+            if progress.state in OBSERVATIONS - {"merged"}:
+                raise Refusal(events[-1]["reason_code"] or progress.state, "failed")
             if progress.state in TERMINAL:
                 return {"state": progress.state, "number": progress.number}
             if progress.state == "operator_required":
@@ -452,7 +454,7 @@ def landing(platform, receipt, action, target="main", *, wait=0, approval=None, 
         grant = repo.get("landing", {})
         binding = events[0]["binding"] if events else {}
         # A local authority failure must not downgrade an outstanding send.
-        if events and exc.outcome == "refused" and str(exc) != "history_invalid":
+        if events and exc.outcome in ("refused", "unfinished") and str(exc) != "history_invalid":
             progress = replay(events, binding)
             if progress.unresolved:
                 exc.outcome = "unknown"

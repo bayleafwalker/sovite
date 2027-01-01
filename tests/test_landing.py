@@ -742,6 +742,9 @@ def test_distinct_ends(setup, result, monkeypatch):
     assert error.value.outcome == "failed"
     assert landing(platform, receipt, "status")["state"] == result
     assert landing(platform, receipt, "abandon")["state"] == result
+    with pytest.raises(Refusal) as repeat:
+        owner.landing(platform, receipt, "run")
+    assert repeat.value.outcome == "failed"
 
 
 @pytest.mark.parametrize("change", ["target_seen", "merged_onto", "required_checks"])
