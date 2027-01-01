@@ -274,10 +274,21 @@ def decide(progress, step, answer, grant, binding, approval, current, *, real=Fa
     state = answer.get("state")
     external_merge = (step != "publish" and reason == "pull-request-merged-elsewhere"
                       and outcome == "refused" and "landing_id" in answer)
+    no_change = (step == "merge" and not progress.unresolved and answer.get("landing_id")
+                 and answer.get("repeated") is False and reason in NO_CHANGE
+                 and (outcome == "refused" or (outcome == "failed" and reason == "forge-read-failed")))
     # A later read can see different policy or a moving target while the
     # original request is still in flight. Keep polling until it settles.
-    if progress.state == "unresolved" and state != "merged" and not external_merge:
-        return unknown(reason or ("pull_closed" if state == "closed" else "pull_still_open"))
+    if uncertain and state != "merged" and not external_merge:
+        if progress.state == "unresolved":
+            return unknown(reason or ("pull_closed" if state == "closed" else "pull_still_open"))
+        if not no_change and not (outcome == "refused" and reason in INTRINSIC):
+            return unknown(reason or "unexpected_pull_state")
+    # HTTP errors and unbound responses carry no broker policy evidence.
+    if "landing_id" in answer and (
+            answer.get("target_match", not real) is not True
+            or answer.get("review_match", not real and grant.get("broker_review") != "required") is not True):
+        return "operator_required", "failed", "policy_mismatch"
     if (real and step in ("status", "merge") and (outcome == "succeeded" or answer.get("state") == "merged")
             and (answer.get("checks_match") is not True or not answer.get("target_seen")
                  or (answer.get("state") == "merged" and not answer.get("merged_onto")))):
@@ -288,9 +299,7 @@ def decide(progress, step, answer, grant, binding, approval, current, *, real=Fa
             answer.get("number") == progress.number and progress.number):
         return "merged_elsewhere", "failed", reason
     if outcome != "succeeded":
-        if (step == "merge" and not progress.unresolved and answer.get("landing_id")
-                and answer.get("repeated") is False and reason in NO_CHANGE
-                and (outcome == "refused" or (outcome == "failed" and reason == "forge-read-failed"))):
+        if no_change:
             return "status", "unfinished", reason
         if step == "publish" and outcome == "refused" and reason == "unrecognized-reason":
             if progress.publish_uncertain or answer.get("repeated"):
@@ -317,8 +326,6 @@ def decide(progress, step, answer, grant, binding, approval, current, *, real=Fa
         if uncertain:
             return "merged", "succeeded", reason
         return "merged_by_other", "failed", "pull_already_merged"
-    if step == "merge":
-        return unknown("unexpected_pull_state")
     if state == "closed":
         return "closed", "failed", "pull_closed"
     if step == "publish":

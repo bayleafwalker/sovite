@@ -46,6 +46,8 @@ class Fake:
         self.override = {}
         self.verifications = 0
         self.required_checks = ["ci"]
+        self.target = "main"
+        self.require_approving_review = False
         self.capabilities = {"repo.write", "pr.manage", "pr.read", "pr.merge"}
         self.active = True
         self.http = 200
@@ -103,7 +105,8 @@ class Fake:
         answer = dict(payload)
         answer.update(outcome="succeeded", landing_id="lnd_fixture", repeated=step in self.effects,
                       reason_code=None, message="secret upstream", pull_request=None, state=None,
-                      checks=None, merge_commit=None)
+                      checks=None, merge_commit=None, target=self.target,
+                      require_approving_review=self.require_approving_review)
         if self.http != 200 or len(body) > 8 * 1024 * 1024:
             return (self.http if self.http != 200 else 400), {}
         if not self.active:
@@ -141,7 +144,7 @@ class Fake:
                 return 200, dict(answer, outcome="refused", reason_code="pull-request-missing")
             answer["required_checks"] = self.required_checks
             if step == "status":
-                answer["target_seen"] = git(self.remote, "rev-parse", "main^" if self.done else "main")
+                answer["target_seen"] = git(self.remote, "rev-parse", self.target + ("^" if self.done else ""))
                 if self.done:
                     answer["merged_onto"] = answer["target_seen"]
                 self.verifications += 1
@@ -149,14 +152,14 @@ class Fake:
             if step == "merge" and not self.done:
                 if self.checks != "success":
                     return 200, dict(answer, outcome="refused", reason_code="checks-not-successful")
-                old = git(self.remote, "rev-parse", "main")
+                old = git(self.remote, "rev-parse", self.target)
                 tree = git(self.remote, "merge-tree", "--write-tree", old, head)
                 self.commit = git(self.remote, "commit-tree", tree, "-p", old, "-p", head, "-m", "merged")
                 if self.elsewhere:
                     git(self.remote, "update-ref", "refs/heads/other", self.commit)
                     answer.update(outcome="failed", reason_code="merged-into-another-branch")
                 else:
-                    git(self.remote, "update-ref", "refs/heads/main", self.commit, old)
+                    git(self.remote, "update-ref", "refs/heads/" + self.target, self.commit, old)
                     answer.update(target_seen=old, merged_onto=old)
                 self.effects.append(step)
             answer.update(pull_request=12, state="merged" if self.done else "open", merge_commit=self.commit)
@@ -598,7 +601,11 @@ def test_real_admission_requires_explicit_forge_policy(setup):
     with pytest.raises(policy.PolicyError, match="declared synthetic"):
         policy.check_coordinator("development", {"repository": {"synthetic": False, "landing": {
             "repository": "local:org/sample", "admit_real": True}}})
-    receipt = start(synthetic=False, admit_real=True)
+    with pytest.raises(policy.PolicyError, match="broker_review"):
+        policy.check_coordinator("development", {"repository": {"synthetic": False, "landing": {
+            "repository": "github:org/sample", "admit_real": True}}})
+    receipt = start(synthetic=False, admit_real=True, broker_review="required")
+    fake.require_approving_review = True
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert fake.done
 
@@ -817,6 +824,15 @@ def test_precondition_retry(setup, monkeypatch, reason, outcome):
     assert landing(platform, receipt, "status")["state"] == "status"
     assert landing(platform, receipt, "run")["state"] == "merged"
     assert fake.verifications == 2 and fake.effects.count("merge") == 1
+
+
+@pytest.mark.parametrize("step", ["status", "merge"])
+@pytest.mark.parametrize("state", ["open", "closed"])
+def test_uncertainty_precedes_policy_comparison(step, state):
+    progress = owner.Progress(state="unresolved" if step == "status" else "ready", number=4, landing_id="id")
+    answer = dict(landing_id="id", number=4, outcome="succeeded", state=state,
+                  target_match=False, review_match=False, checks_match=False)
+    assert owner.decide(progress, step, answer, {}, {}, None, None, real=True)[:2] == ("unresolved", "unknown")
 
 
 @pytest.mark.parametrize("reason,outcome,repeated", [
@@ -1058,14 +1074,59 @@ def test_pattern_must_cover_actual_attempt(setup):
         landing(platform, start(attempt_branches="other/*"), "run")
     assert not fake.requests
 
+
+def test_merge_into_different_branch_at_same_tip(setup, monkeypatch):
+    platform, start, fake, _ = setup
+    receipt = start(synthetic=False, admit_real=True, broker_review="not_required")
+    tip = git(fake.remote, "rev-parse", "main")
+    git(fake.remote, "branch", "release", tip)
+
+    def switch_target(body):
+        if json.loads(body)["operation"] == "merge":
+            fake.target = "release"
+        return fake.post(body)
+
+    monkeypatch.setattr(ports, "post", switch_target)
+    with pytest.raises(Refusal, match="policy_mismatch") as error:
+        landing(platform, receipt, "run")
+    assert error.value.outcome == "failed"
+    assert git(fake.remote, "rev-parse", "main") == tip
+    assert git(fake.remote, "rev-parse", "release") == fake.commit
+    assert landing(platform, receipt, "status")["state"] == "operator_required"
+
+
+@pytest.mark.parametrize("step", ["publish", "pull", "status", "merge"])
+@pytest.mark.parametrize("field,value", [("target", "release"), ("require_approving_review", True),
+                                         ("require_approving_review", 0)])
+def test_broker_policy_mismatch(setup, step, field, value):
+    platform, start, fake, _ = setup
+    receipt = start()
+    fake.override[step] = {field: value}
+    with pytest.raises(Refusal, match="policy_mismatch"):
+        landing(platform, receipt, "run")
+    assert landing(platform, receipt, "status")["state"] == "operator_required"
+    assert fake.requests[-1]["operation"] == step
+
+
+def test_required_review_cannot_be_disabled_by_broker(setup):
+    platform, start, fake, _ = setup
+    receipt = start(synthetic=False, admit_real=True, broker_review="required")
+    fake.override["publish"] = dict(outcome="refused", reason_code="review-missing")
+    with pytest.raises(Refusal, match="policy_mismatch"):
+        landing(platform, receipt, "run")
+    assert landing(platform, receipt, "status")["state"] == "operator_required"
+
+
 @pytest.mark.parametrize("step,key", [
+    *((step, key) for step in ("publish", "pull", "status", "merge")
+      for key in ("target", "require_approving_review")),
     ("status", "required_checks"), ("status", "target_seen"),
     ("merge", "required_checks"), ("merge", "target_seen"), ("merge", "merged_onto"),
 ])
 @pytest.mark.parametrize("real", [True, False])
 def test_policy_evidence(setup, monkeypatch, step, key, real):
     platform, start, fake, _ = setup
-    receipt = start(synthetic=not real, admit_real=real)
+    receipt = start(synthetic=not real, admit_real=real, **({"broker_review": "not_required"} if real else {}))
 
     def omit(body):
         code, result = fake.post(body)

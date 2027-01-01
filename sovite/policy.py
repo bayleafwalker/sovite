@@ -308,6 +308,7 @@ LANDING = obj(["repository", "attempt_branches", "target"], {
                    "pattern": r"^(forgejo|github|local):[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$(?!\n)"},
     "attempt_branches": {"type": "string", "maxLength": 200},
     "admit_real": {"type": "boolean"},
+    "broker_review": {"enum": ["required", "not_required"]},
     "review_key": {"type": "string", "pattern": r"^[0-9a-f]{64}$(?!\n)"},
     "target": ID,
     "reviewer": {"type": "string", "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$(?!\n)"},
@@ -404,6 +405,8 @@ def check_coordinator(mode, harness):
     grant = repo.get("landing", {})
     admitted = (repo.get("synthetic") is False and grant.get("admit_real") is True
                 and grant.get("repository", "").startswith(("github:", "forgejo:")))
+    if admitted and "broker_review" not in grant:
+        _fail("Real landing requires an explicit broker_review policy")
     if repo.get("synthetic") is not True and not admitted:
         raise PolicyError("coordinator_synthetic_only", "Coordinator sessions require a declared synthetic repository.")
 

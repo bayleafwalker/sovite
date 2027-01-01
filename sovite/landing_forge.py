@@ -90,8 +90,9 @@ CANDIDATE_ERRORS = {reason for reason, category in REASONS.items() if category =
 
 
 class Broker:
-    def __init__(self, checks=()):
+    def __init__(self, checks=(), *, review_required=False):
         self.checks = checks
+        self.review_required = review_required
 
     def execute(self, operation, binding, path, current):
         request = {key: binding[key] for key in ("repository", "branch", "head")}
@@ -134,6 +135,10 @@ class Broker:
                 and type(result.get("repeated")) is bool):
             return dict(outcome="unknown", reason_code="invalid-answer")
         answer.update(landing_id=hashlib.sha256(identifier.encode()).hexdigest(), repeated=result["repeated"])
+        if "target" in result:
+            answer["target_match"] = result["target"] == binding["target"]
+        if "require_approving_review" in result:
+            answer["review_match"] = result["require_approving_review"] is self.review_required
         if "required_checks" in result:
             checks = result["required_checks"]
             answer["checks_match"] = (isinstance(checks, list) and all(isinstance(c, str) for c in checks)
@@ -238,4 +243,5 @@ def make_port(repo) -> LandingPort:
         if repo.get("synthetic") is not True:
             raise Refusal("coordinator_synthetic_only")
         return Local(repo)
-    return Broker(repo["landing"]["required_checks"])
+    grant = repo["landing"]
+    return Broker(grant["required_checks"], review_required=grant.get("broker_review") == "required")

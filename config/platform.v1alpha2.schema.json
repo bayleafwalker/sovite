@@ -1172,6 +1172,12 @@
                   "admit_real": {
                     "type": "boolean"
                   },
+                  "broker_review": {
+                    "enum": [
+                      "required",
+                      "not_required"
+                    ]
+                  },
                   "review_key": {
                     "type": "string",
                     "pattern": "^[0-9a-f]{64}$(?!\\n)"

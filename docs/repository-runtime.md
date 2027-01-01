@@ -306,6 +306,7 @@ landing:
   target: main
   attempt_branches: session/*
   required_checks: [unit, integration]
+  broker_review: not_required
   reviewer: fixture-reviewer
   review_key: "<64 hex digits>"
   excluded_paths: [src/release, tests/privileged.py]
@@ -346,11 +347,22 @@ A delegated session needs `repo.write` for publish, `pr.manage` for pull,
 `pr.read` for status and `pr.merge` for merge. The request carries no target or
 check names. Configure the broker with main, the same attempt pattern, at least
 the same exclusions and exactly the same required checks. Keep policy revisions
-synchronized. Sovite requires `success`, including on Forgejo. It compares
+synchronized. Set `broker_review` to `required` for broker-enforced approval
+or `not_required` otherwise. Older synthetic grants default to `not_required`.
+Sovite compares the broker's `target` and boolean `require_approving_review`
+against the grant on every bound answer, including refusals. Equal commit IDs
+on different branches do not establish agreement. Synthetic fixtures may
+omit the branch and, unless approval is required, the review flag.
+
+Sovite requires `success`, including on Forgejo. It compares
 `required_checks` when returned and compares any `target_seen` and `merged_onto`
 commit IDs against the mirror tip validated before dispatch. A mismatch or
 a broker warning about an unverified or moved merge base requires operator
-inspection. Only synthetic fixtures may omit this evidence from successful
+inspection (`operator_required`, failed). While reconciling an uncertain
+merge, a read without evidence of a merge keeps the landing `unresolved`
+even if policy or the target tip changed. If a later read shows a merge on
+a different base, the receipt records the merge and the difference, and the
+operator must resolve it. Only synthetic fixtures may omit this evidence from successful
 status and merge answers. Aggregate status alone cannot verify
 check names, the target branch, or check sources.
 
@@ -477,7 +489,9 @@ and the operator has completed **Before first real use** in the cred-broker
 project's `docs/landing.md`. Review **Landing** in its `docs/threat-model.md`,
 especially what candidate code can do in CI. Record that assessment and the
 review decision. Verify owner isolation, mirror association and synchronized
-policy above. Verify the deployed broker returns `required_checks` and
+policy above. Explicitly set `broker_review` in the landing grant. Verify
+the deployed broker returns `target` and `require_approving_review` on every
+bound answer, `required_checks` and
 `target_seen` on successful status and merge responses and `merged_onto`
 for merged pulls, including recovery reads. Missing evidence on a real
 repository fails the landing as `operator_required`. Only then set `synthetic: false` on that repository and
