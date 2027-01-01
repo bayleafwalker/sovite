@@ -59,6 +59,7 @@ class Settings:
     operator_recipes_scheduler_enabled: bool = False
     operator_peer_scope_config_path: str | None = None
     review_dispatch_runtime_config: str | None = None
+    recipe_event_sources: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         if type(self.collection_owner_enabled) is not bool or not isinstance(self.collection_credentials, dict):
@@ -101,6 +102,22 @@ class Settings:
             for token in credentials
         ):
             raise ValueError("execution credentials must be unique and separate from other roles")
+        sources = self.recipe_event_sources
+        if not isinstance(sources, dict) or (sources and self.hosting_envelope_path):
+            raise ValueError("Recipe event sources require a private installation")
+        reserved = [self.operator_token, self.author_token, self.activator_token,
+                    self.authority_token, *self.caller_tokens.values(), *self.execution_tokens.values(),
+                    *(entry["token"] for entry in self.collection_credentials.values())]
+        for name, config in sources.items():
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", name)
+                    or not isinstance(config, dict) or set(config) != {"kind", "secret"}
+                    or config["kind"] not in ("github", "generic")
+                    or not isinstance(config["secret"], str) or len(config["secret"]) < 32
+                    or not config["secret"].isprintable() or not config["secret"].strip()
+                    or config["secret"] in reserved):
+                raise ValueError("Invalid recipe event source or non-dedicated secret")
+            reserved.append(config["secret"])
+
         if type(self.operator_recipes_scheduler_enabled) is not bool:
             raise ValueError("operator recipe scheduler setting must be boolean")
         if self.operator_recipes_scheduler_enabled and self.hosting_envelope_path:
@@ -145,7 +162,12 @@ class Settings:
         ):
             raise ValueError("SOVITE_EXECUTION_TOKENS must map workload identities to credentials")
         defaults = cls.from_database_env()
+        sources = {}
+        if auth_role is None and env.get("SOVITE_RECIPE_EVENT_SOURCES_FILE"):
+            from .hosting import load_json
+            sources = load_json(env["SOVITE_RECIPE_EVENT_SOURCES_FILE"])
         result = cls(
+            recipe_event_sources=sources,
             database_url=defaults.database_url,
             database_schema=defaults.database_schema,
             database_migrate=defaults.database_migrate,

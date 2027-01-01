@@ -283,6 +283,206 @@ An external scheduler can also call the operator occurrence endpoint with
 the same slot identity. The built-in scheduler defaults to disabled. For Helm, its opt-in value is
 `control.operatorRecipesSchedulerEnabled`.
 
+### Calendar and interval schedules
+
+Use one `schedule` in place of `schedule_utc`. For example, to run at 09:00 on
+Mondays and Fridays in Helsinki, even as the UTC offset changes, add this
+fragment to the recipe.
+
+```yaml
+schedule:
+  at: '09:00'
+  timezone: Europe/Helsinki
+  weekdays: [mon, fri]
+  missed: run_once
+```
+
+Omit `weekdays` for every day. Names run from `mon` through `sun`. Omit
+`timezone` for UTC. Install IANA zone data on control and worker hosts and
+keep versions aligned. Unknown zones fail bundle validation. A nonexistent
+local minute in a spring gap has no slot. A repeated minute in an autumn
+fold has one slot at its earlier instant.
+
+For a fixed interval, use `schedule: {interval_minutes: 15, missed: skip}`.
+Intervals of 1 through 525600 minutes start at multiples of that period since
+the Unix epoch, independent of local clocks and process restarts.
+
+Both forms require `missed`. With `skip`, a slot is eligible only during its
+scheduled minute. With `run_once`, only the most recent slot is eligible,
+including at first activation and after downtime or pause. Polling every 30
+seconds never drains a backlog. Rich schedules use UTC trigger IDs such as
+`2026-03-30T06:00Z`. The Recipes view and `GET /api/operator-recipes` show the
+next nominal UTC slot (`next_run_at`) even when polling is disabled or the
+recipe is paused. `current_slot` describes eligibility, not successful admission.
+For rich schedules the recipe ID and UTC slot identify one run. Editing the
+recipe, including its target, cannot repeat that slot. A schedule change can
+make a different slot eligible immediately. Legacy daily UTC schedules retain
+their revision-specific keys. A replica missing zone data skips only that
+schedule and reports `schedule_error` as `schedule_timezone_unavailable` with
+both slot times null. Polling needs database access and no new inbound route.
+
+### Signed event intake
+
+The private control API registers `POST /api/recipe-events/{source}` only when
+`SOVITE_RECIPE_EVENT_SOURCES_FILE` points to a nonempty JSON map of sources.
+Mount a read-only secret file on control replicas, outside the policy bundle,
+and restart them to change it. Replace both placeholders below with distinct
+random secrets of at least 32 characters. Use a separate source for each trust
+boundary. In Helm set `control.recipeEventSourcesSecret` to an existing
+Secret name in the release namespace. Put the JSON map in its `sources.json`
+key. Control mounts that key read-only at `/recipe-events/sources.json` and
+sets the environment variable above. The default empty name mounts nothing.
+Neither the receiver nor the scheduler is enabled by chart defaults.
+
+```json
+{
+  "forge": {"kind": "github", "secret": "<dedicated GitHub webhook secret>"},
+  "ci": {"kind": "generic", "secret": "<dedicated CI sender secret>"}
+}
+```
+
+Allow inbound HTTPS POST from the sender to its exact path only. Keep the
+operator API private. Limit request rates and body sizes at the proxy, preserve
+the exact bytes and signature headers, and disable request body logging.
+No outbound forge access, operator token or terminal is needed. The receiver
+only requests a normal queued occurrence. Keep the site's worker running.
+
+Add an exact `event_binding` to an ordinary recipe. This example assumes its
+existing `input_class` is `C2`.
+
+```yaml
+event_enabled: true
+event_binding:
+  source: forge
+  event: pull_request
+  repository: org/repo
+  actions: [opened, synchronize]
+  sender_associations: [OWNER, MEMBER, COLLABORATOR]
+  task_data:
+    class: C2
+    fields: [repository, ref, number, title]
+```
+
+The source, event and repository tuple must be unique. Omit the repository
+only for generic messages that omit it. No wildcards apply. Existing internal
+events need no binding. Review packets still require their collector.
+Omit `task_data` to pass no fields. Every listed field must be present. Its
+class must equal the recipe input class. The task keeps the recipe's fixed
+`instructions` and puts the selected values under `event_data.fields` with
+`event_data.class`. Treat titles as untrusted model input. Use a least-privilege
+grant and omit titles whenever possible. JSON separation cannot guarantee
+that a model will disregard a malicious title.
+
+Both senders send UTF-8 JSON of at most 65536 bytes (also subject to the
+site request cap) with one `X-Hub-Signature-256` header. Compute its value as
+`"sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()`.
+The signed time must be within 300 seconds of the receiver clock in either
+direction. Synchronize clocks. Retrying requires the same delivery ID and
+exact body. Only a previously reserved delivery can resume admission outside
+that window, for up to 24 hours after the first reservation. Retries do
+not extend this limit. For older receipts without a reservation time the
+limit starts at the signed timestamp. Later attempts return HTTP 422
+`expired`. Pushes with many commits and pull requests with long bodies can
+exceed the 65,536-byte cap even when no task fields are requested. The
+receiver returns HTTP 413 with reason `oversized` before authentication.
+
+For GitHub, choose JSON webhooks and retain `X-GitHub-Delivery` and
+`X-GitHub-Event`. The body must confirm the event type. Set the repository
+selector to `repository.full_name`. The following events use these signed
+fields for freshness and source provenance.
+
+| GitHub event | Policy event | Signed time | Exact source revision |
+|---|---|---|---|
+| push (excluding deletion) | push | repository.pushed_at | after |
+| pull_request | pull_request | pull_request.updated_at | pull_request.head.sha |
+| check_run with completed action | check_completed | check_run.completed_at | check_run.head_sha |
+| issues | issue | issue.updated_at | configured on recipe |
+| issue_comment | comment | comment.updated_at | configured on recipe |
+
+On a public repository the webhook secret authenticates GitHub. It says
+nothing about the permissions of the person who caused the event. The
+defaults below apply when the corresponding selector is omitted.
+
+| Policy event | Who can trigger it by default | How to widen or restrict it |
+|---|---|---|
+| push | Nobody until a ref is named. Then anyone able to push to that ref. | Set `refs: [refs/heads/main]` and list each additional full ref explicitly. Deletions are always refused. |
+| pull_request | Anyone who can open, reopen or update a PR head, including outside fork authors. | Replace `actions: [opened, reopened, synchronize]` to include e.g. `closed` or `labeled`. Use `sender_associations` to restrict authors. |
+| check_completed | Any check provider that can complete a check run, including failed checks and checks caused by outside PRs. | Only `completed` is supported. Use a dedicated source and repository to limit trust. |
+| issue | Anyone who can open an issue. | Replace `actions: [opened]` to include other actions. Restrict with `sender_associations`. |
+| comment | Owners, members and collaborators creating issue or PR comments. | Replace `actions: [created]` to add `edited` or `deleted`. Replace `sender_associations: [OWNER, MEMBER, COLLABORATOR]` to include e.g. `CONTRIBUTOR` or `NONE` (unassociated users). |
+
+Selectors are exact, case-sensitive lists. All configured selectors must
+match. GitHub association checks require the signed sender ID to equal
+the PR, issue or comment author's ID and use that object's
+`author_association`. Another user's edit or label cannot borrow the
+author's association. Missing evidence never matches an association list,
+including on pushes and checks. Pushes have no action. Leave `actions`
+unset for them. A selector mismatch records `no_match` and starts no job.
+
+For pushes, `refs` selects the full signed ref, such as `refs/heads/main`.
+For pull requests, `refs: [main]` selects the target branch
+(`pull_request.base.ref`). A missing base cannot match. A requested task
+field `ref` still describes the PR head branch alongside the head revision.
+Policy rejects `refs` for the event names `issue`, `comment` and
+`check_completed`, including when used by generic sources.
+
+Pull requests, issues and comments supply the object number and title.
+Comment bodies never enter the task.
+Older object timestamps can cause a delayed or redelivered webhook to expire.
+Even when `deleted` is enabled, the 300-second window uses the comment's own
+`comment.updated_at`. Deleting an hour-old, unedited comment returns
+HTTP 422 `expired` even if GitHub delivers the deletion immediately.
+
+For a generic source anyone holding its secret can assert the event and
+all fields. No GitHub defaults apply. Optional `actions`, `refs` and
+`sender_associations` select the signed top-level `action`, `ref` and
+`sender_association` respectively.
+
+A generic sender can use this body with a matching `source: ci`, `event: build`
+rule. Replace the example timestamp with current integer Unix seconds and use
+a fresh ID per delivery (1–128 ASCII characters, starting with an alphanumeric,
+then alphanumerics or `._:-`).
+
+```json
+{"delivery_id":"build-42","event":"build","timestamp":1735689600,
+ "source_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "repository":"org/repo","ref":"refs/heads/main","number":42,"title":"Build finished"}
+```
+
+A configured revision fixes the permitted source. Otherwise the sender must
+supply a 40- or 64-digit lowercase hexadecimal revision. Optional data uses
+an owner/name pair (up to 100 ASCII characters each, including names like
+`org/.github`), a simple ref (up to 255 ASCII characters including `@`, `#`
+and `/`), a positive integer through 2147483647, and a nonblank title of up
+to 200 Unicode code points. Titles allow Unicode spaces, soft hyphens and
+emoji sequences. They exclude C0/C1 controls, DEL and Unicode bidi controls.
+These task bounds apply only to requested fields.
+Overlong or invalid requested values receive HTTP 422 `invalid_event_data`
+without truncation. Repository matching, envelope and revision checks
+always apply. Extra payload keys cannot set policy or enter the task.
+
+`GET /api/operator-recipes/deliveries` requires operator access. It returns
+per-process `unauthenticated_refusals` counts by reason (reset on restart)
+and authenticated entries in arrival order, newest first. The last 100
+ignored entries (duplicates and nonmatches) and the last 100 other entries
+share one view with independent limits. The operator recipe list also
+includes these refusal counts when intake is enabled. An interrupted
+admission shows as `pending` until completion or history eviction.
+Unknown sources and invalid or missing signatures all return HTTP 401
+`invalid_signature` when intake is enabled. Pre-authentication failures never
+write history. Authenticated entries show time, reason, and when available
+a source, hashed delivery identity and recipe ID. A 202 means admitted, a
+200 indicates an ignored duplicate or no match, and a 4xx indicates refusal.
+Reusing an ID with different bytes returns 409. Source-scoped receipt hashes
+persist across restarts and policy changes, including for unmatched events.
+GitHub body hashes also prevent replay under a different unsigned ID.
+A retry after interruption uses the original generation and occurrence
+identity. A terminal refusal by the owner requires a new delivery after the
+underlying condition changes. Monitor database growth since durable replay
+keys have no automatic expiry.
+
+### Collector and operator controls
+
 Recipes with a `review_packet` binding report `collector_required`; the ordinary
 operator occurrence endpoint cannot admit them. A named caller from that recipe's
 existing grant submits to `POST /api/operator-recipes/{recipe_id}/review-packets`

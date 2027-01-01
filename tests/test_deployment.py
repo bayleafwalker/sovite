@@ -17,6 +17,27 @@ def render(tmp_path, values):
                           capture_output=True, text=True)
 
 
+def test_recipe_event_sources_opt_in_only_on_control(tmp_path):
+    disabled = render(tmp_path, {})
+    assert disabled.returncode == 0, disabled.stderr
+    assert 'SOVITE_RECIPE_EVENT_SOURCES_FILE' not in disabled.stdout
+    assert 'recipe-events' not in disabled.stdout
+
+    enabled = render(tmp_path, {'control': {'recipeEventSourcesSecret': 'forge-hooks'}})
+    assert enabled.returncode == 0, enabled.stderr
+    rows = list(yaml.safe_load_all(enabled.stdout))
+    pod = next(row for row in rows if row['kind'] == 'Deployment'
+               and row['metadata']['name'] == 'sovite-control')['spec']['template']['spec']
+    control = next(container for container in pod['containers'] if container['name'] == 'control')
+    # Removing just the three opt-in entries must restore the default manifests.
+    control['env'].remove({'name': 'SOVITE_RECIPE_EVENT_SOURCES_FILE', 'value': '/recipe-events/sources.json'})
+    control['volumeMounts'].remove({'name': 'recipe-events', 'mountPath': '/recipe-events', 'readOnly': True})
+    pod['volumes'].remove({'name': 'recipe-events', 'secret': {
+        'secretName': 'forge-hooks', 'defaultMode': 0o440,
+        'items': [{'key': 'sources.json', 'path': 'sources.json'}]}})
+    assert rows == list(yaml.safe_load_all(disabled.stdout))
+
+
 def test_native_workspace_stays_read_only_and_ambiguous_sources_fail(tmp_path):
     values = {'nativeHarness': {'enabled': True, 'workspace': {'configMap': 'approved-input'}}}
     result = render(tmp_path, values)
