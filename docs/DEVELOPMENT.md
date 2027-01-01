@@ -70,10 +70,14 @@ empty file stays behind.
 The work-projection job runs under CI's supervisor, which discards pytest output;
 a failure leaves its diagnostics directory in `/tmp` and prints the failing tests.
 
-Ctrl-C, SIGTERM and SIGHUP stop the tests and remove the database; during
-`docker run` and the removal itself they take effect once that call returns (at
-most 120 s). A run ended with SIGKILL, or whose `docker run` failed or timed
-out, can leave a `sovite-dev-pg-*` container (and after SIGKILL its test
+Ctrl-C, SIGTERM and SIGHUP stop the tests and remove the database, normally
+within a few seconds. During `docker run` and the removal itself they take
+effect once that call returns, and nothing is printed while it waits. Each call
+is given up after 120 s, so with a Docker daemon that hangs an interrupt can
+take 240 s to act, or 360 s in the two jobs that also run `docker exec`; further
+interrupts do not shorten it. A removal that times out leaves the container and
+the job's work directory in `/tmp`. A run ended with SIGKILL, or whose
+`docker run` failed or timed out, can leave a `sovite-dev-pg-*` container (and after SIGKILL its test
 process). The next `./dev pg` in the same checkout removes the container. It
 removes only containers whose lock file in `.state/dev-pg/` is in that checkout
 and unheld (after a reboot, never a running or paused one). A lock file whose
