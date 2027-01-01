@@ -137,7 +137,7 @@ class Worker:
                 return
             operation = asyncio.create_task(self.repository_run_executor.run(
                 job, fence=captured_fence, authorization_check=check_authorization))
-        elif job.resolved["harness"]["kind"] in COORDINATORS:
+        elif job.resolved.get("harness", {}).get("kind") in COORDINATORS:
             from .coordinator_session import run_session
             self.runner.authorization_check = check_authorization
             operation = asyncio.create_task(run_session(
