@@ -707,7 +707,9 @@
               "native-codex",
               "native-claude",
               "native-opencode",
-              "agent-http"
+              "agent-http",
+              "coordinator-codex",
+              "coordinator-claude"
             ]
           },
           "image": {
@@ -771,6 +773,49 @@
               "credential_env": {
                 "type": "string",
                 "pattern": "^[A-Z][A-Z0-9_]{1,95}$"
+              }
+            },
+            "additionalProperties": false
+          },
+          "repository": {
+            "type": "object",
+            "required": [
+              "id",
+              "mirror_root",
+              "branch",
+              "allowed_areas"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,95}$(?!\\n)"
+              },
+              "mirror_root": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048,
+                "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$(?!\\n)"
+              },
+              "branch": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048,
+                "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$(?!\\n)"
+              },
+              "synthetic": {
+                "type": "boolean"
+              },
+              "allowed_areas": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?$(?!\\n)"
+                },
+                "minItems": 1,
+                "maxItems": 256,
+                "uniqueItems": true
               }
             },
             "additionalProperties": false

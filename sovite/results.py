@@ -9,6 +9,7 @@ current policy checks after digest verification.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 from typing import TYPE_CHECKING
 
@@ -163,6 +164,34 @@ def result_status(platform: Platform, receipt: str, caller: str) -> dict:
             return _reference(projection, grant, cleared=cleared)
         platform.db.audit(session, caller, "result.content_read", row.id, {"access": "caller"})
         return {**projection, "result": result}
+
+
+def coordinator_record(platform: Platform, receipt: str, caller: str) -> dict:
+    """Expose session metadata only to the cleared caller of this exact job."""
+    from .policy import COORDINATORS
+
+    def timestamp(value):
+        return datetime.fromtimestamp(value, timezone.utc).isoformat() if value is not None else None
+
+    with platform.db.sessions.begin() as session:
+        platform.db.authority_lock(session)
+        row = _row(platform, session, receipt, caller, reader=False)
+        grant, cleared = _authorize(platform, session, row, caller, reader=False)
+        harness = row.resolved["harness"]
+        if harness["kind"] not in COORDINATORS or not cleared or grant["return_contract"] != "class-aware":
+            raise PlatformError("not_found", "Session not found", 404)
+        if row.status != "completed":
+            _observe(platform, session, caller, row, _projection(row))
+            return {"repository_id": harness["repository"]["id"], "base": row.resolved["coordinator_base"],
+                    "head": None, "branch": f"session/{row.id}-{row.attempts}" if row.attempts else None,
+                    "harness": harness["kind"], "model": row.resolved["model"]["model"],
+                    "start": timestamp(row.started_at), "stop": timestamp(row.finished_at),
+                    "outcome": row.status}
+    # Reuse the complete digest and release checks on both sides of artifact I/O.
+    result = result_status(platform, receipt, caller).get("result", {})
+    if result.get("kind") != "coordinator-session" or not isinstance(result.get("session"), dict):
+        raise PlatformError("session_unavailable", "Session unavailable", 409)
+    return result["session"]
 
 
 def scoped_read(platform: Platform, receipt: str, reader: str) -> dict:
