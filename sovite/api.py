@@ -19,8 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 from sqlalchemy import func, select
 
-from . import __version__
-from .db import AuditEvent, AuthSession, BundleRevision, GrantState, Job, Qualification, WorkerHeartbeat
+from . import __version__, audit_window
+from .db import AuthSession, BundleRevision, GrantState, Job, Qualification, WorkerHeartbeat
 from .qualification import current_qualification, is_qualified, qualification_deadline, verify_qualification
 from .repository_runs import RepositoryRunError
 from .service import PUBLIC_STATUS, Platform, PlatformError, job_dict
@@ -252,10 +252,12 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         if settings.operator_recipes_scheduler_enabled:
             from .operator_recipes import scheduler
             scheduler_task = asyncio.create_task(scheduler(platform, scheduler_stop))
+        patrol = asyncio.create_task(audit_window.patrol(platform.db, scheduler_stop))
         try:
             yield
         finally:
             scheduler_stop.set()
+            await patrol
             if scheduler_task:
                 await scheduler_task
             if direct_task:
@@ -784,7 +786,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 counts[state] = session.scalar(select(func.count()).select_from(Job).where(Job.status == state)) or 0
             workers = [{"id": row.id, "updated_at": row.updated_at, "job_id": row.job_id, "healthy": row.updated_at > time.time() - 120} for row in session.scalars(select(WorkerHeartbeat).order_by(WorkerHeartbeat.updated_at.desc()).limit(100))]
             qualified = is_qualified(session, settings, generation, bundle.get("default_profile", "local"))
-        return {"name": bundle.get("metadata", {}).get("display_name", settings.display_name), "mode": bundle.get("mode"), "generation": generation, "counts": counts, "workers": workers, "qualified": qualified, "qualification_required": settings.require_qualification, "audit": platform.db.verify_audit(), "storage": {"backend": settings.artifact_backend}, "security": {"public_origin": settings.public_origin, "secure_cookies": settings.secure_cookies}, "capabilities": {"receipt_only_mcp": False, "class_aware_results": True, "scoped_result_reader": True, "private_artifacts": True, "signed_qualification": True, "native_harness": "Configured separately; catalog presence is not readiness", "automatic_model_fallback": False, "config_updates": "Git/CLI; bounded setup proposals enabled" if settings.setup_api_enabled else "Git/CLI only", "live_cluster_verification": False}}
+        return {"name": bundle.get("metadata", {}).get("display_name", settings.display_name), "mode": bundle.get("mode"), "generation": generation, "counts": counts, "workers": workers, "qualified": qualified, "qualification_required": settings.require_qualification, "audit": audit_window.status(platform.db), "storage": {"backend": settings.artifact_backend}, "security": {"public_origin": settings.public_origin, "secure_cookies": settings.secure_cookies}, "capabilities": {"receipt_only_mcp": False, "class_aware_results": True, "scoped_result_reader": True, "private_artifacts": True, "signed_qualification": True, "native_harness": "Configured separately; catalog presence is not readiness", "automatic_model_fallback": False, "config_updates": "Git/CLI; bounded setup proposals enabled" if settings.setup_api_enabled else "Git/CLI only", "live_cluster_verification": False}}
 
     @app.get("/api/interactive-sessions/capability")
     def interactive_session_capability(auth=Depends(operator)):
@@ -1006,9 +1008,9 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
 
     @app.get("/api/audit")
     async def audit(limit: int = 200, auth=Depends(operator)):
-        with platform.db.sessions() as session:
-            rows = session.scalars(select(AuditEvent).order_by(AuditEvent.sequence.desc()).limit(max(1, min(limit, 1000)))).all()
-            return {"items": [{key: getattr(row, key) for key in ("sequence", "created_at", "actor", "action", "target", "detail", "previous_hash", "hash")} for row in rows], "verification": platform.db.verify_audit()}
+        with audit_window.snapshot(platform.db) as session:
+            verification, rows = audit_window.inspect_chain(session, listing=max(1, min(limit, 1000)))
+            return {"items": [{key: getattr(row, key) for key in ("sequence", "created_at", "actor", "action", "target", "detail", "previous_hash", "hash")} for row in rows], "verification": verification}
 
     @app.get("/api/qualifications")
     async def qualifications(auth=Depends(operator)):

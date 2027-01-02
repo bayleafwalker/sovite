@@ -93,3 +93,22 @@ need their own disposable fixture. `./dev` removes inherited `SOVITE_*` and `PG*
 variables, so run those directly with `.venv/bin/python -m pytest`.
 
 The CI `contract-support` job (Nix and a pinned Vuoro checkout) is not covered.
+
+## Audit scale regression
+
+On Linux with Docker, run the disposable PostgreSQL benchmark from the checkout.
+
+```sh
+AUDIT_SCALE_ROWS=1000000 ./dev pg resource-targets -- -k audit_scale -s
+```
+
+Choose any large size above 10,000. CI uses 20,000. The first case upgrades
+schema 6 with 10,000 rows. The second upgrades the current schema without the
+lookup index. Both use a separate DML-only runtime role. The fixture streams
+hashed rows through COPY, generates as many execution operations in SQL and
+checks the entire committed chain before timing. Each measurement resets
+Linux's process RSS high-water mark and includes the Python test harness,
+client and server in one process. It excludes PostgreSQL and fixture setup.
+Timings include SQL capture. The single-sample regression limits allow for
+runner noise (5x plus 50 ms, below twice baseline RSS and below 384 MiB).
+The SQL assertions separately check query shape and actual LIMIT arguments.

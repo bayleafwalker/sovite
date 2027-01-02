@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sqlalchemy import select
 
 from . import policy, results
-from .db import AuditEvent, Job, digest
+from .db import AuditEvent, Job, MetadataRow, digest
 from .landing_forge import CANDIDATE_ERRORS, Refusal, make_port, mirror_view
 from .repository_sessions import _canonical_json, _git, _run_git
 from .service import PlatformError
@@ -54,7 +54,7 @@ def authority(platform, session, job, target):
     require(grant.get("required_checks"), "checks_missing")
     require(results._projection(job)["status"] == "available", "candidate_unavailable")
     release = session.scalars(select(AuditEvent).where(
-        AuditEvent.target == job.id, AuditEvent.action == "result.release_authorized")).one_or_none()
+        AuditEvent.target == job.id, AuditEvent.action == "result.release_authorized").limit(2)).one_or_none()
     require(release and release.detail == dict(grant_id=job.grant_id, generation=job.generation,
                                               artifact_sha256=job.artifact_sha256), "release_invalid")
     return repo
@@ -485,7 +485,9 @@ def operate(platform, actor, job, events, action, target, wait, approval, observ
     fresh = False
     while True:
         with db.sessions.begin() as session:
-            db.authority_lock(session)
+            # Replay the explicit CLI journal outside the global lock. A
+            # concurrent append invalidates this decision, including exclusivity.
+            observed_head = session.scalar(select(MetadataRow.value).where(MetadataRow.key == "audit_head"))
             events = history(session, job.id)
             progress = replay(events, binding)
             if progress.state == "refused":
@@ -505,6 +507,9 @@ def operate(platform, actor, job, events, action, target, wait, approval, observ
                 step = "status"
             detail = dict(binding=binding, step=step, reviewer=repo["landing"]["reviewer"],
                           required_checks=repo["landing"]["required_checks"], subject=job.caller)
+            db.authority_lock(session)
+            if session.scalar(select(MetadataRow.value).where(MetadataRow.key == "audit_head")) != observed_head:
+                continue
             event = db.audit(session, actor, "landing.intent", job.id, detail)
             intent = dict(detail, sequence=event.sequence)
         outcome, reason = perform(platform, actor, job.id, repo, binding, data, port, progress, intent, approval)

@@ -67,12 +67,15 @@ def _octets(column, dialect):
 
 
 def _preflight(connection, table, names, dialect):
-    columns = [table.c[name] for name in names]
+    # One excess row is enough to reject an oversized fixture. In particular
+    # never aggregate the entire audit chain merely to discover that fact.
+    sample = select(*(table.c[name] for name in names)).limit(_MAX_ROWS + 1).subquery()
+    columns = [sample.c[name] for name in names]
     sizes = [_octets(col, dialect) for col in columns]
     fields = [func.count()]
     for size in sizes:
         fields.extend((func.coalesce(func.max(size), 0), func.coalesce(func.sum(cast(size, Numeric)), 0)))
-    values = connection.execute(select(*fields).select_from(table)).one()
+    values = connection.execute(select(*fields).select_from(sample)).one()
     count = int(values[0])
     if count > _MAX_ROWS:
         raise CensusIncomplete("census incomplete")

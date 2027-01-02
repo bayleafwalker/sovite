@@ -972,3 +972,46 @@ configuration and enrollment requirements. Provider and model authority remains
 with the qualified dispatcher and budget owner. The program census implementation
 is available for offline reconciliation fixtures; the production gate remains
 disabled until the real custody and reconciliation prerequisites pass.
+
+## Audit checks at production scale
+
+Run the usual offline `sovite db migrate` as the owner, even on schema 10.
+The transaction builds the optional (action, target, sequence) lookup index
+for landing and census if absent. Budget space and time for an index build.
+There is no full hash check during migration, startup or readiness. The first
+check starts at the current head. Runtime needs only its existing DML grants.
+
+| Path | What it checks |
+| --- | --- |
+| Owner transactions, including recovery | Under the audit-head lock, compare the actual newest row to metadata, rehash the last 32 rows and check one backward page of up to 256. Failure prevents the action. Commit the cursor with the action. |
+| Ordinary append, including remote pulls | Serialize on the same head and hash the new event. As before, appending alone does not validate earlier history. Operation replay and lookup use all three primary key columns. |
+| Control process | Roughly one second after startup and one second after each check finishes, run the owner check in a thread even when idle. Each replica contributes progress. Monitor logs for `Audit patrol failed`. |
+| Overview and audit listing | Use one read snapshot per audit check. Check the same page and at least the tail, including all listed rows (up to 1,000). No cursor movement. `valid` covers this window only. `events` is the claimed head sequence. |
+| Explicit `sovite audit verify`, assessment and coordinator landing CLI | Rehash every event from genesis against one snapshot and compare the head, independently of the cursor. The full check streams 32 rows per batch without the authority lock. Landing also replays its complete journal outside the lock and rechecks the head before recording a new intent. |
+
+A changed head, deleted tail with unchanged head, bad recent hash or broken
+link inside the tail fails on the next check while visible. Every page starts
+with an expected hash and sequence. Its last previous hash anchors the next
+page. At genesis the check requires sequence one, the zero predecessor and
+no earlier rows. New writes cannot extend a pass in progress. At 6.5 million
+rows one pass takes 25,391 successful steps, about seven hours at one per
+second before check time and contention. A persistent edit ahead of the walk
+fails when reached. An edit behind it, including a bad append that has aged
+out of the tail, fails by the next pass through that row. A failed page
+does not advance. Owner rollback also rolls back progress. An offline control
+process makes no background progress. Run the full command for an immediate
+decision about older data.
+
+The `platform_metadata.audit_reverse_cursor` record contains the next sequence
+and hash with an unkeyed checksum. Malformed records, checksum errors, points
+outside the chain and disagreement with either adjacent link fail closed.
+Deletion restarts from the head. Restoring a valid old cursor or fabricating
+a consistent point can delay a check until the next pass. It never certifies
+a prefix. After a failure preserve evidence and run the full command. If only
+the cursor is damaged, stop writers, verify the full chain and remove just
+that metadata key before restarting.
+
+These are local consistency checks. A coordinated rollback of head and events
+to a consistent prefix, a coherently rehashed replacement, repeated interference
+with scan progress or transient edits between checks require independent
+monitoring and trusted external checkpoints. Preserve those outside this database.
