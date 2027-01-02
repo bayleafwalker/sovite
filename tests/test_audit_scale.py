@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import statistics
 import time
 from pathlib import Path
 
@@ -69,12 +70,17 @@ def test_audit_scale_rejects_unbounded_sql(sql):
         bounded(sql, {"huge": 1000000})
 
 
-def measure(results, name, operation):
+def measure(results, name, operation, repeat=1):
     # Linux resets this process's RSS high-water mark to current RSS.
     Path("/proc/self/clear_refs").write_text("5")
-    start = time.perf_counter()
-    operation()
-    elapsed = time.perf_counter() - start
+    times = []
+    for _ in range(repeat):
+        start = time.perf_counter()
+        operation()
+        times.append(time.perf_counter() - start)
+    # The median ignores one pause on a shared machine, but not a slow operation.
+    # Peak memory and the captured query plans still cover every call.
+    elapsed = statistics.median(times)
     peak = int(re.search(r"VmHWM:\s+(\d+)", Path("/proc/self/status").read_text())[1]) / 1024
     results[name] = elapsed, peak
     print(f"{name}: {elapsed * 1000:.2f} ms, peak {peak:.1f} MiB", flush=True)
@@ -134,8 +140,8 @@ def exercise(runtime, tmp_path):
             def listing():
                 assert get("/api/audit")["verification"]["valid"]
 
-            measure(results, "overview", overview)
-            measure(results, "listing", listing)
+            measure(results, "overview", overview, repeat=3)
+            measure(results, "listing", listing, repeat=3)
     finally:
         event.remove(runtime.engine, "before_cursor_execute", capture)
     for table in ("audit_events", "worker_execution_operations"):
