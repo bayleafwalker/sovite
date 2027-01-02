@@ -60,9 +60,13 @@ CMD ["worker"]
 
 FROM runtime AS native-codex
 USER root
-RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates git bubblewrap libstdc++6 libatomic1 && rm -rf /var/lib/apt/lists/*
+# No Debian bubblewrap here: Codex prefers it over its own copy, and it retries
+# without /proc (masked in a pod) only when the error names /newroot/proc.
+# Debian's 0.12 words that error differently, so every sandboxed command failed.
+RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates git libstdc++6 libatomic1 && rm -rf /var/lib/apt/lists/*
 COPY --from=codex-package /usr/local/bin/node /usr/local/bin/node
 COPY --from=codex-package /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
 RUN ln -s /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex
 USER 10001:10001
+RUN --network=none codex --version && ! command -v bwrap && find /usr/local/lib/node_modules/@openai -path '*/codex-resources/bwrap' | grep -q .
 CMD ["worker"]

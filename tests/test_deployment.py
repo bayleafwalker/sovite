@@ -321,6 +321,8 @@ def test_native_permit_profile_is_opt_in_tls_scoped_and_secret_backed(tmp_path):
     assert not any(r['metadata']['name'].endswith(('-native-permit-verifier', '-native-recipient-tls')) for r in legacy_rows)
     old_service = next(r for r in legacy_rows if r['kind'] == 'Service' and r['metadata']['name'] == 'sovite-native-harness')
     assert old_service['spec']['ports'] == [{'name': 'http', 'port': 8090, 'targetPort': 'http'}]
+    old_harness = next(r for r in legacy_rows if r['kind'] == 'Deployment' and r['metadata']['name'] == 'sovite-native-harness')
+    assert old_harness['spec']['template']['spec']['dnsConfig'] == {"options": [{"name": "ndots", "value": "1"}]}
 
     result = render(tmp_path, {'nativeHarness': {'enabled': True}, 'nativePermit': {'enabled': True}})
     assert result.returncode == 0, result.stderr

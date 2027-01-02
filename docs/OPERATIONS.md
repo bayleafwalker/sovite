@@ -48,7 +48,7 @@ For local inference, select `--profile ollama` when initializing a fresh install
 
 The Ollama initializer selects the native Codex overlay automatically and persists `SOVITE_COMPOSE_OVERRIDES=deploy/compose/native-codex.yaml` in `.env`; later build/up/backup commands reload that selection. The demo initializer selects no native service. The variable accepts multiple files separated by the host's path separator. Add `deploy/compose/gpu.yaml` to the saved selection when the host has the NVIDIA container runtime and a suitable GPU. An explicitly set shell variable overrides the saved selection, including an intentionally empty value. The native service has its own private ledger and scratch volume and a fixed agent identity. It receives its service token and model/tool bindings, not database, object-store or operator credentials. No host Docker socket, general host filesystem or ambient cloud credentials are mounted.
 
-On Kubernetes, Codex's read-only sandbox works only with `nativeHarness.sandbox.userNamespace: true` and `seccompLocalhostProfile` naming `deploy/seccomp/sovite-codex-sandbox.json` installed on every node that can run the harness, under the kubelet seccomp root (for example `profiles/sovite-codex-sandbox.json`). Without them every Codex command fails at `bwrap`, and the agent cannot read its workspace. See the security model for the trade-off.
+On Kubernetes, Codex's read-only sandbox works only with `nativeHarness.sandbox.userNamespace: true` and `seccompLocalhostProfile` naming `deploy/seccomp/sovite-codex-sandbox.json` installed on every node that can run the harness, under the kubelet seccomp root (for example `profiles/sovite-codex-sandbox.json`). Without them every Codex command fails at `bwrap`, and the agent cannot read its workspace. The native-codex image uses the `bwrap` shipped with Codex; do not add Debian's. See the security model for the trade-off.
 
 ### Provide approved native input files
 
@@ -972,6 +972,14 @@ configuration and enrollment requirements. Provider and model authority remains
 with the qualified dispatcher and budget owner. The program census implementation
 is available for offline reconciliation fixtures; the production gate remains
 disabled until the real custody and reconciliation prerequisites pass.
+
+### Upgrading a native Codex harness from 0.1.25 or earlier
+
+The harness refuses a model without `native_codex_catalog` and reports
+`native_runtime_unavailable`. Add it to each Responses model that a native Codex
+agent uses, as in `config/platform.kubernetes.yaml`, then activate the new bundle.
+See [native event receipts](native-event-receipt.md). Run one real job on the
+native grant after the upgrade; health checks do not cover this.
 
 ## Audit checks at production scale
 

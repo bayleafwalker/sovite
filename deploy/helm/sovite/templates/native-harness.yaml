@@ -43,14 +43,15 @@ spec:
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
+      # Look up full service names as written. The network policy refuses some
+      # search-domain lookups, and Codex's resolver (musl) gives up on a refusal.
+      dnsConfig: {options: [{name: ndots, value: "1"}]}
       {{- if .Values.nativePermit.enabled }}
       # Secret holders have separate PID and mount namespaces. Only the Unix
       # socket is shared with the native recipient, mounted read-only there.
       shareProcessNamespace: false
       hostPID: false
       hostNetwork: false
-      # Cilium allows exact service FQDNs; avoid Rust DNS search expansion first.
-      dnsConfig: {options: [{name: ndots, value: "1"}]}
       {{- end }}
       {{- if .Values.nativeHarness.sandbox.userNamespace }}
       # Codex's own read-only sandbox (bubblewrap) needs namespace syscalls. A user
