@@ -193,7 +193,7 @@ No production credentials, private keys, runtime databases or model weights are 
 
 ## Vuoro private workflow integration
 
-The source version is 0.1.39. Its development Compose and Helm defaults select
+The source version is 0.1.40. Its development Compose and Helm defaults select
 the matching image tags. Enforced deployments use reviewed image digests.
 The Vuoro integration points below were introduced in earlier releases.
 

@@ -1,3 +1,3 @@
 """Sovite provisioned agent platform."""
 
-__version__ = "0.1.39"
+__version__ = "0.1.40"
