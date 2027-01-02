@@ -654,6 +654,8 @@ class Database:
         with self.engine.begin() as connection:
             if self.schema is not None and not inspect(connection).has_schema(self.schema):
                 raise DatabaseSchemaError("database_schema_missing", "Provision the configured PostgreSQL schema before migration")
+            postgresql = connection.dialect.name == "postgresql"
+            statement_timeout = connection.exec_driver_sql("SELECT current_setting('statement_timeout')").scalar_one() if postgresql else None
             version = self._version(connection)
             if version:
                 required={table.name:table for number,tables in MIGRATIONS if number<=version for table in tables}
@@ -691,6 +693,14 @@ class Database:
             # Additive lookup accelerator for existing and fresh installations.
             # Keep historical table definitions independent of this index.
             if self.schema_version >= 10:
+                if postgresql:
+                    # The version 7 step caps statements at five seconds for the
+                    # rest of this transaction. This build scales with the audit
+                    # history, so use the caller's own limit again. One process
+                    # also avoids needing more shared memory than a pod may have.
+                    connection.exec_driver_sql("SELECT set_config('statement_timeout', %s, true), "
+                                               "set_config('max_parallel_maintenance_workers', '0', true)",
+                                               (statement_timeout,))
                 prefix = f'"{self.schema}".' if self.schema else ""
                 connection.exec_driver_sql(
                     f"CREATE INDEX IF NOT EXISTS ix_audit_action_target_sequence "

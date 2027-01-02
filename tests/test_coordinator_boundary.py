@@ -29,6 +29,13 @@ def test_coordinator_image_has_both_clis_and_boundary():
     assert "SOVITE_COORDINATOR_CONTAINER=1" in stage
 
 
+def test_native_codex_image_uses_the_sandbox_helper_shipped_with_codex():
+    docker = (Path(__file__).parents[1] / "Dockerfile").read_text()
+    stage = docker.split("FROM runtime AS native-codex\n")[1]
+    assert " bubblewrap " not in stage.split("RUN apt-get")[1].split("\n")[0]
+    assert "! command -v bwrap" in stage and "codex-resources/bwrap" in stage
+
+
 def test_documented_docker_options_match_verified_session():
     guide = (Path(__file__).parents[1] / "docs/repository-runtime.md").read_text()
     options = guide.split("target `coordinator-session`")[1].split("```sh\n")[1].split("```")[0]

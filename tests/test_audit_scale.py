@@ -145,6 +145,28 @@ def exercise(runtime, tmp_path):
     return results
 
 
+def test_index_build_keeps_the_callers_statement_timeout(postgres_roles):
+    # The version 7 step lowers the limit to five seconds for its transaction.
+    # A build over a long audit history needs more than that.
+    _, scoped, schema, _, migration, _ = postgres_roles
+    owner = scoped(migration, schema)
+    schema6(owner)
+    seen = []
+
+    def capture(conn, cursor, sql, params, context, many):
+        if sql.startswith("CREATE INDEX IF NOT EXISTS ix_audit_action_target_sequence"):
+            cursor.execute("SELECT current_setting('statement_timeout'), current_setting('max_parallel_maintenance_workers')")
+            seen.append(tuple(cursor.fetchone()))
+
+    @event.listens_for(owner.engine, "begin")
+    def limit(conn):
+        conn.exec_driver_sql("SET LOCAL statement_timeout = '47s'")
+
+    event.listen(owner.engine, "before_cursor_execute", capture)
+    owner.migrate()
+    assert seen == [("47s", "0")]
+
+
 def test_audit_scale(postgres_roles, tmp_path):
     admin, scoped, schema, _, migration, runtime = postgres_roles
     owner = scoped(migration, schema)
